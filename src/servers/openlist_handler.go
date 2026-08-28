@@ -13,6 +13,8 @@ import (
 // OpenListStatusResponse OpenList 状态响应
 type OpenListStatusResponse struct {
 	OpenListRunning    bool                   `json:"openlist_running"`
+	Mode               string                 `json:"mode"`
+	Endpoint           string                 `json:"endpoint,omitempty"`
 	WebUIPath          string                 `json:"web_ui_path"`
 	Storages           []openlist.StorageInfo `json:"storages"`
 	Errors             []string               `json:"errors"`
@@ -52,8 +54,16 @@ func getOpenListStatus(writer http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 检查 OpenList 是否运行
-	response.OpenListRunning = mgr.IsRunning()
+	// 外部管理器即使已启用，也要探测服务状态，避免把暂时不可用的服务报告为运行中。
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	response.OpenListRunning = mgr.IsHealthy(ctx)
+	cancel()
+	response.Endpoint = mgr.GetAPIEndpoint()
+	if mgr.IsExternal() {
+		response.Mode = "external"
+	} else {
+		response.Mode = "local"
+	}
 
 	if !response.OpenListRunning {
 		response.Errors = append(response.Errors, "OpenList 服务未运行")
@@ -63,7 +73,7 @@ func getOpenListStatus(writer http.ResponseWriter, r *http.Request) {
 	}
 
 	// 使用凭据创建客户端
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	ctx, cancel = context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
 	client, err := mgr.GetClient(ctx, config.OpenList.Token, config.OpenList.Username, config.OpenList.Password)

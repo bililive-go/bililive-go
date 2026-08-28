@@ -4,6 +4,7 @@ package openlist
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -20,6 +21,8 @@ import (
 	"github.com/kira1928/remotetools/pkg/webui"
 	"github.com/sirupsen/logrus"
 )
+
+const defaultPort = 5244
 
 // 全局 OpenList 管理器（供 pipeline 等组件使用）
 var (
@@ -59,6 +62,7 @@ type Manager struct {
 	dataPath    string
 	port        int
 	apiEndpoint string
+	external    bool
 	process     *exec.Cmd
 	logFile     *os.File // 日志文件句柄，用于关闭时释放
 
@@ -67,16 +71,55 @@ type Manager struct {
 	stopCh  chan struct{}
 }
 
+// NewRemoteManager 创建连接已有 OpenList 服务的管理器。
+func NewRemoteManager(endpoint string) *Manager {
+	return &Manager{
+		apiEndpoint: strings.TrimRight(endpoint, "/"),
+		external:    true,
+	}
+}
+
 // NewManager 创建 OpenList 管理器
 func NewManager(dataPath string, port int) *Manager {
-	if port == 0 {
-		port = 5244
-	}
+	port = localPort(port)
 	return &Manager{
 		dataPath:    dataPath,
 		port:        port,
 		apiEndpoint: fmt.Sprintf("http://127.0.0.1:%d", port),
 	}
+}
+
+// NewManagerFromConfig 创建配置指定的外部或内置 OpenList 管理器。
+func NewManagerFromConfig(cfg *configs.Config) *Manager {
+	if cfg.OpenList.URL != "" {
+		return NewRemoteManager(cfg.OpenList.URL)
+	}
+	return NewManager(localDataPath(cfg), cfg.OpenList.Port)
+}
+
+// MatchesConfig 判断云上传配置是否仍指向此管理器。匹配只读取创建后不变的字段。
+func (m *Manager) MatchesConfig(cfg *configs.Config) bool {
+	if m == nil || cfg == nil || !cfg.OnRecordFinished.CloudUpload.Enable {
+		return false
+	}
+	if cfg.OpenList.URL != "" {
+		return m.external && m.apiEndpoint == strings.TrimRight(cfg.OpenList.URL, "/")
+	}
+	return !m.external && m.port == localPort(cfg.OpenList.Port) && m.dataPath == localDataPath(cfg)
+}
+
+func localPort(port int) int {
+	if port == 0 {
+		return defaultPort
+	}
+	return port
+}
+
+func localDataPath(cfg *configs.Config) string {
+	if cfg.OpenList.DataPath == "" {
+		return filepath.Join(cfg.AppDataPath, "openlist")
+	}
+	return cfg.OpenList.DataPath
 }
 
 // Start 启动 OpenList 服务
@@ -85,6 +128,20 @@ func (m *Manager) Start(ctx context.Context) error {
 	defer m.mu.Unlock()
 
 	if m.running {
+		return nil
+	}
+	if m.external {
+		if err := m.waitForReady(ctx, 10*time.Second); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			logrus.WithError(err).Warn("外部 OpenList 当前不可用，将在后续请求时重试")
+		}
+		if err := webui.RegisterToolWebUI("openlist", m.apiEndpoint); err != nil {
+			logrus.WithError(err).Warn("注册外部 OpenList Web UI 代理失败")
+		}
+		m.running = true
+		logrus.WithField("url", m.apiEndpoint).Info("已连接外部 OpenList")
 		return nil
 	}
 
@@ -203,10 +260,12 @@ func (m *Manager) waitForReady(ctx context.Context, timeout time.Duration) error
 	return fmt.Errorf("OpenList 服务启动超时")
 }
 
+var errStaleInitialCredentials = errors.New("OpenList 实例或凭据配置已变更")
+
 // saveInitialCredentials 从日志中读取首次启动的初始密码并保存到配置
 func (m *Manager) saveInitialCredentials(logFile string) {
 	config := configs.GetCurrentConfig()
-	if config == nil {
+	if m.external || !m.MatchesConfig(config) {
 		return
 	}
 
@@ -252,16 +311,21 @@ func (m *Manager) saveInitialCredentials(logFile string) {
 		return
 	}
 
-	// 保存到配置
+	// 登录探测期间配置仍可更新，在写入事务内确认实例和凭据仍一致。
 	if _, err := configs.UpdateWithRetry(func(c *configs.Config) error {
+		if !m.MatchesConfig(c) || c.OpenList.Username != config.OpenList.Username || c.OpenList.Password != config.OpenList.Password {
+			return errStaleInitialCredentials
+		}
 		c.OpenList.Username = "admin"
 		c.OpenList.Password = initialPassword
 		return nil
 	}, 3, 10*time.Millisecond); err != nil {
-		logrus.WithError(err).Warn("保存 OpenList 初始密码到配置文件失败")
-	} else {
-		logrus.Info("OpenList 首次启动，初始密码已保存到配置文件")
+		if !errors.Is(err, errStaleInitialCredentials) {
+			logrus.WithError(err).Warn("保存 OpenList 初始密码到配置文件失败")
+		}
+		return
 	}
+	logrus.Info("OpenList 首次启动，初始密码已保存到配置文件")
 }
 
 // watchProcess 监控进程状态
@@ -307,7 +371,9 @@ func (m *Manager) stopInternal() error {
 		return nil
 	}
 
-	close(m.stopCh)
+	if m.stopCh != nil {
+		close(m.stopCh)
+	}
 
 	// 取消注册代理
 	webui.UnregisterToolWebUI("openlist")
@@ -323,7 +389,11 @@ func (m *Manager) stopInternal() error {
 	}
 
 	m.running = false
-	logrus.Info("OpenList 已停止")
+	if m.external {
+		logrus.Info("已断开外部 OpenList")
+	} else {
+		logrus.Info("OpenList 已停止")
+	}
 	return nil
 }
 
@@ -332,6 +402,25 @@ func (m *Manager) IsRunning() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.running
+}
+
+// IsHealthy 检查管理器对应的 OpenList 服务是否可访问。
+func (m *Manager) IsHealthy(ctx context.Context) bool {
+	if !m.IsRunning() {
+		return false
+	}
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, m.apiEndpoint+"/api/public/settings", nil)
+	if err != nil {
+		return false
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	response, err := client.Do(request)
+	if err != nil {
+		return false
+	}
+	defer response.Body.Close()
+	return response.StatusCode == http.StatusOK
 }
 
 // GetAPIEndpoint 获取 API 地址
@@ -352,6 +441,11 @@ func (m *Manager) GetPort() int {
 // GetDataPath 获取数据目录
 func (m *Manager) GetDataPath() string {
 	return m.dataPath
+}
+
+// IsExternal 返回是否连接已有的外部 OpenList。
+func (m *Manager) IsExternal() bool {
+	return m.external
 }
 
 // GetClient 获取已认证的 API 客户端
