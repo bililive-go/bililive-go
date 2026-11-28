@@ -399,7 +399,7 @@ func IsStreamHLS(u *url.URL) bool {
 		return false
 	}
 	path := strings.ToLower(u.Path)
-	return strings.HasSuffix(path, ".m3u8") || strings.HasSuffix(path, ".m3u") || strings.Contains(path, ".m3u8")
+	return strings.Contains(path, ".m3u8") || strings.HasSuffix(path, ".m3u")
 }
 
 // WaitForClient 等待下载器连接到代理

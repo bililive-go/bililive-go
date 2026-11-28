@@ -35,4 +35,33 @@ func TestStreamFormatDetectionPrefersExplicitFormatAndHandlesMixedPaths(t *testi
 	// 显式 Format 缺失时按 URL 推断
 	assert.True(t, isStreamFLV("", plainFlv))
 	assert.False(t, isStreamHLS("", plainFlv))
+
+	// 统一格式规范化（供 saveCurrentStreamInfo / updateAvailableStreams 复用）
+	assert.Equal(t, "hls", detectStreamFormat("", hlsWithFlvDir))
+	assert.Equal(t, "flv", detectStreamFormat("", plainFlv))
+	assert.Equal(t, "hls", detectStreamFormat("HLS", plainFlv))
+	assert.Equal(t, "fmp4", detectStreamFormat("fmp4", opaqueURL))
+	assert.Equal(t, "", detectStreamFormat("", opaqueURL))
+}
+
+func TestReplaceFileExt(t *testing.T) {
+	tests := []struct {
+		name     string
+		fileName string
+		ext      string
+		want     string
+	}{
+		{name: "标准 flv 换 ts", fileName: "/recordings/room.flv", ext: ".ts", want: "/recordings/room.ts"},
+		{name: "ts 换 aac", fileName: "/recordings/room.ts", ext: ".aac", want: "/recordings/room.aac"},
+		{name: "无后缀追加 ts", fileName: "/recordings/room", ext: ".ts", want: "/recordings/room.ts"},
+		{name: "父目录含点且无后缀", fileName: "/data/v1.0/room", ext: ".aac", want: "/data/v1.0/room.aac"},
+		{name: "极短文件名不越界", fileName: "a", ext: ".ts", want: "a.ts"},
+		{name: "较长后缀正确替换", fileName: "/recordings/room.mpegts", ext: ".ts", want: "/recordings/room.ts"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, replaceFileExt(tt.fileName, tt.ext))
+		})
+	}
 }

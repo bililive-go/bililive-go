@@ -93,7 +93,9 @@ func TestGetInfo_Online(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, info.Status)
 	assert.Equal(t, "127.0.0.1", info.HostName)
-	assert.Equal(t, "cctv1", info.RoomName)
+	assert.Equal(t, "cctv1-"+string(l.GetLiveId())[:8], info.RoomName)
+	assert.False(t, info.AudioOnly)
+	assert.Equal(t, string(l.GetLiveId()), l.GetLogger().GetRoomID())
 }
 
 func TestGetInfo_OnlineWithBOMAndGenericPlaylistName(t *testing.T) {
@@ -136,7 +138,7 @@ func TestGetInfo_OfflineOn404(t *testing.T) {
 	info, err := l.GetInfo()
 	require.NoError(t, err, "404 离线不应返回 error 导致房间崩溃")
 	assert.False(t, info.Status)
-	assert.Equal(t, "offline", info.RoomName)
+	assert.Equal(t, "offline-"+string(l.GetLiveId())[:8], info.RoomName)
 }
 
 func TestGetInfo_OfflineOnNonM3U8Content(t *testing.T) {
@@ -292,6 +294,10 @@ func TestDistinctLiveIDAndRoomNameForDifferentQueryParams(t *testing.T) {
 	assert.Equal(t, l1.GetLiveId(), init1.GetLiveId(), "NewInitializing 必须保留原始 Live 的 query LiveId")
 	assert.Equal(t, l2.GetLiveId(), init2.GetLiveId(), "NewInitializing 必须保留原始 Live 的 query LiveId")
 	assert.NotEqual(t, init1.GetLiveId(), init2.GetLiveId(), "不同 query 参数的 M3U8 经 NewInitializing 后仍应有不同 LiveId")
+	assert.Equal(t, string(l1.GetLiveId()), l1.GetLogger().GetRoomID(), "原始 M3U8 的 Logger roomID 必须同步为最终 LiveId")
+	assert.Equal(t, string(l2.GetLiveId()), l2.GetLogger().GetRoomID(), "原始 M3U8 的 Logger roomID 必须同步为最终 LiveId")
+	assert.Equal(t, string(init1.GetLiveId()), init1.GetLogger().GetRoomID(), "NewInitializing 包装对象的 Logger roomID 必须同步为最终 LiveId")
+	assert.Equal(t, string(init2.GetLiveId()), init2.GetLogger().GetRoomID(), "NewInitializing 包装对象的 Logger roomID 必须同步为最终 LiveId")
 
 	// 验证同路径不同 query 的自动生成 RoomName 互异且不暴露原始 query
 	_, name1 := deriveDisplayNames(u1, nil, l1.GetLiveId())
@@ -299,6 +305,59 @@ func TestDistinctLiveIDAndRoomNameForDifferentQueryParams(t *testing.T) {
 	assert.NotEqual(t, name1, name2, "仅 query 不同的频道应生成不同 RoomName 防止录制文件碰撞")
 	assert.NotContains(t, name1, "channel=1")
 	assert.NotContains(t, name2, "channel=2")
+}
+
+func TestDistinctRoomNameWithoutQueryForSameBasename(t *testing.T) {
+	b := new(builder)
+	u1, err := url.Parse("https://cdn.example.com/channel1/news.m3u8")
+	require.NoError(t, err)
+	u2, err := url.Parse("https://cdn.example.com/channel2/news.m3u8")
+	require.NoError(t, err)
+
+	l1, err := b.Build(u1)
+	require.NoError(t, err)
+	l2, err := b.Build(u2)
+	require.NoError(t, err)
+
+	host1, name1 := deriveDisplayNames(u1, nil, l1.GetLiveId())
+	host2, name2 := deriveDisplayNames(u2, nil, l2.GetLiveId())
+	assert.Equal(t, host1, host2)
+	assert.NotEqual(t, name1, name2, "同主机无 query 但父路径不同的同名流应生成不同 RoomName 防止默认模板覆盖")
+	assert.True(t, strings.HasPrefix(name1, "news-"))
+	assert.True(t, strings.HasPrefix(name2, "news-"))
+}
+
+func TestAudioOnlyOptionPropagatedAndUpdatable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n"))
+	}))
+	defer srv.Close()
+
+	assert.True(t, live.RoomOptionsControlAudioMode(configs.PlatformKeyM3U8), "自定义 M3U8 的音频模式应受房间选项控制")
+
+	rawURL := srv.URL + "/live/radio.m3u8"
+	room := &configs.LiveRoom{Url: rawURL, IsListening: true, AudioOnly: true}
+	cache := gcache.New(4).Build()
+	l, err := live.New(context.Background(), room, cache)
+	require.NoError(t, err)
+	defer l.Close()
+
+	info, err := l.GetInfo()
+	require.NoError(t, err)
+	assert.True(t, info.Status)
+	assert.True(t, info.AudioOnly, "启用 audio_only 时 GetInfo 必须返回 AudioOnly=true")
+
+	// 模拟运行时通过配置关闭 audio_only，WrappedLive 缓存与下次 GetInfo 均应同步更新
+	room.AudioOnly = false
+	require.NoError(t, l.UpdateLiveOptionsbyConfig(context.Background(), room))
+	cached, err := cache.Get(l)
+	require.NoError(t, err)
+	assert.False(t, cached.(*live.Info).AudioOnly, "热更新关闭 audio_only 后缓存中的 AudioOnly 必须同步更新")
+
+	infoAfter, err := l.GetInfo()
+	require.NoError(t, err)
+	assert.False(t, infoAfter.AudioOnly)
 }
 
 func TestExistingRegisteredDomainNotHijacked(t *testing.T) {

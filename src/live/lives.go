@@ -399,7 +399,7 @@ func NewWrappedLive(ctx context.Context, live Live, cache gcache.Cache) Live {
 // RoomOptionsControlAudioMode 判断平台的音频模式是否由房间选项控制。
 // 猫耳等纯音频平台的 Info.AudioOnly 由平台自身决定，不能套用房间选项的默认值。
 func RoomOptionsControlAudioMode(platformKey string) bool {
-	return platformKey == "bilibili" || platformKey == "sooplive"
+	return platformKey == "bilibili" || platformKey == "sooplive" || platformKey == configs.PlatformKeyM3U8
 }
 
 func (w *WrappedLive) roomOptionsControlAudioMode() bool {
@@ -461,8 +461,8 @@ func (w *WrappedLive) UpdateLiveOptionsbyConfig(ctx context.Context, room *confi
 		return err
 	}
 
-	// 只有这两个平台的 Info.AudioOnly 来自房间选项；猫耳等平台的音频属性
-	// 由平台自身决定，不能在保存昵称等设置时被房间的默认值覆盖。
+	// 只有支持由房间选项控制音频模式的平台（如 Bilibili/SOOP/自定义 M3U8）的 Info.AudioOnly
+	// 来自房间选项；猫耳等平台的音频属性由平台自身决定，不能在保存昵称等设置时被房间的默认值覆盖。
 	if !w.roomOptionsControlAudioMode() {
 		return nil
 	}

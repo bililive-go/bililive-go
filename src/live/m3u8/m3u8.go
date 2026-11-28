@@ -18,8 +18,8 @@ const (
 	cnName = "自定义M3U8"
 	// probeTimeout 探测 M3U8 在线状态的单次 HTTP 请求超时时间
 	probeTimeout = 10 * time.Second
-	// maxPlaylistProbeBytes 探测时读取 M3U8 响应体的最大字节数，防止异常服务端返回无限流
-	maxPlaylistProbeBytes = 64 * 1024
+	// maxPlaylistProbeBytes 探测时读取 M3U8 响应体的最大字节数（仅需校验头部 #EXTM3U 标记，防止异常服务端返回无限流）
+	maxPlaylistProbeBytes = 4 * 1024
 	// defaultUserAgent 与项目通用的浏览器 UA 保持一致
 	defaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/59.0.3071.115 Safari/537.36"
 )
@@ -86,12 +86,18 @@ func (l *Live) GetPlatformCNName() string {
 // 仅当服务端返回 2xx 且正文包含有效 #EXTM3U 标记时判定为开播（Status: true）；
 // 网络错误、非 2xx 或非 M3U8 正文均视为未开播（Status: false），不返回 error 以避免房间初始化失败或崩溃。
 func (l *Live) GetInfo() (*live.Info, error) {
-	hostName, roomName := deriveDisplayNames(l.Url, l.GetOptions(), l.GetLiveId())
+	opts := l.GetOptions()
+	hostName, roomName := deriveDisplayNames(l.Url, opts, l.GetLiveId())
+	audioOnly := false
+	if opts != nil {
+		audioOnly = opts.AudioOnly
+	}
 	info := &live.Info{
-		Live:     l,
-		HostName: hostName,
-		RoomName: roomName,
-		Status:   false,
+		Live:      l,
+		HostName:  hostName,
+		RoomName:  roomName,
+		Status:    false,
+		AudioOnly: audioOnly,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
@@ -189,7 +195,8 @@ func isValidM3U8Playlist(body []byte) bool {
 
 // deriveDisplayNames 根据 URL、房间选项与 LiveId 生成清晰的 HostName 和 RoomName。
 // 若用户设置了 nick_name，则优先将其作为 HostName 展示；
-// 当 URL 含查询参数时，为 RoomName 追加 LiveId 短后缀，避免同路径不同 query 的频道在默认输出模板下发生文件名碰撞，且不直接暴露 query 中的 token。
+// 统一为自动生成的 RoomName 追加 8 位 LiveId 短后缀，避免同主机下不同路径（如 /channel1/news.m3u8 与 /channel2/news.m3u8）
+// 或同路径不同 query 的频道在默认输出模板下发生文件名碰撞，同时不直接暴露 query 中的敏感 token。
 func deriveDisplayNames(u *url.URL, opts *live.Options, liveID types.LiveID) (hostName, roomName string) {
 	if opts != nil {
 		if nick := strings.TrimSpace(opts.NickName); nick != "" {
@@ -210,7 +217,7 @@ func deriveDisplayNames(u *url.URL, opts *live.Options, liveID types.LiveID) (ho
 	if roomName == "" {
 		roomName = hostName
 	}
-	if u != nil && u.RawQuery != "" && liveID != "" {
+	if liveID != "" {
 		suffix := string(liveID)
 		if len(suffix) > 8 {
 			suffix = suffix[:8]

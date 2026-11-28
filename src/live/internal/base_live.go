@@ -37,6 +37,12 @@ func genLiveIdByString(value string) types.LiveID {
 }
 
 func NewBaseLive(url *url.URL) BaseLive {
+	return NewBaseLiveWithId(url, genLiveId(url))
+}
+
+// NewBaseLiveWithId 使用指定的 LiveId 构造 BaseLive，确保 Logger 绑定的 roomID 与最终 LiveId 一致。
+// 当 liveId 为空时回退为基于 host+path 生成的默认 LiveId。
+func NewBaseLiveWithId(url *url.URL, liveId types.LiveID) BaseLive {
 	var requestSession *requests.Session
 	config := configs.GetCurrentConfig()
 	if config != nil && config.Debug {
@@ -59,8 +65,9 @@ func NewBaseLive(url *url.URL) BaseLive {
 		requestSession = requests.NewSession(client)
 	}
 
-	// 先生成 LiveId
-	liveId := genLiveId(url)
+	if liveId == "" {
+		liveId = genLiveId(url)
+	}
 
 	// 创建直播间专属的 logger（使用默认 64KB 缓冲区，并绑定 roomID）
 	logger := livelogger.NewWithRoomID(0, logrus.Fields{
@@ -110,6 +117,9 @@ func (a *BaseLive) UpdateLiveOptionsbyConfig(ctx context.Context, room *configs.
 
 func (a *BaseLive) SetLiveIdByString(value string) {
 	a.LiveId = genLiveIdByString(value)
+	if a.Logger != nil {
+		a.Logger.SetRoomID(string(a.LiveId))
+	}
 }
 
 func (a *BaseLive) GetLiveId() types.LiveID {

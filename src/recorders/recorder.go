@@ -81,6 +81,28 @@ func isStreamHLS(format string, u *url.URL) bool {
 	return streamprobe.IsStreamHLS(u)
 }
 
+// detectStreamFormat 统一规范流格式字符串：优先保留显式 Format，缺失时按 HLS -> FLV 顺序推断。
+func detectStreamFormat(format string, u *url.URL) string {
+	if f := strings.ToLower(strings.TrimSpace(format)); f != "" {
+		return f
+	}
+	if u == nil {
+		return ""
+	}
+	if isStreamHLS("", u) {
+		return "hls"
+	}
+	if isStreamFLV("", u) {
+		return "flv"
+	}
+	return ""
+}
+
+// replaceFileExt 安全替换输出文件的扩展名；无扩展名时直接追加，兼容任意长度后缀及带点目录路径。
+func replaceFileExt(fileName, ext string) string {
+	return strings.TrimSuffix(fileName, filepath.Ext(fileName)) + ext
+}
+
 // for test
 var (
 	// newParser 根据配置的下载器类型创建 parser，并实现回退逻辑：
@@ -534,12 +556,12 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	r.currentStreamHeaders = streamInfo.HeadersForDownloader
 	r.currentFileLock.Unlock()
 
-	if strings.Contains(strings.ToLower(url.Path), "m3u8") || strings.EqualFold(streamInfo.Format, "hls") {
-		fileName = fileName[:len(fileName)-4] + ".ts"
+	if isStreamHLS(streamInfo.Format, url) {
+		fileName = replaceFileExt(fileName, ".ts")
 	}
 
 	if info.AudioOnly {
-		fileName = fileName[:strings.LastIndex(fileName, ".")] + ".aac"
+		fileName = replaceFileExt(fileName, ".aac")
 	}
 
 	if err = mkdir(outputPath); err != nil {
@@ -1891,15 +1913,7 @@ func (r *recorder) saveCurrentStreamInfo(s *live.StreamUrlInfo) {
 	}
 
 	// 格式
-	format := strings.ToLower(s.Format)
-	if format == "" && s.Url != nil {
-		urlPath := strings.ToLower(s.Url.Path)
-		if strings.Contains(urlPath, ".flv") {
-			format = "flv"
-		} else if strings.Contains(urlPath, "m3u8") {
-			format = "hls"
-		}
-	}
+	format := detectStreamFormat(s.Format, s.Url)
 
 	// 编码
 	codec := s.Codec
@@ -1943,15 +1957,7 @@ func (r *recorder) updateAvailableStreams(ctx context.Context, streamInfos []*li
 
 	for _, s := range streamInfos {
 		// 格式
-		format := strings.ToLower(s.Format)
-		if format == "" && s.Url != nil {
-			urlPath := strings.ToLower(s.Url.Path)
-			if strings.Contains(urlPath, ".flv") {
-				format = "flv"
-			} else if strings.Contains(urlPath, "m3u8") {
-				format = "hls"
-			}
-		}
+		format := detectStreamFormat(s.Format, s.Url)
 
 		// 编码
 		codec := s.Codec
