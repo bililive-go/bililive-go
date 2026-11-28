@@ -12,8 +12,8 @@
     text-overflow: ellipsis;
 }
 
-.mobile-menu-button {
-    color: #fff !important;
+.header.small-header .mobile-menu-button.ant-btn {
+    color: #fff;
     font-size: 20px;
     width: 40px;
     height: 40px;
@@ -23,14 +23,10 @@
     flex-shrink: 0;
 }
 
-.mobile-menu-button:hover,
-.mobile-menu-button:focus {
-    color: #fff !important;
-    background-color: rgba(255, 255, 255, 0.14) !important;
-}
-
-.mobile-nav-drawer .ant-drawer-body {
-    padding: 0;
+.header.small-header .mobile-menu-button.ant-btn:hover,
+.header.small-header .mobile-menu-button.ant-btn:focus {
+    color: #fff;
+    background-color: rgba(255, 255, 255, 0.14);
 }
 
 .content-padding {
@@ -44,8 +40,8 @@
 }
 
 @media (max-width: 768px) {
-    .small-header {
-        padding: 0 12px !important;
+    .ant-layout-header.small-header {
+        padding: 0 12px;
     }
     .side-bar {
         display: none;

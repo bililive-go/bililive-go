@@ -25,13 +25,13 @@ const ENABLE_IO_STATS_UI = false;
 // localStorage key 用于保存桌面端侧边栏收起状态
 const SIDER_COLLAPSED_KEY = 'siderCollapsed';
 // 移动端视口断点
-const MOBILE_MEDIA_QUERY = '(max-width: 768px)';
+export const MOBILE_MEDIA_QUERY = '(max-width: 768px)';
 
 interface Props {
     children?: React.ReactNode;
 }
 
-function getInitialCollapsed(): boolean {
+export function getInitialCollapsed(): boolean {
     try {
         const saved = localStorage.getItem(SIDER_COLLAPSED_KEY);
         if (saved !== null) {
@@ -43,14 +43,14 @@ function getInitialCollapsed(): boolean {
     return false;
 }
 
-function getIsMobileViewport(): boolean {
+export function getIsMobileViewport(): boolean {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
         return false;
     }
     return window.matchMedia(MOBILE_MEDIA_QUERY).matches;
 }
 
-function getSelectedMenuKey(pathname: string): string {
+export function getSelectedMenuKey(pathname: string): string {
     if (pathname.startsWith('/liveInfo')) {
         return '2';
     }
@@ -193,6 +193,7 @@ const LayoutShell: React.FC<Props> = ({ children }) => {
                         icon={<MenuOutlined />}
                         className="mobile-menu-button"
                         aria-label="打开导航菜单"
+                        aria-expanded={drawerOpen}
                         onClick={() => setDrawerOpen(true)}
                     />
                 )}
@@ -218,6 +219,8 @@ const LayoutShell: React.FC<Props> = ({ children }) => {
                             <Button
                                 type="text"
                                 icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+                                aria-label={collapsed ? '展开菜单' : '收起菜单'}
+                                aria-expanded={!collapsed}
                                 onClick={toggleCollapsed}
                                 style={{
                                     fontSize: 16,
