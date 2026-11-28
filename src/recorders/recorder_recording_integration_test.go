@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluele/gcache"
 	"github.com/sirupsen/logrus"
 	gomock "go.uber.org/mock/gomock"
 
@@ -32,6 +31,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/parser/ffmpeg"
 	"github.com/bililive-go/bililive-go/src/pkg/parser/native/flv"
 	"github.com/bililive-go/bililive-go/src/pkg/proxy"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/types"
 )
 
@@ -123,14 +123,12 @@ func TestTryRecordNativeHTTPOutput(t *testing.T) {
 				Format:               "flv",
 				HeadersForDownloader: map[string]string{"X-Recording-Test": "local-only"},
 			}}, nil)
-			inst := &instance.Instance{Cache: gcache.New(1).LRU().Build()}
+			inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			ctx = context.WithValue(ctx, instance.Key, inst)
 			events.NewDispatcher(ctx)
-			if err := inst.Cache.Set(room, &live.Info{Live: room, RoomName: "本地流"}); err != nil {
-				t.Fatal(err)
-			}
+			inst.Cache.Set(room, &live.Info{Live: room, RoomName: "本地流"})
 			rec, err := NewRecorder(ctx, room)
 			if err != nil {
 				t.Fatal(err)
@@ -230,12 +228,10 @@ func TestTryRecordFFmpegMediaOutput(t *testing.T) {
 		Url: streamURL, Format: "flv",
 		HeadersForDownloader: map[string]string{"X-Recording-Test": "media-local"},
 	}}, nil)
-	inst := &instance.Instance{Cache: gcache.New(1).LRU().Build()}
+	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
 	ctx = context.WithValue(ctx, instance.Key, inst)
 	events.NewDispatcher(ctx)
-	if err := inst.Cache.Set(room, &live.Info{Live: room, RoomName: "本地媒体"}); err != nil {
-		t.Fatal(err)
-	}
+	inst.Cache.Set(room, &live.Info{Live: room, RoomName: "本地媒体"})
 	rec, err := NewRecorder(ctx, room)
 	if err != nil {
 		t.Fatal(err)

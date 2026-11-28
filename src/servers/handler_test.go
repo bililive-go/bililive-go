@@ -16,6 +16,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/listeners"
 	"github.com/bililive-go/bililive-go/src/live"
 	livemock "github.com/bililive-go/bililive-go/src/live/mock"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/recorders"
 	"github.com/bililive-go/bililive-go/src/types"
 )
@@ -72,7 +73,10 @@ func TestRemoveLiveImplRemovesRecorderWithoutListener(t *testing.T) {
 	liveObj.EXPECT().GetLiveId().Return(liveID).AnyTimes()
 	liveObj.EXPECT().GetRawUrl().Return(roomURL).AnyTimes()
 
-	inst := &instance.Instance{}
+	inst := &instance.Instance{
+		Cache: simplecache.New[live.Live, *live.Info](),
+	}
+	inst.Cache.Set(liveObj, &live.Info{Live: liveObj})
 	ctx := ctxWithInstance(inst)
 	inst.Ctx = ctx
 	listeners.NewManager(ctx)
@@ -84,6 +88,7 @@ func TestRemoveLiveImplRemovesRecorderWithoutListener(t *testing.T) {
 	assert.Equal(t, []types.LiveID{liveID}, recorderMgr.removed)
 	assert.False(t, recorderMgr.HasRecorder(ctx, liveID))
 	assert.False(t, inst.Lives.Has(liveID))
+	assert.False(t, inst.Cache.Has(liveObj))
 	_, err := configs.GetCurrentConfig().GetLiveRoomByUrl(roomURL)
 	assert.Error(t, err)
 }

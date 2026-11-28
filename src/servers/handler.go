@@ -51,10 +51,8 @@ func parseInfo(ctx context.Context, l live.Live) *live.Info {
 	inst := instance.GetInstance(ctx)
 
 	// 尝试从缓存获取信息
-	obj, err := inst.Cache.Get(l)
-
-	var info *live.Info
-	if err != nil || obj == nil {
+	info, err := inst.Cache.Get(l)
+	if err != nil || info == nil {
 		// 缓存中没有信息，可能是 InitializingLive 还未初始化
 		// 创建一个基础信息
 		info = &live.Info{
@@ -64,8 +62,6 @@ func parseInfo(ctx context.Context, l live.Live) *live.Info {
 			Status:       false,
 			Initializing: true,
 		}
-	} else {
-		info = obj.(*live.Info)
 	}
 
 	info.Listening = inst.ListenerManager.(listeners.Manager).HasListener(ctx, l.GetLiveId())
@@ -1023,6 +1019,9 @@ func removeLiveImpl(ctx context.Context, live live.Live) error {
 		}
 	}
 	inst.Lives.Delete(liveId)
+	if inst.Cache != nil {
+		inst.Cache.Remove(live)
+	}
 	if _, err := configs.RemoveLiveRoomByUrl(live.GetRawUrl()); err != nil {
 		return err
 	}
@@ -1525,12 +1524,10 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 
 		// 从缓存获取直播间信息（不触发网络请求）
 		if liveInstance, ok := inst.Lives.Get(room.LiveId); ok {
-			if obj, err := inst.Cache.Get(liveInstance); err == nil {
-				if info, ok := obj.(*live.Info); ok && info != nil {
-					roomInfo["host_name"] = info.HostName
-					roomInfo["room_name"] = info.RoomName
-					roomInfo["status"] = info.Status
-				}
+			if info, err := inst.Cache.Get(liveInstance); err == nil && info != nil {
+				roomInfo["host_name"] = info.HostName
+				roomInfo["room_name"] = info.RoomName
+				roomInfo["status"] = info.Status
 			}
 		}
 
@@ -2428,8 +2425,7 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 			// 检查是否正在直播（通过缓存）
 			liveObj, ok := inst.Lives.Get(types.LiveID(liveId))
 			if ok {
-				if obj, err := inst.Cache.Get(liveObj); err == nil && obj != nil {
-					liveInfo := obj.(*live.Info)
+				if liveInfo, err := inst.Cache.Get(liveObj); err == nil && liveInfo != nil {
 					if liveInfo.Status {
 						// 正在直播，检查是否已经在录制
 						recorderMgr, ok := inst.RecorderManager.(recorders.Manager)

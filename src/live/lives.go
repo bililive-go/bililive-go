@@ -16,8 +16,8 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	"github.com/bililive-go/bililive-go/src/pkg/ratelimit"
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/types"
-	"github.com/bluele/gcache"
 )
 
 // SchedulerRefreshCallback 调度器刷新完成的回调函数类型
@@ -333,7 +333,7 @@ type SchedulerStatusProvider interface {
 
 type WrappedLive struct {
 	Live
-	cache gcache.Cache
+	cache simplecache.Cache[Live, *Info]
 	// requestMu 只串行化同一直播间的直接刷新与调度刷新。
 	requestMu sync.Mutex
 	// cacheMu 只保护缓存的短时读改写。录制器更新展示用流列表时不能等待 requestMu
@@ -356,7 +356,7 @@ type WrappedLive struct {
 // NewWrappedLive 创建一个带有缓存功能的 Live 包装器
 // 外部包可以使用此函数将原始 Live 对象包装为支持缓存的 WrappedLive
 // ctx 用于控制调度器的生命周期，当 ctx 被取消时调度器会停止
-func NewWrappedLive(ctx context.Context, live Live, cache gcache.Cache) Live {
+func NewWrappedLive(ctx context.Context, live Live, cache simplecache.Cache[Live, *Info]) Live {
 	schedulerCtx, schedulerCancel := context.WithCancel(ctx)
 	return &WrappedLive{
 		Live:            live,
@@ -377,29 +377,25 @@ func (w *WrappedLive) roomOptionsControlAudioMode() bool {
 	return RoomOptionsControlAudioMode(configs.GetPlatformKeyFromUrl(w.GetRawUrl()))
 }
 
-func (w *WrappedLive) updateCachedInfo(update func(*Info)) error {
+func (w *WrappedLive) updateCachedInfo(update func(*Info)) {
 	if w.cache == nil {
-		return nil
+		return
 	}
 	w.cacheMu.Lock()
 	defer w.cacheMu.Unlock()
 
-	cached, err := w.cache.Get(w)
-	if err != nil {
-		return nil
-	}
-	info, ok := cached.(*Info)
-	if !ok || info == nil {
-		return nil
+	info, err := w.cache.Get(w)
+	if err != nil || info == nil {
+		return
 	}
 	updated := *info
 	update(&updated)
-	return w.cache.Set(w, &updated)
+	w.cache.Set(w, &updated)
 }
 
-func (w *WrappedLive) setCachedInfo(info *Info) error {
+func (w *WrappedLive) setCachedInfo(info *Info) {
 	if w.cache == nil {
-		return nil
+		return
 	}
 	w.cacheMu.Lock()
 	defer w.cacheMu.Unlock()
@@ -414,14 +410,12 @@ func (w *WrappedLive) setCachedInfo(info *Info) error {
 	}
 	// 平台刷新和初始化注入不负责可用流列表；若录制器在请求期间已经写入了更新的列表，
 	// 整体提交 Info 时必须保留它，避免短时 cacheMu 只解决阻塞却造成字段丢失。
-	if cached, err := w.cache.Get(w); err == nil {
-		if current, ok := cached.(*Info); ok && current != nil &&
-			current.AvailableStreamsUpdatedAt > 0 && current.AvailableStreamsUpdatedAt >= updated.AvailableStreamsUpdatedAt {
-			updated.AvailableStreams = current.AvailableStreams
-			updated.AvailableStreamsUpdatedAt = current.AvailableStreamsUpdatedAt
-		}
+	if current, err := w.cache.Get(w); err == nil && current != nil &&
+		current.AvailableStreamsUpdatedAt > 0 && current.AvailableStreamsUpdatedAt >= updated.AvailableStreamsUpdatedAt {
+		updated.AvailableStreams = current.AvailableStreams
+		updated.AvailableStreamsUpdatedAt = current.AvailableStreamsUpdatedAt
 	}
-	return w.cache.Set(w, &updated)
+	w.cache.Set(w, &updated)
 }
 
 // UpdateLiveOptionsbyConfig 先原子替换底层选项，再通过短时 cacheMu 修正已有缓存。
@@ -441,10 +435,11 @@ func (w *WrappedLive) UpdateLiveOptionsbyConfig(ctx context.Context, room *confi
 	if options := w.GetOptions(); options != nil {
 		audioOnly = options.AudioOnly
 	}
-	return w.updateCachedInfo(func(info *Info) {
+	w.updateCachedInfo(func(info *Info) {
 		// 录制任务可能仍持有旧 Info；复制后替换，确保当前文件不中途切换格式。
 		info.AudioOnly = audioOnly
 	})
+	return nil
 }
 
 // UpdateCachedAvailableStreams 把录制器探测到的可用流合并进最新缓存。
@@ -452,10 +447,11 @@ func (w *WrappedLive) UpdateLiveOptionsbyConfig(ctx context.Context, room *confi
 // UpdateLiveOptionsbyConfig 刚更新的 AudioOnly 等字段覆盖掉。这里只使用短时 cacheMu，
 // 不等待 GetInfo 覆盖的平台排队和网络请求。
 func (w *WrappedLive) UpdateCachedAvailableStreams(streams []*AvailableStreamInfo, updatedAt int64) error {
-	return w.updateCachedInfo(func(info *Info) {
+	w.updateCachedInfo(func(info *Info) {
 		info.AvailableStreams = streams
 		info.AvailableStreamsUpdatedAt = updatedAt
 	})
+	return nil
 }
 
 // Close 停止请求调度器，释放相关资源
@@ -506,12 +502,11 @@ func (w *WrappedLive) GetCachedInfo() (*Info, bool) {
 	if w.cache == nil {
 		return nil, false
 	}
-	cached, err := w.cache.Get(w)
+	info, err := w.cache.Get(w)
 	if err != nil {
 		return nil, false
 	}
-	info, ok := cached.(*Info)
-	return info, ok && info != nil
+	return info, info != nil
 }
 
 func (w *WrappedLive) GetInfo() (*Info, error) {
@@ -581,7 +576,7 @@ func (w *WrappedLive) GetInfo() (*Info, error) {
 		if !requestFailed {
 			i.LastError = ""
 		}
-		_ = w.setCachedInfo(i)
+		w.setCachedInfo(i)
 	}
 
 	// 发送调度器刷新完成事件，通知前端更新倒计时
@@ -625,14 +620,15 @@ func (w *WrappedLive) SeedInfo(info *Info) error {
 	seeded.Live = w
 	seeded.LastError = ""
 	// setCachedInfo 会按底层 Live 的当前选项校正初始化请求携带的旧音频模式。
-	return w.setCachedInfo(&seeded)
+	w.setCachedInfo(&seeded)
+	return nil
 }
 
 // cacheLastError 把最近一次的错误信息记录到缓存的直播间信息上。
 // 通过「读出来 → 复制 → 改副本 → 写回」的方式更新，避免修改其他 goroutine
-// 正在读取的 *Info（gcache 只保证自身的并发安全，不保证值对象的）。
+// 正在读取的 *Info（缓存只保证自身的并发安全，不保证值对象的）。
 func (w *WrappedLive) cacheLastError(err error) {
-	_ = w.updateCachedInfo(func(info *Info) {
+	w.updateCachedInfo(func(info *Info) {
 		info.LastError = err.Error()
 	})
 }
@@ -937,7 +933,7 @@ func (w *WrappedLive) acquirePlatformRequest() (release func(), ok bool) {
 	return func() {}, true
 }
 
-func New(ctx context.Context, room *configs.LiveRoom, cache gcache.Cache) (live Live, err error) {
+func New(ctx context.Context, room *configs.LiveRoom, cache simplecache.Cache[Live, *Info]) (live Live, err error) {
 	url, err := url.Parse(room.Url)
 	if err != nil {
 		return nil, err
@@ -979,7 +975,7 @@ func New(ctx context.Context, room *configs.LiveRoom, cache gcache.Cache) (live 
 // 允许快速创建所有直播间，后续由 Listener 在后台异步获取信息
 // onFinished 回调会在 GetInfo() 成功获取真实信息时被调用
 // 注意：回调中的 initializingLive 参数是外层的 WrappedLive，而不是内部的 InitializingLive
-func NewInitializing(ctx context.Context, room *configs.LiveRoom, cache gcache.Cache, onFinished InitializingFinishedCallback) (Live, error) {
+func NewInitializing(ctx context.Context, room *configs.LiveRoom, cache simplecache.Cache[Live, *Info], onFinished InitializingFinishedCallback) (Live, error) {
 	u, err := url.Parse(room.Url)
 	if err != nil {
 		return nil, err

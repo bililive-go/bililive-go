@@ -6,7 +6,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/bluele/gcache"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 
@@ -18,6 +17,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/events"
 	evtmock "github.com/bililive-go/bililive-go/src/pkg/events/mock"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	gomock "go.uber.org/mock/gomock"
 )
 
@@ -84,7 +84,7 @@ func TestRefreshWithError(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 	ed := evtmock.NewMockDispatcher(ctrl)
-	cache := gcache.New(4).LRU().Build()
+	cache := simplecache.New[livepkg.Live, *livepkg.Info]()
 	configs.SetCurrentConfig(configs.NewConfig())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -110,7 +110,7 @@ func TestListenerStartAndClose(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 	ed := evtmock.NewMockDispatcher(ctrl)
-	cache := gcache.New(4).LRU().Build()
+	cache := simplecache.New[livepkg.Live, *livepkg.Info]()
 	config := configs.NewConfig()
 	config.Interval = 5
 	configs.SetCurrentConfig(config)

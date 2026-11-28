@@ -19,7 +19,6 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/bluele/gcache"
 	"github.com/sirupsen/logrus"
 
 	"github.com/bililive-go/bililive-go/src/configs"
@@ -36,6 +35,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/parser/ffmpeg"
 	"github.com/bililive-go/bililive-go/src/pkg/parser/native/flv"
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/pkg/streamprobe"
 	"github.com/bililive-go/bililive-go/src/pkg/utils"
 	"github.com/bililive-go/bililive-go/src/recorders/danmaku"
@@ -315,7 +315,7 @@ func resolveState(state *pipelineSharedState) *pipelineSharedState {
 type recorder struct {
 	Live       live.Live
 	ed         events.Dispatcher
-	cache      gcache.Cache
+	cache      simplecache.Cache[live.Live, *live.Info]
 	startTime  time.Time
 	parser     parser.Parser
 	parserLock *sync.RWMutex
@@ -456,8 +456,7 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	}
 	r.resetRetryLogState()
 
-	obj, _ := r.cache.Get(r.Live)
-	info := obj.(*live.Info)
+	info, _ := r.cache.Get(r.Live)
 	if optionsControlAudioMode && recordingOptions != nil {
 		// 缓存修正与选项发布不是一个原子步骤，而且缓存也可能仍是轮询的旧结果。
 		// 本轮文件名、扩展名和解析器参数必须全部使用取流时固定的同一份音频模式。
@@ -1273,10 +1272,8 @@ func (r *recorder) sendAccumulatedSummary() {
 		r.getLogger().Infof("推送 Pipeline 录制摘要：%d 个文件", len(merged))
 		hostName := ""
 		platform := r.Live.GetPlatformCNName()
-		if obj, cacheErr := r.cache.Get(r.Live); cacheErr == nil {
-			if info, ok := obj.(*live.Info); ok {
-				hostName = info.HostName
-			}
+		if info, cacheErr := r.cache.Get(r.Live); cacheErr == nil && info != nil {
+			hostName = info.HostName
 		}
 		notify.SendPipelineRecordingSummary(
 			r.getLogger(),
@@ -1291,12 +1288,11 @@ func (r *recorder) sendAccumulatedSummary() {
 		if len(r.recordedFiles) == 0 {
 			return
 		}
-		obj, err := r.cache.Get(r.Live)
-		if err != nil {
+		info, err := r.cache.Get(r.Live)
+		if err != nil || info == nil {
 			r.getLogger().WithError(err).Error("获取直播信息失败，无法推送录制摘要")
 			return
 		}
-		info := obj.(*live.Info)
 		r.getLogger().Infof("推送录制摘要：%d 个文件", len(r.recordedFiles))
 		notify.SendRecordingSummary(r.getLogger(), info.HostName, r.Live.GetPlatformCNName(), r.recordedFiles, outputPath)
 	}
@@ -1969,13 +1965,11 @@ func (r *recorder) updateAvailableStreams(ctx context.Context, streamInfos []*li
 	if updater, ok := r.Live.(cachedAvailableStreamsUpdater); ok {
 		_ = updater.UpdateCachedAvailableStreams(availableStreams, updatedAt)
 	} else if r.cache != nil {
-		if cached, err := r.cache.Get(r.Live); err == nil {
-			if info, ok := cached.(*live.Info); ok && info != nil {
-				updated := *info
-				updated.AvailableStreams = availableStreams
-				updated.AvailableStreamsUpdatedAt = updatedAt
-				_ = r.cache.Set(r.Live, &updated)
-			}
+		if info, err := r.cache.Get(r.Live); err == nil && info != nil {
+			updated := *info
+			updated.AvailableStreams = availableStreams
+			updated.AvailableStreamsUpdatedAt = updatedAt
+			r.cache.Set(r.Live, &updated)
 		}
 	}
 

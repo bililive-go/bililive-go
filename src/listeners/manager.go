@@ -55,6 +55,9 @@ func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
 
 		// 原子地替换 Lives map 中的条目（删除旧 InitializingLive，添加新 wrappedLive）
 		inst.Lives.ReplaceKey(oldLiveId, wrappedLive.GetLiveId(), wrappedLive)
+		if inst.Cache != nil {
+			inst.Cache.Remove(initializingLive)
+		}
 
 		// 将已有的 info 注入新的 WrappedLive，避免 listener 交接后立即重复请求平台，
 		// 同时让新调度器从本次成功请求开始计算下一轮间隔。

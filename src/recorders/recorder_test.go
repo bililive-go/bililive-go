@@ -7,7 +7,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bluele/gcache"
 	"github.com/sirupsen/logrus"
 	gomock "go.uber.org/mock/gomock"
 
@@ -21,6 +20,7 @@ import (
 	eventsmock "github.com/bililive-go/bililive-go/src/pkg/events/mock"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	parsermock "github.com/bililive-go/bililive-go/src/pkg/parser/mock"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/types"
 )
 
@@ -65,10 +65,8 @@ func TestTryRecordStopsWithoutPanicWhenFilenameRenderFails(t *testing.T) {
 	ed := eventsmock.NewMockDispatcher(ctrl)
 	ed.EXPECT().DispatchEvent(events.NewEvent(RecorderStopRequested, l))
 
-	cache := gcache.New(1).LRU().Build()
-	if err := cache.Set(l, &live.Info{Live: l}); err != nil {
-		t.Fatalf("写入直播信息缓存失败: %v", err)
-	}
+	cache := simplecache.New[live.Live, *live.Info]()
+	cache.Set(l, &live.Info{Live: l})
 	r := &recorder{Live: l, cache: cache, ed: ed}
 
 	r.tryRecord(context.Background())
@@ -92,7 +90,7 @@ func newTestRecorder(t *testing.T, liveId types.LiveID) *recorder {
 
 	// 创建带 instance 的 context（NewRecorder 需要 instance.Cache 和 EventDispatcher）
 	inst := &instance.Instance{
-		Cache: gcache.New(1).LRU().Build(),
+		Cache: simplecache.New[live.Live, *live.Info](),
 	}
 	ctx := context.WithValue(context.Background(), instance.Key, inst)
 	// NewDispatcher 会自动设置 inst.EventDispatcher

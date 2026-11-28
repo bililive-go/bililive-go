@@ -7,9 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluele/gcache"
-
 	"github.com/bililive-go/bililive-go/src/configs"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/types"
 )
 
@@ -174,7 +173,7 @@ func TestWrappedLiveSerializesConcurrentGetInfo(t *testing.T) {
 }
 
 func TestWrappedLiveOptionUpdateDoesNotWaitForInfoRequest(t *testing.T) {
-	cache := gcache.New(10).Build()
+	cache := simplecache.New[Live, *Info]()
 	underlying := &blockingOptionsLive{
 		infoStarted: make(chan struct{}),
 		releaseInfo: make(chan struct{}),
@@ -211,17 +210,17 @@ func TestWrappedLiveOptionUpdateDoesNotWaitForInfoRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cached, err := cache.Get(w)
+	info, err := cache.Get(w)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info := cached.(*Info); !info.AudioOnly {
+	if !info.AudioOnly {
 		t.Fatal("在途 GetInfo 的旧音频标志覆盖了热更新")
 	}
 }
 
 func TestSeedInfoUsesCurrentAudioOption(t *testing.T) {
-	cache := gcache.New(10).Build()
+	cache := simplecache.New[Live, *Info]()
 	underlying := &blockingOptionsLive{}
 	underlying.options.Store(&Options{AudioOnly: true})
 	w := NewWrappedLive(context.Background(), underlying, cache).(*WrappedLive)
@@ -239,11 +238,10 @@ func TestSeedInfoUsesCurrentAudioOption(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cached, err := cache.Get(w)
+	seeded, err := cache.Get(w)
 	if err != nil {
 		t.Fatal(err)
 	}
-	seeded := cached.(*Info)
 	if seeded.AudioOnly {
 		t.Fatal("SeedInfo 用初始化旧结果覆盖了当前音频选项")
 	}
@@ -256,7 +254,7 @@ func TestSeedInfoUsesCurrentAudioOption(t *testing.T) {
 }
 
 func TestAvailableStreamsCacheUpdateDoesNotWaitForInfoRequest(t *testing.T) {
-	cache := gcache.New(10).Build()
+	cache := simplecache.New[Live, *Info]()
 	underlying := &blockingOptionsLive{
 		infoStarted: make(chan struct{}),
 		releaseInfo: make(chan struct{}),
@@ -264,9 +262,7 @@ func TestAvailableStreamsCacheUpdateDoesNotWaitForInfoRequest(t *testing.T) {
 	underlying.options.Store(&Options{AudioOnly: false})
 	w := NewWrappedLive(context.Background(), underlying, cache).(*WrappedLive)
 	t.Cleanup(w.Close)
-	if err := cache.Set(w, &Info{Live: w, RoomName: "缓存标题"}); err != nil {
-		t.Fatal(err)
-	}
+	cache.Set(w, &Info{Live: w, RoomName: "缓存标题"})
 
 	released := false
 	defer func() {
@@ -294,11 +290,10 @@ func TestAvailableStreamsCacheUpdateDoesNotWaitForInfoRequest(t *testing.T) {
 		t.Fatal("展示用流列表缓存被在途平台请求阻塞")
 	}
 
-	cached, err := cache.Get(w)
+	info, err := cache.Get(w)
 	if err != nil {
 		t.Fatal(err)
 	}
-	info := cached.(*Info)
 	if len(info.AvailableStreams) != 1 || info.AvailableStreams[0].Quality != "HD" || info.AvailableStreamsUpdatedAt != 123 {
 		t.Fatalf("可用流没有合并进最新缓存: %+v", info)
 	}
@@ -308,33 +303,27 @@ func TestAvailableStreamsCacheUpdateDoesNotWaitForInfoRequest(t *testing.T) {
 	if err := <-infoDone; err != nil {
 		t.Fatal(err)
 	}
-	cached, err = cache.Get(w)
+	info, err = cache.Get(w)
 	if err != nil {
 		t.Fatal(err)
 	}
-	info = cached.(*Info)
 	if len(info.AvailableStreams) != 1 || info.AvailableStreams[0].Quality != "HD" || info.AvailableStreamsUpdatedAt != 123 {
 		t.Fatalf("平台请求提交覆盖了录制器刚更新的可用流: %+v", info)
 	}
 }
 
 func TestSetCachedInfoPreservesStreamsUpdatedInSameSecond(t *testing.T) {
-	cache := gcache.New(10).Build()
+	cache := simplecache.New[Live, *Info]()
 	underlying := &blockingOptionsLive{}
 	underlying.options.Store(&Options{})
 	wrapped := NewWrappedLive(context.Background(), underlying, cache).(*WrappedLive)
 	t.Cleanup(wrapped.Close)
-	if err := cache.Set(wrapped, &Info{AvailableStreams: []*AvailableStreamInfo{{Quality: "HD"}}, AvailableStreamsUpdatedAt: 123}); err != nil {
-		t.Fatal(err)
-	}
-	if err := wrapped.setCachedInfo(&Info{RoomName: "刷新后的标题", AvailableStreamsUpdatedAt: 123}); err != nil {
-		t.Fatal(err)
-	}
-	cached, err := cache.Get(wrapped)
+	cache.Set(wrapped, &Info{AvailableStreams: []*AvailableStreamInfo{{Quality: "HD"}}, AvailableStreamsUpdatedAt: 123})
+	wrapped.setCachedInfo(&Info{RoomName: "刷新后的标题", AvailableStreamsUpdatedAt: 123})
+	info, err := cache.Get(wrapped)
 	if err != nil {
 		t.Fatal(err)
 	}
-	info := cached.(*Info)
 	if info.RoomName != "刷新后的标题" || len(info.AvailableStreams) != 1 || info.AvailableStreams[0].Quality != "HD" {
 		t.Fatalf("同秒刷新丢失可用流列表: %+v", info)
 	}
