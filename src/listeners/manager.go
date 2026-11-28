@@ -55,7 +55,10 @@ func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
 
 		// 原子地替换 Lives map 中的条目（删除旧 InitializingLive，添加新 wrappedLive）
 		inst.Lives.ReplaceKey(oldLiveId, wrappedLive.GetLiveId(), wrappedLive)
-		if inst.Cache != nil {
+		// 禁用旧包装器后续缓存写入并立即清理，防止同步交接返回后旧 WrappedLive.GetInfo() 将旧键重新写回
+		if wl, ok := initializingLive.(*live.WrappedLive); ok {
+			wl.EvictCache()
+		} else if inst.Cache != nil {
 			inst.Cache.Remove(initializingLive)
 		}
 

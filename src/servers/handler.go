@@ -1019,7 +1019,9 @@ func removeLiveImpl(ctx context.Context, live live.Live) error {
 		}
 	}
 	inst.Lives.Delete(liveId)
-	if inst.Cache != nil {
+	if evictor, ok := live.(interface{ EvictCache() }); ok {
+		evictor.EvictCache()
+	} else if inst.Cache != nil {
 		inst.Cache.Remove(live)
 	}
 	if _, err := configs.RemoveLiveRoomByUrl(live.GetRawUrl()); err != nil {

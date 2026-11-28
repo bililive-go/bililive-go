@@ -338,7 +338,8 @@ type WrappedLive struct {
 	requestMu sync.Mutex
 	// cacheMu 只保护缓存的短时读改写。录制器更新展示用流列表时不能等待 requestMu
 	// 覆盖的平台许可排队和网络请求，否则会延迟真正的录制启动。
-	cacheMu sync.Mutex
+	cacheMu       sync.Mutex
+	cacheDisabled bool
 
 	// 请求调度相关字段
 	mu                  sync.Mutex
@@ -377,12 +378,26 @@ func (w *WrappedLive) roomOptionsControlAudioMode() bool {
 	return RoomOptionsControlAudioMode(configs.GetPlatformKeyFromUrl(w.GetRawUrl()))
 }
 
+// EvictCache 禁用本包装器后续对共享缓存的写入并立即清理已有条目。
+// 用于初始化交接或删除房间时，防止在途 GetInfo() 返回后把已废弃的旧包装器重新写回无上限缓存。
+func (w *WrappedLive) EvictCache() {
+	w.cacheMu.Lock()
+	defer w.cacheMu.Unlock()
+	w.cacheDisabled = true
+	if w.cache != nil {
+		w.cache.Remove(w)
+	}
+}
+
 func (w *WrappedLive) updateCachedInfo(update func(*Info)) {
 	if w.cache == nil {
 		return
 	}
 	w.cacheMu.Lock()
 	defer w.cacheMu.Unlock()
+	if w.cacheDisabled {
+		return
+	}
 
 	info, err := w.cache.Get(w)
 	if err != nil || info == nil {
@@ -399,6 +414,9 @@ func (w *WrappedLive) setCachedInfo(info *Info) {
 	}
 	w.cacheMu.Lock()
 	defer w.cacheMu.Unlock()
+	if w.cacheDisabled {
+		return
+	}
 
 	updated := *info
 	// GetInfo 可能在房间选项更新前已经按旧快照构造结果。选项本身已经原子替换，

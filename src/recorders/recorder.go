@@ -357,6 +357,9 @@ type recorder struct {
 	// 实际流头部信息（来自 StreamProbe 探测）
 	actualStreamInfo atomic.Pointer[streamprobe.StreamHeaderInfo]
 
+	// 录制摘要兜底主播名快照：防止删除房间先于 run()/Pipeline 回调清理共享缓存时丢失主播名或跳过摘要
+	lastHostName atomic.Pointer[string]
+
 	// 累积的录制文件信息，待录制结束后统一推送摘要
 	// recordedFilesMu 保护 recordedFiles 的并发访问：
 	// run() goroutine 中的 accumulateRecordedFiles 和 RestartRecorder 中的
@@ -384,19 +387,48 @@ type recorder struct {
 func NewRecorder(ctx context.Context, live live.Live) (Recorder, error) {
 	inst := instance.GetInstance(ctx)
 
-	return &recorder{
-		Live:            live,
-		cache:           inst.Cache,
-		startTime:       time.Now(),
-		ed:              inst.EventDispatcher.(events.Dispatcher),
-		state:           begin,
-		stop:            make(chan struct{}),
-		done:            make(chan struct{}),
-		parserLock:      new(sync.RWMutex),
+	r := &recorder{
+		Live:       live,
+		cache:      inst.Cache,
+		startTime:  time.Now(),
+		ed:         inst.EventDispatcher.(events.Dispatcher),
+		state:      begin,
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+		parserLock: new(sync.RWMutex),
 		pipelineState: &pipelineSharedState{
 			sourceNames: make(map[string]bool),
 		},
-	}, nil
+	}
+	if inst.Cache != nil {
+		if info, err := inst.Cache.Get(live); err == nil && info != nil && info.HostName != "" {
+			r.recordSummaryHostName(info.HostName)
+		}
+	}
+	return r, nil
+}
+
+func (r *recorder) recordSummaryHostName(hostName string) {
+	if hostName == "" {
+		return
+	}
+	copied := hostName
+	r.lastHostName.Store(&copied)
+}
+
+func (r *recorder) resolveSummaryHostName() (string, bool) {
+	if r.cache != nil {
+		if info, err := r.cache.Get(r.Live); err == nil && info != nil {
+			if info.HostName != "" {
+				r.recordSummaryHostName(info.HostName)
+			}
+			return info.HostName, true
+		}
+	}
+	if snapshot := r.lastHostName.Load(); snapshot != nil {
+		return *snapshot, true
+	}
+	return "", false
 }
 
 func (r *recorder) tryRecord(ctx context.Context) {
@@ -457,6 +489,9 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	r.resetRetryLogState()
 
 	info, _ := r.cache.Get(r.Live)
+	if info != nil && info.HostName != "" {
+		r.recordSummaryHostName(info.HostName)
+	}
 	if optionsControlAudioMode && recordingOptions != nil {
 		// 缓存修正与选项发布不是一个原子步骤，而且缓存也可能仍是轮询的旧结果。
 		// 本轮文件名、扩展名和解析器参数必须全部使用取流时固定的同一份音频模式。
@@ -1270,11 +1305,8 @@ func (r *recorder) sendAccumulatedSummary() {
 			merged = filterOrphanedAssFromDetails(merged)
 		}
 		r.getLogger().Infof("推送 Pipeline 录制摘要：%d 个文件", len(merged))
-		hostName := ""
+		hostName, _ := r.resolveSummaryHostName()
 		platform := r.Live.GetPlatformCNName()
-		if info, cacheErr := r.cache.Get(r.Live); cacheErr == nil && info != nil {
-			hostName = info.HostName
-		}
 		notify.SendPipelineRecordingSummary(
 			r.getLogger(),
 			hostName,
@@ -1288,13 +1320,13 @@ func (r *recorder) sendAccumulatedSummary() {
 		if len(r.recordedFiles) == 0 {
 			return
 		}
-		info, err := r.cache.Get(r.Live)
-		if err != nil || info == nil {
-			r.getLogger().WithError(err).Error("获取直播信息失败，无法推送录制摘要")
+		hostName, ok := r.resolveSummaryHostName()
+		if !ok {
+			r.getLogger().Error("获取直播信息失败，无法推送录制摘要")
 			return
 		}
 		r.getLogger().Infof("推送录制摘要：%d 个文件", len(r.recordedFiles))
-		notify.SendRecordingSummary(r.getLogger(), info.HostName, r.Live.GetPlatformCNName(), r.recordedFiles, outputPath)
+		notify.SendRecordingSummary(r.getLogger(), hostName, r.Live.GetPlatformCNName(), r.recordedFiles, outputPath)
 	}
 }
 
