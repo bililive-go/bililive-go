@@ -412,6 +412,8 @@ func (p *StreamProbe) relayConn(ctx context.Context, splicer *flvSplicer, conn *
 		stalled.Store(true)
 		conn.close()
 	})
+	// 创建后先停掉：只在 stallReader 等待上游数据期间计时，首次读取之前的任何停顿都不算断流
+	watchdog.Stop()
 	defer watchdog.Stop()
 
 	reader := &stallReader{r: src, timer: watchdog, timeout: func() time.Duration {
@@ -482,13 +484,11 @@ func (p *StreamProbe) reconnectUpstream(ctx context.Context, splicer *flvSplicer
 }
 
 // isRetryableUpstreamStatus 判断上游返回的非 200 状态码是否值得继续重试。
-// 4xx 一般意味着直播已结束或流地址已失效（404、403、410 等），重试没有意义；
-// 但 408（请求超时）和 429（临时限流）是暂时性的，与 5xx 一样留在有界退避流程里。
+// 只有明确属于暂时性故障的才重试：5xx、408（请求超时）和 429（临时限流）。
+// 其余一律停止并交回录制器重新取流：404、403、410 等说明直播已结束或流地址已失效；
+// 非 200 的 2xx/3xx 也不是"过一会儿就好"的信号，换一个新取到的地址比原地重试更可靠。
 func isRetryableUpstreamStatus(code int) bool {
-	if code == http.StatusRequestTimeout || code == http.StatusTooManyRequests {
-		return true
-	}
-	return code < 400 || code >= 500
+	return code >= 500 || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests
 }
 
 // dialUpstream 建立一条新的上游连接，timeout 限制的是"建立连接并收到响应头"的耗时
@@ -496,8 +496,10 @@ func (p *StreamProbe) dialUpstream(ctx context.Context, timeout time.Duration) (
 	connCtx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(timeout, cancel)
 	resp, err := p.openUpstream(connCtx)
-	if !timer.Stop() && err == nil {
-		// 超时回调已经触发，这条连接已被取消，不能再用
+	// 无论成败都立即停掉定时器；Stop 返回 false 说明超时回调已经触发
+	timedOut := !timer.Stop()
+	if err == nil && timedOut {
+		// 这条连接已被取消，不能再用
 		resp.Body.Close()
 		err = fmt.Errorf("连接上游超时（%v）", timeout)
 	}

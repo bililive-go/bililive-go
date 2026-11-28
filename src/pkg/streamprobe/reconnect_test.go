@@ -646,7 +646,8 @@ func TestIsRetryableUpstreamStatus(t *testing.T) {
 		http.StatusInternalServerError: true,
 		http.StatusBadGateway:          true,
 		http.StatusServiceUnavailable:  true,
-		http.StatusFound:               true, // 未跟随的重定向等非常规响应：交给有界重试，不当成"直播结束"
+		http.StatusNoContent:           false, // 非 200 的 2xx/3xx 不是暂时性故障，交回录制器重新取流
+		http.StatusFound:               false,
 		http.StatusBadRequest:          false,
 		http.StatusUnauthorized:        false,
 		http.StatusForbidden:           false,
@@ -728,6 +729,35 @@ func TestStreamProbeReconnectsHintedFLV(t *testing.T) {
 			}
 			if got := upstream.requests.Load(); got != wantRequests {
 				t.Fatalf("上游请求数 = %d，期望 %d", got, wantRequests)
+			}
+		})
+	}
+}
+
+// 被当作 FLV 交给探测代理、但实际内容不是 FLV（例如流信息标错了格式）：必须原样透传给下载器，
+// 一个字节都不能少，也不能当成"可重连的中断"去反复连接上游。
+func TestStreamProbePassesThroughNonFLVContent(t *testing.T) {
+	payload := bytes.Repeat([]byte("this is definitely not an FLV stream. "), 64)
+	opaque := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(payload)
+	}
+	tests := []struct {
+		name, pathAndQuery, format string
+		rc                         *ReconnectConfig
+	}{
+		{"开启重连且流信息误标为flv", "/live/stream", "flv", &ReconnectConfig{StallTimeout: 5 * time.Second, GiveUpAfter: 10 * time.Second}},
+		{"未开启重连且路径带.flv", "/live/stream.flv", "", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream := newFakeUpstream(t, opaque, opaque)
+			probe := startTestProbeAt(t, upstream, tt.pathAndQuery, tt.format, tt.rc)
+			if data := readProbe(t, probe); !bytes.Equal(data, payload) {
+				t.Fatalf("非 FLV 内容应原样透传: 得到 %d 字节（开头 %q），期望 %d 字节", len(data), data[:min(len(data), 16)], len(payload))
+			}
+			if got := upstream.requests.Load(); got != 1 {
+				t.Fatalf("非 FLV 内容不应触发重连，上游请求数 = %d", got)
 			}
 		})
 	}
