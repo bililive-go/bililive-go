@@ -8,7 +8,37 @@ import (
 
 	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/live"
+	"github.com/bililive-go/bililive-go/src/types"
 )
+
+func TestBaseLiveLoggerRoomIDSync(t *testing.T) {
+	u, err := url.Parse("https://cdn.example.com/live/stream.m3u8?channel=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// NewBaseLiveWithId 传入自定义 LiveId 时应同步绑定到 Logger
+	customID := types.LiveID("custom-live-id-123")
+	withCustom := NewBaseLiveWithId(u, customID)
+	if withCustom.GetLiveId() != customID {
+		t.Fatalf("期望 LiveId=%s，实际=%s", customID, withCustom.GetLiveId())
+	}
+	if withCustom.GetLogger().GetRoomID() != string(customID) {
+		t.Fatalf("期望 Logger roomID=%s，实际=%s", customID, withCustom.GetLogger().GetRoomID())
+	}
+
+	// NewBaseLiveWithId 传入空 ID 时回退为默认 ID 且与 Logger 保持一致
+	withDefault := NewBaseLiveWithId(u, "")
+	if withDefault.GetLiveId() == "" || withDefault.GetLogger().GetRoomID() != string(withDefault.GetLiveId()) {
+		t.Fatalf("默认构造的 LiveId(%s) 与 Logger roomID(%s) 不一致", withDefault.GetLiveId(), withDefault.GetLogger().GetRoomID())
+	}
+
+	// SetLiveIdByString 更新 LiveId 时必须同步更新 Logger 的 roomID
+	withDefault.SetLiveIdByString(u.Host + u.Path + "?" + u.RawQuery)
+	if withDefault.GetLogger().GetRoomID() != string(withDefault.GetLiveId()) {
+		t.Fatalf("SetLiveIdByString 后 Logger roomID(%s) 未同步为 LiveId(%s)", withDefault.GetLogger().GetRoomID(), withDefault.GetLiveId())
+	}
+}
 
 func TestRecordingOptionsVersionTracksRelevantChanges(t *testing.T) {
 	previousConfig := configs.GetCurrentConfig()

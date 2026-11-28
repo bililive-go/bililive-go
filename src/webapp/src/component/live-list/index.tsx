@@ -2146,6 +2146,8 @@ class LiveList extends React.Component<Props, IState> {
                             borderBottom: '1px solid #e8e8e8',
                             marginBottom: 16,
                             display: 'flex',
+                            flexWrap: 'wrap',
+                            gap: '8px',
                             justifyContent: 'space-between',
                             alignItems: 'center'
                         }}>
@@ -2154,7 +2156,7 @@ class LiveList extends React.Component<Props, IState> {
                                 <span style={{ fontSize: '20px', fontWeight: 600, color: 'rgba(0,0,0,0.85)', marginRight: 12 }}>直播间列表</span>
                                 <span style={{ fontSize: '14px', color: 'rgba(0,0,0,0.45)' }}>Room List</span>
                             </div>
-                            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
                                 <Tooltip title={this.state.enableListSSE
                                     ? "实时更新已启用：列表变化将自动同步"
                                     : "实时更新已禁用：需手动刷新页面查看变化"}>
@@ -2213,6 +2215,8 @@ class LiveList extends React.Component<Props, IState> {
                             borderBottom: '1px solid #e8e8e8',
                             marginBottom: 16,
                             display: 'flex',
+                            flexWrap: 'wrap',
+                            gap: '8px',
                             justifyContent: 'space-between',
                             alignItems: 'center'
                         }}>

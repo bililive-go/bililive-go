@@ -8,6 +8,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/live/internal"
+	"github.com/bililive-go/bililive-go/src/types"
 )
 
 func init() {
@@ -17,8 +18,15 @@ func init() {
 type builder struct{}
 
 func (b *builder) Build(originalLive live.Live, url *url.URL) (live.Live, error) {
+	// 保留原始 Live 计算出的 LiveId（例如带查询参数区分频道的自定义 M3U8），
+	// 并通过 NewBaseLiveWithId 同步初始化 Logger 的 roomID，避免启动去重误判或实时日志路由错乱。
+	var liveID types.LiveID
+	if originalLive != nil {
+		liveID = originalLive.GetLiveId()
+	}
+	base := internal.NewBaseLiveWithId(url, liveID)
 	return &InitializingLive{
-		BaseLive:     internal.NewBaseLive(url),
+		BaseLive:     base,
 		OriginalLive: originalLive,
 	}, nil
 }
