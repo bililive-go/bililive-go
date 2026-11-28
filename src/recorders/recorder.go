@@ -539,6 +539,9 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	if resolvedConfig.Feature.EnableFlvProxySegment && downloaderType == configs.DownloaderFFmpeg {
 		parserCfg["use_flv_proxy"] = "true"
 	}
+	if resolvedConfig.Feature.FfmpegReconnect {
+		parserCfg["ffmpeg_reconnect"] = "true"
+	}
 
 	// 预测本次录制最终使用的 parser：除显式选择 ffmpeg 外，bililive-recorder（工具不可用
 	// 或非 FLV 流）与 native（非 FLV 流）在回退后同样会使用 ffmpeg。传 nil logger 避免与

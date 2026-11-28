@@ -115,6 +115,10 @@ func DecorateConfigNode(node *yaml.Node) {
 # 当检测到视频编码参数变化（新的 SPS/PPS）时，会主动断开连接触发 FFmpeg 分段
 # 这可以避免因编码参数变化导致的花屏问题
 # 注意：启用后会在本地启动一个 FLV 代理服务器，FFmpeg 从代理读取流`, "")
+		setFieldComment(featureNode, "ffmpeg_reconnect",
+			`# FFmpeg 断线自动重连（仅对 FFmpeg 下载器的 http/https 流生效，默认关闭）
+# 网络切换（有线 <-> WiFi）等短暂断网时，FFmpeg 会在同一进程内重连并继续写同一个文件，
+# 避免同一场直播被切成多个文件。启用后建议将 timeout_in_us 适当调大（如 15000000）`, "")
 	}
 }
 

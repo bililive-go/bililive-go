@@ -47,7 +47,8 @@ func (b *builder) Build(cfg map[string]string, logger *livelogger.LiveLogger) (p
 		timeoutInUs: cfg["timeout_in_us"],
 		audioOnly:   audioOnly,
 		useFlvProxy: useFlvProxy,
-		logger:      logger,
+		reconnect:   cfg["ffmpeg_reconnect"] == "true",
+		logger:     logger,
 	}, nil
 }
 
@@ -60,6 +61,7 @@ type Parser struct {
 	timeoutInUs string
 	audioOnly   bool
 	useFlvProxy bool // 是否使用 FLV 代理分段
+	reconnect   bool // 是否启用 FFmpeg http 重连
 
 	statusReq  chan struct{}
 	statusResp chan map[string]interface{}
@@ -236,6 +238,7 @@ func (p *Parser) ParseLiveStream(ctx context.Context, streamUrlInfo *live.Stream
 		referer:     referer,
 		useProxy:    useProxy,
 		rateLimit:   url.Hostname() != "localhost" && !useProxy,
+		reconnect:   p.reconnect,
 	})
 
 	// 只录音频模式：添加 -vn 参数忽略视频流
@@ -310,6 +313,7 @@ type inputArgs struct {
 	referer     string
 	useProxy    bool
 	rateLimit   bool
+	reconnect   bool // 是否为 http/https 输入启用 -reconnect 系列参数
 }
 
 // buildInputArgs 组装 FFmpeg 的输入侧参数。
@@ -344,10 +348,34 @@ func buildInputArgs(a inputArgs) []string {
 	if extraHeaders := buildExtraHeaders(a.headers); extraHeaders != "" {
 		args = append(args, "-headers", extraHeaders)
 	}
+	args = append(args, buildReconnectArgs(a.reconnect, a.inputURL)...)
 	return append(args,
 		"-rw_timeout", a.timeoutInUs,
 		"-i", a.inputURL,
 	)
+}
+
+// buildReconnectArgs 返回 http/https 输入的重连参数。
+//
+// -reconnect 是 http 协议的私有选项，用于 rtmp/rtsp 等协议会报 "Option reconnect not found"，
+// 因此必须按 scheme 判断。-reconnect_streamed 对不可 seek 的直播流是必需的。
+// 刻意不加 -reconnect_at_eof：直播结束后会不断重连已关闭的流。
+func buildReconnectArgs(enabled bool, inputURL string) []string {
+	if !enabled {
+		return nil
+	}
+	u, err := url.Parse(inputURL)
+	if err != nil {
+		return nil
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil
+	}
+	return []string{
+		"-reconnect", "1",
+		"-reconnect_streamed", "1",
+		"-reconnect_delay_max", "5",
+	}
 }
 
 // buildExtraHeaders 把除 User-Agent/Referer 外的请求头合并成 ffmpeg `-headers` 需要的单个字符串

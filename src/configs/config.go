@@ -61,6 +61,11 @@ type Feature struct {
 	// 当检测到视频编码参数变化（新的 SPS/PPS）时，会主动断开连接触发 FFmpeg 分段
 	// 这可以避免因编码参数变化导致的花屏问题
 	EnableFlvProxySegment bool `yaml:"enable_flv_proxy_segment,omitempty" json:"enable_flv_proxy_segment,omitempty"`
+
+	// FfmpegReconnect 为 FFmpeg 的 http/https 输入启用自动重连（默认关闭）
+	// 网络切换（有线 ↔ WiFi）等短暂断网时，FFmpeg 在同一进程内重连并继续写同一个文件，
+	// 避免同一场直播被切成多个文件。仅对 FFmpeg 下载器生效。
+	FfmpegReconnect bool `yaml:"ffmpeg_reconnect,omitempty" json:"ffmpeg_reconnect,omitempty"`
 }
 
 // GetEffectiveDownloaderType 获取实际生效的下载器类型

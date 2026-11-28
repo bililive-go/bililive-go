@@ -2538,6 +2538,9 @@ func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[st
 		if enableFlvProxySegment, ok := feature["enable_flv_proxy_segment"].(bool); ok {
 			oc.Feature.EnableFlvProxySegment = enableFlvProxySegment
 		}
+		if ffmpegReconnect, ok := feature["ffmpeg_reconnect"].(bool); ok {
+			oc.Feature.FfmpegReconnect = ffmpegReconnect
+		}
 	}
 
 	// 也支持直接在顶层设置 downloader_type（简化前端逻辑）
