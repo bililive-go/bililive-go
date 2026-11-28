@@ -95,10 +95,13 @@ func getStreamUrlsFromXingXiuStreamInfoList(streamInfoList []gjson.Result) ([]*u
 		}
 	}
 
-	urls := append(txUrls, otherUrls...)
-	if len(urls) == 0 {
+	total := len(txUrls) + len(otherUrls)
+	if total == 0 {
 		return nil, fmt.Errorf("未找到有效的虎牙直播流地址（共 %d 条候选，最后错误: %w）", len(streamInfoList), lastErr)
 	}
+	urls := make([]*url.URL, 0, total)
+	urls = append(urls, txUrls...)
+	urls = append(urls, otherUrls...)
 	return urls, nil
 }
 

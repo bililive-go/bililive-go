@@ -57,6 +57,22 @@ func TestBuildValidStreamURL(t *testing.T) {
 			wantURL:     "http://al.flv.huya.com/src/stream01.flv?k=v",
 		},
 		{
+			name:        "空 query 不拼接多余问号",
+			sFlvUrl:     "http://tx.flv.huya.com/src",
+			sStreamName: "stream01",
+			suffix:      "flv",
+			query:       "",
+			wantURL:     "http://tx.flv.huya.com/src/stream01.flv",
+		},
+		{
+			name:        "纯空白 query 不拼接多余问号",
+			sFlvUrl:     "https://tx.flv.huya.com/src/",
+			sStreamName: "stream01",
+			suffix:      "flv",
+			query:       "  \t ",
+			wantURL:     "https://tx.flv.huya.com/src/stream01.flv",
+		},
+		{
 			name:        "空 sFlvUrl 应被拒绝",
 			sFlvUrl:     "",
 			sStreamName: "stream01",
@@ -182,6 +198,17 @@ func TestGetStreamUrlsFromGameStreamInfoJson(t *testing.T) {
 		assert.Equal(t, "/src/room123.flv", urls[0].Path)
 		assert.Contains(t, urls[0].RawQuery, "wsSecret=")
 		assert.Contains(t, urls[0].RawQuery, "ctype=huya_live")
+	})
+
+	t.Run("带首尾空白的合法字段自动清理后解析", func(t *testing.T) {
+		raw := fmt.Sprintf(`{"sFlvUrl":"  https://tx.flv.huya.com/src/  ","sStreamName":" room123 ","sFlvAntiCode":%q}`, validAntiCode)
+		urls, err := getStreamUrlsFromGameStreamInfoJson(gjson.Parse(raw))
+		require.NoError(t, err)
+		require.Len(t, urls, 1)
+		assert.Equal(t, "https", urls[0].Scheme)
+		assert.Equal(t, "tx.flv.huya.com", urls[0].Host)
+		assert.Equal(t, "/src/room123.flv", urls[0].Path)
+		assert.Contains(t, urls[0].RawQuery, "wsSecret=")
 	})
 
 	invalidCases := []struct {
@@ -337,6 +364,22 @@ func TestGetStreamUrlsFromXingXiuStreamInfoList(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, urls, 1)
 		assert.Equal(t, "http://al.flv.huya.com/src/valid_al.flv?wsSecret=3", urls[0].String())
+	})
+
+	t.Run("sFlvAntiCode 为空时不拼接多余问号", func(t *testing.T) {
+		raw := `[
+			{
+				"sCdnType":"TX",
+				"sFlvUrl":"https://tx.flv.huya.com/src",
+				"sStreamName":"stream_no_query",
+				"sFlvUrlSuffix":"flv",
+				"sFlvAntiCode":""
+			}
+		]`
+		urls, err := getStreamUrlsFromXingXiuStreamInfoList(gjson.Parse(raw).Array())
+		require.NoError(t, err)
+		require.Len(t, urls, 1)
+		assert.Equal(t, "https://tx.flv.huya.com/src/stream_no_query.flv", urls[0].String())
 	})
 
 	t.Run("全部条目无效时返回清晰错误", func(t *testing.T) {

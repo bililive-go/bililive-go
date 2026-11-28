@@ -137,7 +137,8 @@ func validateStreamURL(rawURL string) (*url.URL, error) {
 }
 
 // buildValidStreamURL 校验流核心字段并拼接解析为合法的 http/https 流地址。
-// sFlvUrl 或 sStreamName 为空（含纯空白）时返回错误；suffix 为空时默认回退为 "flv"。
+// sFlvUrl 或 sStreamName 为空（含纯空白）时返回错误；suffix 为空时默认回退为 "flv"；
+// query 为空（含纯空白）时不拼接多余的 "?"。
 func buildValidStreamURL(sFlvUrl, sStreamName, suffix, query string) (*url.URL, error) {
 	baseURL := strings.TrimSpace(sFlvUrl)
 	streamName := strings.TrimSpace(sStreamName)
@@ -149,6 +150,9 @@ func buildValidStreamURL(sFlvUrl, sStreamName, suffix, query string) (*url.URL, 
 		cleanSuffix = "flv"
 	}
 
-	rawURL := fmt.Sprintf("%s/%s.%s?%s", strings.TrimRight(baseURL, "/"), streamName, cleanSuffix, query)
+	rawURL := fmt.Sprintf("%s/%s.%s", strings.TrimRight(baseURL, "/"), streamName, cleanSuffix)
+	if cleanQuery := strings.TrimSpace(query); cleanQuery != "" {
+		rawURL = fmt.Sprintf("%s?%s", rawURL, cleanQuery)
+	}
 	return validateStreamURL(rawURL)
 }

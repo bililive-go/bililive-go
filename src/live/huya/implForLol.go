@@ -94,7 +94,8 @@ func GetStreamInfos_ForLol(l *Live) (infos []*live.StreamUrlInfo, err error) {
 }
 
 // selectStreamUrlsFromGameStreamInfoList 从 startIndex 开始轮询全部候选流条目，
-// 跳过无效条目并收集所有有效流地址；若全部条目均无效则返回错误。
+// 跳过无效条目并收集所有有效流地址（首条保留按 startIndex 轮换语义，其余有效条目作为备用候选）；
+// 若全部条目均无效则返回错误。
 func selectStreamUrlsFromGameStreamInfoList(streamInfoJsons []gjson.Result, startIndex int) (urls []*url.URL, nextCdnIndex int, err error) {
 	if len(streamInfoJsons) == 0 {
 		return nil, 0, fmt.Errorf("gameStreamInfoList not found")
@@ -133,8 +134,9 @@ func getStreamUrlsFromGameStreamInfoJson(gameStreamInfoJson gjson.Result) (us []
 	sFlvUrl := gameStreamInfoJson.Get("sFlvUrl").String()
 
 	// 先校验必填字段，避免空值参与签名计算或拼出 "/.flv?..." 等非法地址
+	cleanFlvUrl := strings.TrimSpace(sFlvUrl)
 	cleanStreamName := strings.TrimSpace(sStreamName)
-	if strings.TrimSpace(sFlvUrl) == "" || cleanStreamName == "" {
+	if cleanFlvUrl == "" || cleanStreamName == "" {
 		return nil, fmt.Errorf("无效的虎牙流信息: sFlvUrl=%q, sStreamName=%q", sFlvUrl, sStreamName)
 	}
 
@@ -145,7 +147,7 @@ func getStreamUrlsFromGameStreamInfoJson(gameStreamInfoJson gjson.Result) (us []
 	if err != nil {
 		return nil, err
 	}
-	u, err := buildValidStreamURL(sFlvUrl, sStreamName, "flv", query)
+	u, err := buildValidStreamURL(cleanFlvUrl, cleanStreamName, "flv", query)
 	if err != nil {
 		return nil, err
 	}
