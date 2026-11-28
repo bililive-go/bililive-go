@@ -391,7 +391,6 @@ func EvictLiveCache(cache simplecache.Cache[Live, *Info], l Live) {
 	}
 	if evictor, ok := l.(CacheEvictor); ok {
 		evictor.EvictCache()
-		return
 	}
 	if cache != nil {
 		cache.Remove(l)

@@ -236,3 +236,24 @@ func TestWrappedLiveEvictCacheCascadesToNestedWrapper(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0, cache.Len(), "级联驱逐后内外层均不得再次写回缓存")
 }
+
+// TestEvictLiveCacheRemovesFromExternalCacheEvenWhenInnerCacheDiffers 验证当 WrappedLive
+// 内部 cache 为 nil 或指向另一缓存实例时，EvictLiveCache 仍会从外部传入的 cache 中移除该条目。
+func TestEvictLiveCacheRemovesFromExternalCacheEvenWhenInnerCacheDiffers(t *testing.T) {
+	externalCache := simplecache.New[Live, *Info]()
+	base := &handoverMockLive{
+		rawURL: "https://live.bilibili.com/10003",
+		liveID: types.LiveID("live-external-10003"),
+		opts:   MustNewOptions(),
+		logger: livelogger.New(1024, nil),
+	}
+	wrapped := NewWrappedLive(context.Background(), base, nil).(*WrappedLive)
+	defer wrapped.Close()
+
+	externalCache.Set(wrapped, &Info{Live: wrapped, HostName: "外部缓存主播"})
+	require.True(t, externalCache.Has(wrapped))
+
+	EvictLiveCache(externalCache, wrapped)
+	assert.False(t, externalCache.Has(wrapped), "即使 WrappedLive 内部 cache 为 nil，也应从外部传入的 cache 中清除")
+	assert.Equal(t, 0, externalCache.Len())
+}
