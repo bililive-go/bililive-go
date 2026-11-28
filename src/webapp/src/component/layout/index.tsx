@@ -219,7 +219,6 @@ const LayoutShell: React.FC<Props> = ({ children }) => {
                             <Button
                                 type="text"
                                 icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
-                                aria-label={collapsed ? '展开菜单' : '收起菜单'}
                                 aria-expanded={!collapsed}
                                 onClick={toggleCollapsed}
                                 style={{

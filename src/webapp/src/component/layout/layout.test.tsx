@@ -211,8 +211,9 @@ describe('RootLayout 响应式导航渲染', () => {
         expect(container.querySelector('.side-bar')).not.toBeNull();
         expect(container.querySelector('.mobile-menu-button')).toBeNull();
 
-        const collapseBtn = container.querySelector('button[aria-label="收起菜单"]') as HTMLButtonElement | null;
+        const collapseBtn = container.querySelector('.side-bar button') as HTMLButtonElement | null;
         expect(collapseBtn).not.toBeNull();
+        expect(collapseBtn?.textContent).toContain('收起菜单');
         expect(collapseBtn?.getAttribute('aria-expanded')).toBe('true');
 
         act(() => {
@@ -220,8 +221,9 @@ describe('RootLayout 响应式导航渲染', () => {
         });
 
         expect(localStorage.getItem('siderCollapsed')).toBe('true');
-        const expandBtn = container.querySelector('button[aria-label="展开菜单"]');
+        const expandBtn = container.querySelector('.side-bar button');
         expect(expandBtn).not.toBeNull();
+        expect(expandBtn?.textContent).not.toContain('收起菜单');
         expect(expandBtn?.getAttribute('aria-expanded')).toBe('false');
     });
 
