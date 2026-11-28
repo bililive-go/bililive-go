@@ -69,7 +69,7 @@ var (
 	// bililive-recorder -> ffmpeg -> native
 	newParser = func(u *url.URL, downloaderType configs.DownloaderType, cfg map[string]string, logger *livelogger.LiveLogger) (parser.Parser, error) {
 		// 判断是否为 FLV 流
-		isFLV := strings.Contains(u.Path, ".flv")
+		isFLV := strings.Contains(strings.ToLower(u.Path), ".flv")
 
 		// 根据下载器类型选择 parser，并实现回退逻辑
 		parserName := resolveParserName(downloaderType, isFLV, logger)
@@ -516,7 +516,7 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	r.currentStreamHeaders = streamInfo.HeadersForDownloader
 	r.currentFileLock.Unlock()
 
-	if strings.Contains(url.Path, "m3u8") {
+	if strings.Contains(strings.ToLower(url.Path), "m3u8") || strings.EqualFold(streamInfo.Format, "hls") {
 		fileName = fileName[:len(fileName)-4] + ".ts"
 	}
 
@@ -548,7 +548,7 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	// 直接否决。只有当前直播间实际取不到 FFmpeg 且后台仍在 checking/downloading
 	// 时才等待；终态后仍取不到则直接返回，不再连接上游 / 启动 StreamProbe，避免
 	// FFmpeg 缺失或下载失败时每 5 秒重试都触碰直播源、触发平台限流。
-	if resolveParserName(downloaderType, strings.Contains(url.Path, ".flv"), nil) == ffmpeg.Name {
+	if resolveParserName(downloaderType, strings.Contains(strings.ToLower(url.Path), ".flv"), nil) == ffmpeg.Name {
 		_, ffmpegPathErr := utils.GetFFmpegPathForLive(ctx, r.Live)
 		ffmpegState := tools.GetFFmpegStatus().State
 		if ffmpegPathErr != nil && resolvedConfig.FfmpegPath != "" {
@@ -1872,7 +1872,7 @@ func (r *recorder) saveCurrentStreamInfo(s *live.StreamUrlInfo) {
 	// 格式
 	format := strings.ToLower(s.Format)
 	if format == "" && s.Url != nil {
-		urlPath := s.Url.Path
+		urlPath := strings.ToLower(s.Url.Path)
 		if strings.Contains(urlPath, ".flv") {
 			format = "flv"
 		} else if strings.Contains(urlPath, "m3u8") {
@@ -1924,7 +1924,7 @@ func (r *recorder) updateAvailableStreams(ctx context.Context, streamInfos []*li
 		// 格式
 		format := strings.ToLower(s.Format)
 		if format == "" && s.Url != nil {
-			urlPath := s.Url.Path
+			urlPath := strings.ToLower(s.Url.Path)
 			if strings.Contains(urlPath, ".flv") {
 				format = "flv"
 			} else if strings.Contains(urlPath, "m3u8") {

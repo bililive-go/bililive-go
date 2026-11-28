@@ -193,6 +193,9 @@ func TestGetPlatformKeyFromUrl(t *testing.T) {
 		{"https://v.douyin.com/abc", "douyin"},
 		{"https://www.douyu.com/room/123", "douyu"},
 		{"https://play.sooplive.com/mbntv", "sooplive"},
+		{"https://cdn.example.com/live/stream.m3u8", PlatformKeyM3U8},
+		{"https://cdn.example.com/live/stream.M3U8?token=abc", PlatformKeyM3U8},
+		{"https://live.bilibili.com/123456.m3u8", "bilibili"},
 		{"https://unknown.domain.com/room", "unknown.domain.com"},
 		{"invalid-url", ""},
 	}

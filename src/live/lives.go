@@ -57,6 +57,7 @@ func SetPlatformReadinessChecker(checker PlatformReadinessChecker) {
 
 var (
 	m                               = make(map[string]Builder)
+	fallbackBuilders                []FallbackBuilder
 	InitializingLiveBuilderInstance InitializingLiveBuilder
 )
 
@@ -64,13 +65,41 @@ func Register(domain string, b Builder) {
 	m[domain] = b
 }
 
+// RegisterFallback 注册兜底平台构建器。
+// 只有当 URL 的 host 未命中任何已注册平台时，才会按注册顺序依次调用其 Match 方法，
+// 确保既有平台的域名绝不会被兜底构建器劫持。
+func RegisterFallback(b FallbackBuilder) {
+	fallbackBuilders = append(fallbackBuilders, b)
+}
+
 func getBuilder(domain string) (Builder, bool) {
 	builder, ok := m[domain]
 	return builder, ok
 }
 
+func resolveBuilder(u *url.URL) (Builder, bool) {
+	if u == nil {
+		return nil, false
+	}
+	if builder, ok := getBuilder(u.Host); ok {
+		return builder, true
+	}
+	for _, fb := range fallbackBuilders {
+		if fb.Match(u) {
+			return fb, true
+		}
+	}
+	return nil, false
+}
+
 type Builder interface {
 	Build(*url.URL) (Live, error)
+}
+
+// FallbackBuilder 用于按 URL 特征（而非固定域名）兜底匹配的平台构建器（例如自定义 M3U8 直链）。
+type FallbackBuilder interface {
+	Builder
+	Match(*url.URL) bool
 }
 
 type InitializingLiveBuilder interface {
@@ -942,7 +971,7 @@ func New(ctx context.Context, room *configs.LiveRoom, cache gcache.Cache) (live 
 	if err != nil {
 		return nil, err
 	}
-	builder, ok := getBuilder(url.Host)
+	builder, ok := resolveBuilder(url)
 	if !ok {
 		return nil, errors.New("not support this url")
 	}
@@ -984,7 +1013,7 @@ func NewInitializing(ctx context.Context, room *configs.LiveRoom, cache gcache.C
 	if err != nil {
 		return nil, err
 	}
-	builder, ok := getBuilder(u.Host)
+	builder, ok := resolveBuilder(u)
 	if !ok {
 		return nil, errors.New("not support this url")
 	}
