@@ -8,13 +8,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluele/gcache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/live"
 	_ "github.com/bililive-go/bililive-go/src/live/system"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 )
 
 type stubKnownBuilder struct {
@@ -82,7 +82,7 @@ func TestGetInfo_Online(t *testing.T) {
 
 	rawURL := srv.URL + "/live/cctv1.m3u8"
 	room := &configs.LiveRoom{Url: rawURL, IsListening: true}
-	l, err := live.New(context.Background(), room, gcache.New(4).Build())
+	l, err := live.New(context.Background(), room, simplecache.New[live.Live, *live.Info]())
 	require.NoError(t, err)
 	defer l.Close()
 
@@ -108,7 +108,7 @@ func TestGetInfo_OnlineWithBOMAndGenericPlaylistName(t *testing.T) {
 
 	rawURL := srv.URL + "/channels/room42/index.M3U8?token=xyz&hd=1"
 	room := &configs.LiveRoom{Url: rawURL, IsListening: true, NickName: "自定义频道"}
-	l, err := live.New(context.Background(), room, gcache.New(4).Build())
+	l, err := live.New(context.Background(), room, simplecache.New[live.Live, *live.Info]())
 	require.NoError(t, err)
 	defer l.Close()
 
@@ -131,7 +131,7 @@ func TestGetInfo_OfflineOn404(t *testing.T) {
 
 	rawURL := srv.URL + "/live/offline.m3u8"
 	room := &configs.LiveRoom{Url: rawURL}
-	l, err := live.New(context.Background(), room, gcache.New(4).Build())
+	l, err := live.New(context.Background(), room, simplecache.New[live.Live, *live.Info]())
 	require.NoError(t, err)
 	defer l.Close()
 
@@ -151,7 +151,7 @@ func TestGetInfo_OfflineOnNonM3U8Content(t *testing.T) {
 
 	rawURL := srv.URL + "/live/html_page.m3u8"
 	room := &configs.LiveRoom{Url: rawURL}
-	l, err := live.New(context.Background(), room, gcache.New(4).Build())
+	l, err := live.New(context.Background(), room, simplecache.New[live.Live, *live.Info]())
 	require.NoError(t, err)
 	defer l.Close()
 
@@ -167,7 +167,7 @@ func TestGetInfo_OfflineOnNetworkError(t *testing.T) {
 	srv.Close()
 
 	room := &configs.LiveRoom{Url: unreachableURL}
-	l, err := live.New(context.Background(), room, gcache.New(4).Build())
+	l, err := live.New(context.Background(), room, simplecache.New[live.Live, *live.Info]())
 	require.NoError(t, err)
 	defer l.Close()
 
@@ -187,7 +187,7 @@ func TestGetInfo_LargePlaylistTruncatedSafely(t *testing.T) {
 
 	rawURL := srv.URL + "/live/large.m3u8"
 	room := &configs.LiveRoom{Url: rawURL}
-	l, err := live.New(context.Background(), room, gcache.New(4).Build())
+	l, err := live.New(context.Background(), room, simplecache.New[live.Live, *live.Info]())
 	require.NoError(t, err)
 	defer l.Close()
 
@@ -284,10 +284,10 @@ func TestDistinctLiveIDAndRoomNameForDifferentQueryParams(t *testing.T) {
 	assert.NotEqual(t, l1.GetLiveId(), l2.GetLiveId(), "不同 query 参数的 M3U8 应生成不同的 LiveId")
 
 	// 验证通过启动路径 NewInitializing 创建时同样保留各自的 query LiveId，避免重启去重跳过
-	init1, err := live.NewInitializing(context.Background(), &configs.LiveRoom{Url: u1.String()}, gcache.New(4).Build(), nil)
+	init1, err := live.NewInitializing(context.Background(), &configs.LiveRoom{Url: u1.String()}, simplecache.New[live.Live, *live.Info](), nil)
 	require.NoError(t, err)
 	defer init1.Close()
-	init2, err := live.NewInitializing(context.Background(), &configs.LiveRoom{Url: u2.String()}, gcache.New(4).Build(), nil)
+	init2, err := live.NewInitializing(context.Background(), &configs.LiveRoom{Url: u2.String()}, simplecache.New[live.Live, *live.Info](), nil)
 	require.NoError(t, err)
 	defer init2.Close()
 
@@ -338,7 +338,7 @@ func TestAudioOnlyOptionPropagatedAndUpdatable(t *testing.T) {
 
 	rawURL := srv.URL + "/live/radio.m3u8"
 	room := &configs.LiveRoom{Url: rawURL, IsListening: true, AudioOnly: true}
-	cache := gcache.New(4).Build()
+	cache := simplecache.New[live.Live, *live.Info]()
 	l, err := live.New(context.Background(), room, cache)
 	require.NoError(t, err)
 	defer l.Close()
@@ -353,7 +353,7 @@ func TestAudioOnlyOptionPropagatedAndUpdatable(t *testing.T) {
 	require.NoError(t, l.UpdateLiveOptionsbyConfig(context.Background(), room))
 	cached, err := cache.Get(l)
 	require.NoError(t, err)
-	assert.False(t, cached.(*live.Info).AudioOnly, "热更新关闭 audio_only 后缓存中的 AudioOnly 必须同步更新")
+	assert.False(t, cached.AudioOnly, "热更新关闭 audio_only 后缓存中的 AudioOnly 必须同步更新")
 
 	infoAfter, err := l.GetInfo()
 	require.NoError(t, err)
@@ -368,7 +368,7 @@ func TestExistingRegisteredDomainNotHijacked(t *testing.T) {
 	room := &configs.LiveRoom{
 		Url: "https://" + testKnownDomain + "/room/index.m3u8?from=test",
 	}
-	l, err := live.New(context.Background(), room, gcache.New(4).Build())
+	l, err := live.New(context.Background(), room, simplecache.New[live.Live, *live.Info]())
 	require.NoError(t, err)
 	defer l.Close()
 

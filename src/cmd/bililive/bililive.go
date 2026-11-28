@@ -11,8 +11,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bluele/gcache"
-
 	_ "github.com/bililive-go/bililive-go/src/cmd/bililive/internal"
 	"github.com/bililive-go/bililive-go/src/cmd/bililive/internal/flag"
 	"github.com/bililive-go/bililive-go/src/configs"
@@ -34,6 +32,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/metadata"
 	"github.com/bililive-go/bililive-go/src/pkg/openlist"
 	bilisentryPkg "github.com/bililive-go/bililive-go/src/pkg/sentry"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/pkg/telemetry"
 	"github.com/bililive-go/bililive-go/src/pkg/update"
 	"github.com/bililive-go/bililive-go/src/recorders"
@@ -252,9 +251,7 @@ func main() {
 	telemetry.Init(consts.AppVersion, telemetryEnabled)
 
 	inst := new(instance.Instance)
-	// TODO: Replace gcache with hashmap.
-	// LRU seems not necessary here.
-	inst.Cache = gcache.New(4096).LRU().Build()
+	inst.Cache = simplecache.New[live.Live, *live.Info]()
 
 	// 创建可取消的根 context，所有 goroutine 都应该使用派生自此 context 的子 context
 	// 这样可以通过取消根 context 来优雅地关闭所有 goroutine

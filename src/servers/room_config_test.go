@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluele/gcache"
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,6 +24,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/live"
 	_ "github.com/bililive-go/bililive-go/src/live/bilibili"
 	"github.com/bililive-go/bililive-go/src/live/system"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/recorders"
 	"github.com/bililive-go/bililive-go/src/types"
 )
@@ -38,7 +38,7 @@ func newRoomConfigTestLive(t *testing.T, initializing, missingID bool) (*configs
 	cfg.File = filepath.Join(t.TempDir(), "config.yml")
 	room := configs.LiveRoom{Url: "https://live.bilibili.com/123", Quality: 10000, NickName: "旧昵称"}
 	configs.SetCurrentConfig(cfg)
-	inst := &instance.Instance{Ctx: context.Background(), Cache: gcache.New(10).Build()}
+	inst := &instance.Instance{Ctx: context.Background(), Cache: simplecache.New[live.Live, *live.Info]()}
 	wrapped, err := live.NewInitializing(inst.Ctx, &room, inst.Cache, nil)
 	require.NoError(t, err)
 	t.Cleanup(wrapped.Close)
@@ -103,7 +103,7 @@ func TestRoomConfigUpdatesLiveOptions(t *testing.T) {
 					} {
 						previousInfo := &live.Info{Live: active, AudioOnly: active.GetOptions().AudioOnly, RoomName: "直播间标题", Status: true}
 						previousAudioOnly := previousInfo.AudioOnly
-						require.NoError(t, inst.Cache.Set(active, previousInfo))
+						inst.Cache.Set(active, previousInfo)
 						rec := patchRoomConfig(t, inst, active, byID, change.body)
 						require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 						for _, obj := range []live.Live{active, original} {
@@ -111,9 +111,8 @@ func TestRoomConfigUpdatesLiveOptions(t *testing.T) {
 							assert.Equal(t, change.quality, obj.GetOptions().Quality)
 							assert.Equal(t, change.nickName, obj.GetOptions().NickName)
 						}
-						cached, err := inst.Cache.Get(active)
+						currentInfo, err := inst.Cache.Get(active)
 						require.NoError(t, err)
-						currentInfo := cached.(*live.Info)
 						assert.Equal(t, change.audioOnly, currentInfo.AudioOnly)
 						assert.Equal(t, previousAudioOnly, previousInfo.AudioOnly, "不能修改当前录制持有的信息")
 						assert.Equal(t, previousInfo.RoomName, currentInfo.RoomName)
@@ -246,13 +245,13 @@ func TestAddLiveImplReappliesConfigChangedDuringBuild(t *testing.T) {
 	created := &recordingLive{rawUrl: roomURL}
 	buildStarted := make(chan configs.LiveRoom, 1)
 	releaseBuild := make(chan struct{})
-	buildLiveForAdd = func(_ context.Context, room *configs.LiveRoom, _ gcache.Cache) (live.Live, error) {
+	buildLiveForAdd = func(_ context.Context, room *configs.LiveRoom, _ simplecache.Cache[live.Live, *live.Info]) (live.Live, error) {
 		buildStarted <- *room
 		<-releaseBuild
 		return created, nil
 	}
 
-	inst := &instance.Instance{Cache: gcache.New(10).Build()}
+	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
 	ctx := ctxWithInstance(inst)
 	inst.Ctx = ctx
 	listeners.NewManager(ctx)
@@ -311,10 +310,10 @@ func TestAddLiveImplOptionFailureDoesNotPublishRoom(t *testing.T) {
 			require.NoError(t, cfg.Marshal())
 
 			created := &recordingLive{rawUrl: roomURL}
-			buildLiveForAdd = func(context.Context, *configs.LiveRoom, gcache.Cache) (live.Live, error) {
+			buildLiveForAdd = func(context.Context, *configs.LiveRoom, simplecache.Cache[live.Live, *live.Info]) (live.Live, error) {
 				return &failingRoomConfigLive{Live: created}, nil
 			}
-			inst := &instance.Instance{Cache: gcache.New(10).Build()}
+			inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
 			ctx := ctxWithInstance(inst)
 			inst.Ctx = ctx
 			listenerManager := listeners.NewManager(ctx)
@@ -379,7 +378,7 @@ func TestAddLiveImplPreservesRequestedListeningUnlessConfigChanged(t *testing.T)
 			require.NoError(t, cfg.Marshal())
 
 			created := &recordingLive{rawUrl: roomURL}
-			buildLiveForAdd = func(_ context.Context, _ *configs.LiveRoom, _ gcache.Cache) (live.Live, error) {
+			buildLiveForAdd = func(_ context.Context, _ *configs.LiveRoom, _ simplecache.Cache[live.Live, *live.Info]) (live.Live, error) {
 				if testCase.changeDuringInit {
 					_, err := configs.UpdateWithRetryTransient(func(current *configs.Config) error {
 						current.LiveRooms[0].IsListening = testCase.latest
@@ -389,7 +388,7 @@ func TestAddLiveImplPreservesRequestedListeningUnlessConfigChanged(t *testing.T)
 				}
 				return created, nil
 			}
-			inst := &instance.Instance{Cache: gcache.New(10).Build()}
+			inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
 			ctx := ctxWithInstance(inst)
 			inst.Ctx = ctx
 			manager := &addTestListenerManager{}
@@ -423,11 +422,11 @@ func TestAddLiveImplAppendFailureCleansUpNewLive(t *testing.T) {
 	cfg.File = t.TempDir()
 	configs.SetCurrentConfig(cfg)
 	created := &addFailureTrackingLive{recordingLive: &recordingLive{rawUrl: roomURL}}
-	buildLiveForAdd = func(_ context.Context, _ *configs.LiveRoom, cache gcache.Cache) (live.Live, error) {
-		require.NoError(t, cache.Set(created, &live.Info{Live: created}))
+	buildLiveForAdd = func(_ context.Context, _ *configs.LiveRoom, cache simplecache.Cache[live.Live, *live.Info]) (live.Live, error) {
+		cache.Set(created, &live.Info{Live: created})
 		return created, nil
 	}
-	inst := &instance.Instance{Cache: gcache.New(10).Build()}
+	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
 	ctx := ctxWithInstance(inst)
 	inst.Ctx = ctx
 
@@ -436,7 +435,7 @@ func TestAddLiveImplAppendFailureCleansUpNewLive(t *testing.T) {
 	assert.False(t, inst.Lives.Has(created.GetLiveId()))
 	assert.True(t, created.closed)
 	_, cacheErr := inst.Cache.Get(created)
-	assert.ErrorIs(t, cacheErr, gcache.KeyNotFoundError)
+	assert.ErrorIs(t, cacheErr, simplecache.ErrKeyNotFound)
 }
 
 type handoffRoomConfigLive struct {
@@ -466,7 +465,7 @@ func TestApplyRoomLiveOptionsFollowsInitializingHandoff(t *testing.T) {
 	cfg.RefreshLiveRoomIndexCache()
 	configs.SetCurrentConfig(cfg)
 
-	cache := gcache.New(10).Build()
+	cache := simplecache.New[live.Live, *live.Info]()
 	underlying := &handoffRoomConfigLive{
 		recordingLive: &recordingLive{rawUrl: roomURL},
 		updateStarted: make(chan struct{}),
@@ -476,8 +475,8 @@ func TestApplyRoomLiveOptionsFollowsInitializingHandoff(t *testing.T) {
 	newWrapped := live.NewWrappedLive(context.Background(), underlying, cache)
 	t.Cleanup(oldWrapped.Close)
 	t.Cleanup(newWrapped.Close)
-	require.NoError(t, cache.Set(oldWrapped, &live.Info{Live: oldWrapped, AudioOnly: false}))
-	require.NoError(t, cache.Set(newWrapped, &live.Info{Live: newWrapped, AudioOnly: false}))
+	cache.Set(oldWrapped, &live.Info{Live: oldWrapped, AudioOnly: false})
+	cache.Set(newWrapped, &live.Info{Live: newWrapped, AudioOnly: false})
 
 	inst := &instance.Instance{Ctx: context.Background(), Cache: cache}
 	inst.Lives.Set(liveID, oldWrapped)
@@ -495,7 +494,7 @@ func TestApplyRoomLiveOptionsFollowsInitializingHandoff(t *testing.T) {
 
 	cached, err := cache.Get(newWrapped)
 	require.NoError(t, err)
-	assert.True(t, cached.(*live.Info).AudioOnly, "新包装器不能保留交接前的音频标志")
+	assert.True(t, cached.AudioOnly, "新包装器不能保留交接前的音频标志")
 }
 
 func TestApplyRoomLiveOptionsDoesNotBlockOtherRooms(t *testing.T) {
@@ -619,7 +618,7 @@ func TestRoomConfigSaveFailureKeepsLiveOptions(t *testing.T) {
 		t.Run(entry, func(t *testing.T) {
 			cfg, inst, active, original := newRoomConfigTestLive(t, true, false)
 			previousInfo := &live.Info{Live: active, AudioOnly: false}
-			require.NoError(t, inst.Cache.Set(active, previousInfo))
+			inst.Cache.Set(active, previousInfo)
 			cfg.File = filepath.Join(t.TempDir(), "不存在的目录", "config.yml")
 			rec := patchRoomConfig(t, inst, active, byID, `{"audio_only":true,"quality":80,"nick_name":"新昵称"}`)
 			require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
@@ -677,7 +676,7 @@ func TestRoomConfigRespectsPlatformAudioMode(t *testing.T) {
 			previous := configs.GetCurrentConfig()
 			t.Cleanup(func() { configs.SetCurrentConfig(previous) })
 			cfg := writableConfig(t)
-			inst := &instance.Instance{Ctx: context.Background(), Cache: gcache.New(10).Build()}
+			inst := &instance.Instance{Ctx: context.Background(), Cache: simplecache.New[live.Live, *live.Info]()}
 			underlying := &recordingLive{rawUrl: tc.roomURL}
 			active := live.NewWrappedLive(inst.Ctx, underlying, inst.Cache)
 			t.Cleanup(active.Close)
@@ -685,13 +684,13 @@ func TestRoomConfigRespectsPlatformAudioMode(t *testing.T) {
 			cfg.RefreshLiveRoomIndexCache()
 			inst.Lives.Set(active.GetLiveId(), active)
 			previousInfo := &live.Info{Live: active, AudioOnly: tc.cachedAudio}
-			require.NoError(t, inst.Cache.Set(active, previousInfo))
+			inst.Cache.Set(active, previousInfo)
 			rec := patchRoomConfig(t, inst, active, true, tc.body)
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			require.Len(t, underlying.rooms, 1)
 			cached, err := inst.Cache.Get(active)
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantAudio, cached.(*live.Info).AudioOnly)
+			assert.Equal(t, tc.wantAudio, cached.AudioOnly)
 			assert.Equal(t, tc.cachedAudio, previousInfo.AudioOnly)
 		})
 	}

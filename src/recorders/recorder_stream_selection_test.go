@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluele/gcache"
 	"github.com/sirupsen/logrus"
 	gomock "go.uber.org/mock/gomock"
 
@@ -24,6 +23,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	"github.com/bililive-go/bililive-go/src/pkg/parser"
 	parsermock "github.com/bililive-go/bililive-go/src/pkg/parser/mock"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 )
 
 const testRoomURL = "https://example.com/room"
@@ -111,14 +111,12 @@ func sampleCandidates() []*live.StreamUrlInfo {
 func TestUpdateAvailableStreamsMergesIntoLatestWrappedCache(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	underlying := livemock.NewMockLive(ctrl)
-	cache := gcache.New(2).LRU().Build()
+	cache := simplecache.New[live.Live, *live.Info]()
 	wrapped := live.NewWrappedLive(context.Background(), underlying, cache)
 	t.Cleanup(wrapped.Close)
 
 	current := &live.Info{Live: wrapped, AudioOnly: false, RoomName: "最新标题"}
-	if err := cache.Set(wrapped, current); err != nil {
-		t.Fatalf("写入直播信息缓存失败: %v", err)
-	}
+	cache.Set(wrapped, current)
 	r := &recorder{Live: wrapped, cache: cache}
 	r.updateAvailableStreams(context.Background(), []*live.StreamUrlInfo{{
 		Quality: "HD",
@@ -126,11 +124,10 @@ func TestUpdateAvailableStreamsMergesIntoLatestWrappedCache(t *testing.T) {
 		Codec:   "h264",
 	}})
 
-	cached, err := cache.Get(wrapped)
+	updated, err := cache.Get(wrapped)
 	if err != nil {
 		t.Fatalf("读取直播信息缓存失败: %v", err)
 	}
-	updated := cached.(*live.Info)
 	if updated.AudioOnly {
 		t.Fatal("合并可用流时不能把最新的 AudioOnly 覆盖成旧值")
 	}
@@ -240,13 +237,11 @@ func TestTryRecordKeepsResolvedCandidateThroughoutAttempt(t *testing.T) {
 		setRoomPreference(cfg, testRoomURL, configs.StreamPreference{Quality: qualityOf("SD")})
 	}
 
-	inst := &instance.Instance{Cache: gcache.New(1).LRU().Build()}
+	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
 	ctx := context.WithValue(context.Background(), instance.Key, inst)
 	ctrl := gomock.NewController(t)
 	ed := eventsmock.NewMockDispatcher(ctrl)
-	if err := inst.Cache.Set(l, &live.Info{Live: l}); err != nil {
-		t.Fatalf("写入直播信息缓存失败: %v", err)
-	}
+	inst.Cache.Set(l, &live.Info{Live: l})
 	r := &recorder{Live: l, cache: inst.Cache, ed: ed}
 
 	r.tryRecord(ctx)
@@ -319,11 +314,9 @@ func TestTryRecordUsesPinnedAudioModeInsteadOfStaleCache(t *testing.T) {
 	l.streamSuffix = ".mp4"
 	l.options.Store(live.MustNewOptions(live.WithAudioOnly(false)))
 
-	inst := &instance.Instance{Cache: gcache.New(1).LRU().Build()}
+	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
 	ctx := context.WithValue(context.Background(), instance.Key, inst)
-	if err := inst.Cache.Set(l, &live.Info{Live: l, AudioOnly: true}); err != nil {
-		t.Fatalf("写入旧直播信息缓存失败: %v", err)
-	}
+	inst.Cache.Set(l, &live.Info{Live: l, AudioOnly: true})
 
 	ctrl := gomock.NewController(t)
 	p := parsermock.NewMockParser(ctrl)
@@ -376,11 +369,9 @@ func TestTryRecordStopsWhenSelectedStreamHasNoURL(t *testing.T) {
 	// 只有元信息、没有播放地址的一路（延迟解析的列表就是这个形状）
 	base.EXPECT().GetStreamInfos().Return([]*live.StreamUrlInfo{{Quality: "HD"}}, nil)
 
-	inst := &instance.Instance{Cache: gcache.New(1).LRU().Build()}
+	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
 	ctx := context.WithValue(context.Background(), instance.Key, inst)
-	if err := inst.Cache.Set(base, &live.Info{Live: base}); err != nil {
-		t.Fatalf("写入直播信息缓存失败: %v", err)
-	}
+	inst.Cache.Set(base, &live.Info{Live: base})
 	r := &recorder{Live: base, cache: inst.Cache, ed: eventsmock.NewMockDispatcher(ctrl)}
 
 	r.tryRecord(ctx)
@@ -439,7 +430,7 @@ func TestTryRecordStopsWhenCandidateResolvesToOffline(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	// 不给 GetStreamInfos 设期望：判定下播后不应再有任何取流请求。
 
-	inst := &instance.Instance{Cache: gcache.New(1).LRU().Build()}
+	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
 	ctx := context.WithValue(context.Background(), instance.Key, inst)
 	ed := eventsmock.NewMockDispatcher(ctrl)
 	ed.EXPECT().DispatchEvent(gomock.Any())
