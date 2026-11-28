@@ -472,13 +472,23 @@ func (p *StreamProbe) reconnectUpstream(ctx context.Context, splicer *flvSplicer
 			return nil
 		}
 		var se *UpstreamStatusError
-		if errors.As(err, &se) && se.StatusCode >= 400 && se.StatusCode < 500 {
-			// 4xx 说明直播已结束或流地址已失效，再试也不会成功；交回录制器重新取流
+		if errors.As(err, &se) && !isRetryableUpstreamStatus(se.StatusCode) {
+			// 直播已结束或流地址已失效，再试也不会成功；交回录制器重新取流
 			p.logInfof("重连上游返回 HTTP %d（直播已结束或流地址已失效），停止重连", se.StatusCode)
 			return nil
 		}
 		p.logDebugf("第 %d 次重连上游失败: %v", pacing.failures, err)
 	}
+}
+
+// isRetryableUpstreamStatus 判断上游返回的非 200 状态码是否值得继续重试。
+// 4xx 一般意味着直播已结束或流地址已失效（404、403、410 等），重试没有意义；
+// 但 408（请求超时）和 429（临时限流）是暂时性的，与 5xx 一样留在有界退避流程里。
+func isRetryableUpstreamStatus(code int) bool {
+	if code == http.StatusRequestTimeout || code == http.StatusTooManyRequests {
+		return true
+	}
+	return code < 400 || code >= 500
 }
 
 // dialUpstream 建立一条新的上游连接，timeout 限制的是"建立连接并收到响应头"的耗时

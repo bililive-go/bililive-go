@@ -585,6 +585,11 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	//     探测代理启动失败、回退到直连上游时同理，不重连。
 	//   - 其余 http(s) 流：FFmpeg 直连上游，使用它自身的 -reconnect 参数。
 	reconnect := resolvedConfig.Feature.FfmpegReconnect && usesFFmpeg
+	if reconnect && !isFLV && streamprobe.LooksLikeFLV(url, streamInfo.Format) {
+		// 路径里没有 .flv，但查询参数（format=flv）或流信息标明是 FLV：同样必须交给探测代理，
+		// 否则会落到 FFmpeg 自身的 -reconnect 上。只在开启重连时放宽，未开启时取流路径保持原样。
+		isFLV = true
+	}
 	if reconnect && !isFLV {
 		parserCfg["ffmpeg_reconnect"] = "true"
 	}
@@ -594,6 +599,7 @@ func (r *recorder) tryRecord(ctx context.Context) {
 		probeConfig := streamprobe.Config{
 			UpstreamURL: url,
 			Headers:     streamInfo.HeadersForDownloader,
+			Format:      streamInfo.Format,
 			OnProbed: func(info *streamprobe.StreamHeaderInfo) {
 				r.actualStreamInfo.Store(info)
 				r.getLogger().Infof("流探测完成: 编码=%s, 分辨率=%s, 帧率=%.1f, 状态=%s",
@@ -621,7 +627,11 @@ func (r *recorder) tryRecord(ctx context.Context) {
 		probe := streamprobe.New(probeConfig)
 		if probeErr := probe.Start(ctx); probeErr != nil {
 			// 探测代理启动失败不应影响录制，回退到直连上游
-			r.getLogger().WithError(probeErr).Warn("流探测代理启动失败，将直接连接上游")
+			if reconnect {
+				r.getLogger().WithError(probeErr).Warn("流探测代理启动失败，将直接连接上游（本次录制不支持断线重连）")
+			} else {
+				r.getLogger().WithError(probeErr).Warn("流探测代理启动失败，将直接连接上游")
+			}
 			r.actualStreamInfo.Store(&streamprobe.StreamHeaderInfo{
 				Unsupported:    true,
 				UnsupportedMsg: fmt.Sprintf("流探测代理启动失败: %v", probeErr),

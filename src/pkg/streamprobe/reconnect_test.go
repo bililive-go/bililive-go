@@ -417,11 +417,17 @@ func respondStatus(code int) func(http.ResponseWriter, *http.Request) {
 
 func startTestProbe(t *testing.T, upstream *fakeUpstream, rc *ReconnectConfig) *StreamProbe {
 	t.Helper()
-	u, err := url.Parse(upstream.URL + "/live/stream.flv")
+	return startTestProbeAt(t, upstream, "/live/stream.flv", "", rc)
+}
+
+// startTestProbeAt 以指定的上游地址（路径 + 查询参数）和声明格式启动探测代理
+func startTestProbeAt(t *testing.T, upstream *fakeUpstream, pathAndQuery, format string, rc *ReconnectConfig) *StreamProbe {
+	t.Helper()
+	u, err := url.Parse(upstream.URL + pathAndQuery)
 	if err != nil {
 		t.Fatal(err)
 	}
-	probe := New(Config{UpstreamURL: u, Reconnect: rc})
+	probe := New(Config{UpstreamURL: u, Format: format, Reconnect: rc})
 	if err := probe.Start(context.Background()); err != nil {
 		t.Fatalf("启动探测代理失败: %v", err)
 	}
@@ -612,6 +618,119 @@ func TestStreamProbeStopInterruptsReconnect(t *testing.T) {
 		t.Fatal("停止探测代理后，重连循环必须立即退出")
 	}
 	wg.Wait()
+}
+
+// 408（请求超时）与 429（临时限流）是暂时性的：留在退避重试流程里，恢复后继续接续同一条流
+func TestStreamProbeRetriesTransientClientError(t *testing.T) {
+	first := longStream(0, 'A')
+	upstream := newFakeUpstream(t,
+		sendThen(first, abortConn),
+		respondStatus(http.StatusTooManyRequests),
+		sendThen(longStream(0, 'B'), nil),
+	)
+	probe := startTestProbe(t, upstream, &ReconnectConfig{StallTimeout: 5 * time.Second, GiveUpAfter: 30 * time.Second})
+
+	tags := parseTestFLV(t, readProbe(t, probe))
+	if a, b := markers(tags); a != maxProbeTags*2 || b != maxProbeTags*2 {
+		t.Fatalf("429 之后应继续重试并接续: A=%d B=%d", a, b)
+	}
+	if got := upstream.requests.Load(); got != 3 {
+		t.Fatalf("上游请求数 = %d，期望 3（首次 + 429 + 重试成功）", got)
+	}
+}
+
+func TestIsRetryableUpstreamStatus(t *testing.T) {
+	for code, want := range map[int]bool{
+		http.StatusRequestTimeout:      true,
+		http.StatusTooManyRequests:     true,
+		http.StatusInternalServerError: true,
+		http.StatusBadGateway:          true,
+		http.StatusServiceUnavailable:  true,
+		http.StatusFound:               true, // 未跟随的重定向等非常规响应：交给有界重试，不当成"直播结束"
+		http.StatusBadRequest:          false,
+		http.StatusUnauthorized:        false,
+		http.StatusForbidden:           false,
+		http.StatusNotFound:            false,
+		http.StatusGone:                false,
+	} {
+		if got := isRetryableUpstreamStatus(code); got != want {
+			t.Errorf("HTTP %d: 得到 %v，期望 %v", code, got, want)
+		}
+	}
+}
+
+func TestLooksLikeFLV(t *testing.T) {
+	tests := []struct {
+		rawURL, format string
+		want           bool
+	}{
+		{"https://cdn.example.com/live/123.flv?token=1", "", true},
+		{"https://cdn.example.com/live/123.FLV", "", true},
+		{"https://cdn.example.com/live/123?format=flv&token=1", "", true},
+		{"https://cdn.example.com/live/123?token=1&FORMAT=FLV", "", true},
+		{"https://cdn.example.com/live/123", "flv", true},
+		{"https://cdn.example.com/live/123", " FLV ", true},
+		{"https://cdn.example.com/live/123", "", false},
+		{"https://cdn.example.com/live/123.m3u8", "hls", false},
+		{"https://cdn.example.com/live/123?format=hls", "", false},
+	}
+	for _, tt := range tests {
+		u, err := url.Parse(tt.rawURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := LooksLikeFLV(u, tt.format); got != tt.want {
+			t.Errorf("LooksLikeFLV(%q, %q) = %v，期望 %v", tt.rawURL, tt.format, got, tt.want)
+		}
+	}
+}
+
+// 路径和 Content-Type 都看不出是 FLV 时，探测代理要认查询参数与声明格式：
+// 否则这类流不会按 tag 转发，也就得不到断线重连。
+func TestStreamProbeReconnectsHintedFLV(t *testing.T) {
+	rc := &ReconnectConfig{StallTimeout: 5 * time.Second, GiveUpAfter: 10 * time.Second}
+	opaque := func(data []byte, then func(http.ResponseWriter, *http.Request)) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(data)
+			w.(http.Flusher).Flush()
+			if then != nil {
+				then(w, r)
+			}
+		}
+	}
+	tests := []struct {
+		name, pathAndQuery, format string
+		wantReconnect              bool
+	}{
+		{"查询参数标明flv", "/live/stream?format=flv", "", true},
+		{"流信息标明flv", "/live/stream", "flv", true},
+		{"没有任何线索", "/live/stream", "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			first := longStream(0, 'A')
+			upstream := newFakeUpstream(t, opaque(first, abortConn), opaque(longStream(0, 'B'), nil))
+			probe := startTestProbeAt(t, upstream, tt.pathAndQuery, tt.format, rc)
+
+			resp, err := http.Get(probe.LocalURL().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			data, _ := io.ReadAll(resp.Body)
+			wantRequests := int32(1)
+			if tt.wantReconnect {
+				wantRequests = 2
+				if _, b := markers(parseTestFLV(t, data)); b != maxProbeTags*2 {
+					t.Fatalf("重连后的内容应接续在同一条流里，B=%d", b)
+				}
+			}
+			if got := upstream.requests.Load(); got != wantRequests {
+				t.Fatalf("上游请求数 = %d，期望 %d", got, wantRequests)
+			}
+		})
+	}
 }
 
 // 重连"连上了却一直没有数据"时，等待时间同样受放弃时限约束：

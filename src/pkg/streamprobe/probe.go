@@ -30,6 +30,10 @@ type Config struct {
 	// Headers 下载用 HTTP headers（如 Cookie、Referer 等）
 	Headers map[string]string
 
+	// Format 流信息中声明的封装格式（如 "flv"），可为空。
+	// 用于 URL 路径看不出格式时的判断，见 LooksLikeFLV。
+	Format string
+
 	// OnProbed 探测完成回调
 	// 在成功解析到流信息后调用
 	OnProbed func(info *StreamHeaderInfo)
@@ -239,8 +243,7 @@ func (p *StreamProbe) probeHLSStream() *StreamHeaderInfo {
 
 // isFLVStream 判断上游是否为 FLV 流
 func (p *StreamProbe) isFLVStream() bool {
-	urlPath := strings.ToLower(p.config.UpstreamURL.Path)
-	if strings.Contains(urlPath, ".flv") {
+	if LooksLikeFLV(p.config.UpstreamURL, p.config.Format) {
 		return true
 	}
 	// 检查 Content-Type
@@ -417,6 +420,20 @@ func (p *StreamProbe) notifyError(err error, msg string) {
 // 这是一个工具函数，供外部判断是否应该使用 StreamProbe
 func IsStreamFLV(u *url.URL) bool {
 	return strings.Contains(strings.ToLower(u.Path), ".flv")
+}
+
+// LooksLikeFLV 综合所有已知线索判断是否为 FLV 流，比 IsStreamFLV 更宽：
+//   - URL 路径中含 .flv；
+//   - 查询参数含 format=flv（与 FFmpeg parser 的既有规则一致）；
+//   - 流信息明确标明格式为 flv。
+//
+// 任何一条成立都不能把重连交给 FFmpeg 自身的 -reconnect（见 ReconnectConfig），
+// 录制器据此决定这类流也走探测代理。
+func LooksLikeFLV(u *url.URL, format string) bool {
+	if strings.EqualFold(strings.TrimSpace(format), "flv") {
+		return true
+	}
+	return IsStreamFLV(u) || strings.Contains(strings.ToLower(u.RawQuery), "format=flv")
 }
 
 // IsStreamHLS 判断给定的 URL 是否看起来像 HLS 流
