@@ -1994,6 +1994,9 @@ func isAllDigits(s string) bool {
 // 需要在若干处按平台键做就绪判断，因此单独导出常量避免散落的字符串字面量。
 const PlatformKeyDouyin = "douyin"
 
+// PlatformKeyM3U8 自定义 M3U8 直播流的平台键。
+const PlatformKeyM3U8 = "m3u8"
+
 // GetPlatformKeyFromUrl 从URL中提取平台键，用于配置查找
 func GetPlatformKeyFromUrl(urlStr string) string {
 	u, err := url.Parse(urlStr)
@@ -2031,6 +2034,12 @@ func GetPlatformKeyFromUrl(urlStr string) string {
 
 	if platform, exists := domainToPlatformMap[u.Host]; exists {
 		return platform
+	}
+
+	// 未命中已知平台域名时，若为 HTTP(S) 的 .m3u8 直链则归类到自定义 M3U8 平台
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme == "http" || scheme == "https") && u.Host != "" && strings.HasSuffix(strings.ToLower(u.Path), ".m3u8") {
+		return PlatformKeyM3U8
 	}
 
 	// 备用方案：使用主机名

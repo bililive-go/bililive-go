@@ -3,6 +3,7 @@ package live
 import (
 	"context"
 	"errors"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -356,5 +357,57 @@ func TestRequestStatusCallbackHandlesNilInfoOnFailure(t *testing.T) {
 	}
 	if !callbackCalled {
 		t.Fatal("请求失败时未调用状态回调")
+	}
+}
+
+type stubDomainBuilder struct{ id string }
+
+func (b *stubDomainBuilder) Build(*url.URL) (Live, error) { return nil, nil }
+
+type stubFallbackBuilder struct {
+	id    string
+	match func(*url.URL) bool
+}
+
+func (b *stubFallbackBuilder) Build(*url.URL) (Live, error) { return nil, nil }
+func (b *stubFallbackBuilder) Match(u *url.URL) bool        { return b.match(u) }
+
+func TestResolveBuilderPrefersExactHostOverFallback(t *testing.T) {
+	origMap := m
+	origFallbacks := fallbackBuilders
+	t.Cleanup(func() {
+		m = origMap
+		fallbackBuilders = origFallbacks
+	})
+
+	exactBuilder := &stubDomainBuilder{id: "exact"}
+	fbBuilder := &stubFallbackBuilder{
+		id: "fallback",
+		match: func(u *url.URL) bool {
+			return u.Scheme == "https" && u.Path == "/stream.m3u8"
+		},
+	}
+
+	m = map[string]Builder{"known.example.com": exactBuilder}
+	fallbackBuilders = []FallbackBuilder{fbBuilder}
+
+	// 已注册域名优先命中精确 builder，不被 fallback 劫持
+	uKnown, _ := url.Parse("https://known.example.com/stream.m3u8")
+	got, ok := resolveBuilder(uKnown)
+	if !ok || got != exactBuilder {
+		t.Fatalf("已注册域名应命中精确 builder，实际 got=%v ok=%v", got, ok)
+	}
+
+	// 未注册域名但满足 fallback 条件时命中 fallback builder
+	uCustom, _ := url.Parse("https://custom.example.com/stream.m3u8")
+	got, ok = resolveBuilder(uCustom)
+	if !ok || got != fbBuilder {
+		t.Fatalf("未注册域名且匹配 fallback 时应命中 fallback builder，实际 got=%v ok=%v", got, ok)
+	}
+
+	// 既未命中精确域名也不满足 fallback 时返回 false
+	uOther, _ := url.Parse("https://custom.example.com/other.flv")
+	if got, ok := resolveBuilder(uOther); ok || got != nil {
+		t.Fatalf("不匹配的 URL 应返回 false，实际 got=%v ok=%v", got, ok)
 	}
 }

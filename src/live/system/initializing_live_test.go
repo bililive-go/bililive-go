@@ -13,7 +13,34 @@ import (
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/live/internal"
 	livemock "github.com/bililive-go/bililive-go/src/live/mock"
+	"github.com/bililive-go/bililive-go/src/types"
 )
+
+func TestInitializingLivePreservesOriginalLiveIDAndLoggerRoomID(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	b := new(builder)
+
+	u1, err := url.Parse("https://cdn.example.com/live/stream.m3u8?channel=1")
+	assert.NoError(t, err)
+	u2, err := url.Parse("https://cdn.example.com/live/stream.m3u8?channel=2")
+	assert.NoError(t, err)
+
+	orig1 := livemock.NewMockLive(ctrl)
+	orig1.EXPECT().GetLiveId().Return(types.LiveID("m3u8-channel-1-id"))
+	orig2 := livemock.NewMockLive(ctrl)
+	orig2.EXPECT().GetLiveId().Return(types.LiveID("m3u8-channel-2-id"))
+
+	init1, err := b.Build(orig1, u1)
+	assert.NoError(t, err)
+	init2, err := b.Build(orig2, u2)
+	assert.NoError(t, err)
+
+	assert.Equal(t, types.LiveID("m3u8-channel-1-id"), init1.GetLiveId())
+	assert.Equal(t, types.LiveID("m3u8-channel-2-id"), init2.GetLiveId())
+	assert.NotEqual(t, init1.GetLiveId(), init2.GetLiveId())
+	assert.Equal(t, string(init1.GetLiveId()), init1.GetLogger().GetRoomID(), "初始化包装对象的 Logger roomID 必须与保留后的 LiveId 一致")
+	assert.Equal(t, string(init2.GetLiveId()), init2.GetLogger().GetRoomID(), "初始化包装对象的 Logger roomID 必须与保留后的 LiveId 一致")
+}
 
 // 初始化完成后会用 OriginalLive 顶掉包装对象，期间热应用的房间选项必须同时落到原始 Live，
 // 否则表现为"改了设置/重新扫码，老房间仍按改前的状态取流"。
