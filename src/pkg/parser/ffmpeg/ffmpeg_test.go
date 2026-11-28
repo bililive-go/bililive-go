@@ -159,3 +159,44 @@ func TestBuildInputArgsRateLimit(t *testing.T) {
 		t.Fatalf("-re unexpected when rateLimit=false")
 	}
 }
+
+func TestBuildInputArgsReconnect(t *testing.T) {
+	base := inputArgs{
+		timeoutInUs: "1",
+		inputURL:    "https://example.com/a.flv",
+		userAgent:   "ua",
+		referer:     "r",
+	}
+	// 默认关闭
+	if indexOf(buildInputArgs(base), "-reconnect") >= 0 {
+		t.Fatalf("-reconnect unexpected when disabled")
+	}
+	// http/https 启用，且位于 -i 之前
+	for _, u := range []string{"http://example.com/a.flv", "https://example.com/a.flv"} {
+		base.inputURL = u
+		base.reconnect = true
+		args := buildInputArgs(base)
+		iIdx := indexOf(args, "-i")
+		for _, opt := range []string{"-reconnect", "-reconnect_streamed", "-reconnect_delay_max"} {
+			if idx := indexOf(args, opt); idx < 0 || idx > iIdx {
+				t.Fatalf("%s expected before -i for %s: %v", opt, u, args)
+			}
+		}
+		if indexOf(args, "-reconnect_at_eof") >= 0 {
+			t.Fatalf("-reconnect_at_eof must not be set: %v", args)
+		}
+	}
+	// 非 http 协议不能带 -reconnect，否则 ffmpeg 会报 Option not found
+	for _, u := range []string{"rtmp://example.com/live/a", "rtsp://example.com/a"} {
+		base.inputURL = u
+		if indexOf(buildInputArgs(base), "-reconnect") >= 0 {
+			t.Fatalf("-reconnect must not be set for %s", u)
+		}
+	}
+	// 代理模式（本地回环）不追加
+	base.inputURL = "http://127.0.0.1:1234/live.flv"
+	base.useProxy = true
+	if indexOf(buildInputArgs(base), "-reconnect") >= 0 {
+		t.Fatalf("-reconnect unexpected when using proxy")
+	}
+}
