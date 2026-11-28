@@ -378,14 +378,40 @@ func (w *WrappedLive) roomOptionsControlAudioMode() bool {
 	return RoomOptionsControlAudioMode(configs.GetPlatformKeyFromUrl(w.GetRawUrl()))
 }
 
-// EvictCache 禁用本包装器后续对共享缓存的写入并立即清理已有条目。
-// 用于初始化交接或删除房间时，防止在途 GetInfo() 返回后把已废弃的旧包装器重新写回无上限缓存。
+// CacheEvictor 表示可永久停用后续缓存写入并清理自身共享缓存条目的对象。
+// EvictCache 一经调用不可恢复，仅应在对象生命周期结束（初始化交接完成、删除房间或失败回滚丢弃）时使用。
+type CacheEvictor interface {
+	EvictCache()
+}
+
+// EvictLiveCache 清理指定 Live 的共享缓存条目；若实现了 CacheEvictor，则同时永久禁止其后续写回缓存。
+func EvictLiveCache(cache simplecache.Cache[Live, *Info], l Live) {
+	if l == nil {
+		return
+	}
+	if evictor, ok := l.(CacheEvictor); ok {
+		evictor.EvictCache()
+		return
+	}
+	if cache != nil {
+		cache.Remove(l)
+	}
+}
+
+// EvictCache 永久禁用本包装器后续对共享缓存的写入并立即清理已有条目。
+// 该操作不可恢复，仅用于包装器生命周期结束（初始化交接、删除房间或降级丢弃），
+// 防止在途 GetInfo() 返回后把已废弃的旧包装器重新写回无上限缓存。
 func (w *WrappedLive) EvictCache() {
 	w.cacheMu.Lock()
-	defer w.cacheMu.Unlock()
 	w.cacheDisabled = true
 	if w.cache != nil {
 		w.cache.Remove(w)
+	}
+	inner := w.Live
+	w.cacheMu.Unlock()
+
+	if innerEvictor, ok := inner.(CacheEvictor); ok {
+		innerEvictor.EvictCache()
 	}
 }
 
@@ -951,6 +977,9 @@ func (w *WrappedLive) acquirePlatformRequest() (release func(), ok bool) {
 	return func() {}, true
 }
 
+// newLiveRetryDelay 控制 New() 首次获取信息失败时的重试间隔（默认 1 秒，供测试覆盖加速）。
+var newLiveRetryDelay = 1 * time.Second
+
 func New(ctx context.Context, room *configs.LiveRoom, cache simplecache.Cache[Live, *Info]) (live Live, err error) {
 	url, err := url.Parse(room.Url)
 	if err != nil {
@@ -960,32 +989,39 @@ func New(ctx context.Context, room *configs.LiveRoom, cache simplecache.Cache[Li
 	if !ok {
 		return nil, errors.New("not support this url")
 	}
-	live, err = builder.Build(url)
-	if err != nil {
-		return
-	}
-	live.UpdateLiveOptionsbyConfig(ctx, room)
-	live = NewWrappedLive(ctx, live, cache)
-	for i := 0; i < 3; i++ {
-		var info *Info
-		if info, err = live.GetInfo(); err == nil {
-			if info.CustomLiveId != "" {
-				live.SetLiveIdByString(info.CustomLiveId)
-			}
-			return
-		}
-		time.Sleep(1 * time.Second)
-	}
-
-	// when room initializaion is failed
-	live, err = InitializingLiveBuilderInstance.Build(live, url)
+	originalLive, err := builder.Build(url)
 	if err != nil {
 		return nil, err
 	}
-	live.UpdateLiveOptionsbyConfig(ctx, room)
-	live = NewWrappedLive(ctx, live, cache)
+	originalLive.UpdateLiveOptionsbyConfig(ctx, room)
+	wrapped := NewWrappedLive(ctx, originalLive, cache)
+	for i := 0; i < 3; i++ {
+		var info *Info
+		if info, err = wrapped.GetInfo(); err == nil {
+			if info.CustomLiveId != "" {
+				wrapped.SetLiveIdByString(info.CustomLiveId)
+			}
+			return wrapped, nil
+		}
+		if newLiveRetryDelay > 0 {
+			time.Sleep(newLiveRetryDelay)
+		}
+	}
+
+	// 首次初始化失败后丢弃试探用的 WrappedLive 并把未包装的 originalLive 交给 InitializingLive，
+	// 避免形成双层 WrappedLive 包装导致内层条目在恢复后写回缓存且删除外层时永久泄漏，同时释放其调度器 context。
+	EvictLiveCache(cache, wrapped)
+	wrapped.Close()
+
+	// when room initializaion is failed
+	initLive, err := InitializingLiveBuilderInstance.Build(originalLive, url)
+	if err != nil {
+		return nil, err
+	}
+	initLive.UpdateLiveOptionsbyConfig(ctx, room)
+	live = NewWrappedLive(ctx, initLive, cache)
 	live.GetInfo() // dummy call to initialize cache inside wrappedLive
-	return
+	return live, nil
 }
 
 // NewInitializing 创建一个初始化状态的 Live 对象

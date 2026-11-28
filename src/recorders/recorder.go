@@ -488,8 +488,15 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	}
 	r.resetRetryLogState()
 
-	info, _ := r.cache.Get(r.Live)
-	if info != nil && info.HostName != "" {
+	var info *live.Info
+	if r.cache != nil {
+		info, _ = r.cache.Get(r.Live)
+	}
+	if info == nil {
+		r.getLogger().Warn("直播间缓存信息缺失，跳过本轮录制尝试")
+		return
+	}
+	if info.HostName != "" {
 		r.recordSummaryHostName(info.HostName)
 	}
 	if optionsControlAudioMode && recordingOptions != nil {

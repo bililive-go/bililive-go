@@ -827,9 +827,7 @@ func addLiveImpl(ctx context.Context, urlStr string, isListen bool, notifyOnly b
 	if err != nil {
 		if registered, ok := inst.Lives.Get(newLive.GetLiveId()); !ok || registered != newLive {
 			newLive.Close()
-			if inst.Cache != nil {
-				inst.Cache.Remove(newLive)
-			}
+			live.EvictLiveCache(inst.Cache, newLive)
 		}
 		return nil, err
 	}
@@ -1000,9 +998,9 @@ func removeLive(writer http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func removeLiveImpl(ctx context.Context, live live.Live) error {
+func removeLiveImpl(ctx context.Context, targetLive live.Live) error {
 	inst := instance.GetInstance(ctx)
-	liveId := live.GetLiveId()
+	liveId := targetLive.GetLiveId()
 	lm := inst.ListenerManager.(listeners.Manager)
 	if lm.HasListener(ctx, liveId) {
 		if err := lm.RemoveListener(ctx, liveId); err != nil {
@@ -1019,12 +1017,8 @@ func removeLiveImpl(ctx context.Context, live live.Live) error {
 		}
 	}
 	inst.Lives.Delete(liveId)
-	if evictor, ok := live.(interface{ EvictCache() }); ok {
-		evictor.EvictCache()
-	} else if inst.Cache != nil {
-		inst.Cache.Remove(live)
-	}
-	if _, err := configs.RemoveLiveRoomByUrl(live.GetRawUrl()); err != nil {
+	live.EvictLiveCache(inst.Cache, targetLive)
+	if _, err := configs.RemoveLiveRoomByUrl(targetLive.GetRawUrl()); err != nil {
 		return err
 	}
 	// 广播直播间列表变更事件

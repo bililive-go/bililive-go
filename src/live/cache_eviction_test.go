@@ -2,11 +2,16 @@ package live
 
 import (
 	"context"
+	"errors"
+	"net/url"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/types"
@@ -67,4 +72,167 @@ func TestWrappedLiveEvictCachePreventsReinsertAfterHandover(t *testing.T) {
 		i.HostName = "不应写回"
 	})
 	assert.False(t, cache.Has(wrapped))
+}
+
+type flakyInitLive struct {
+	Live
+	rawURL   string
+	liveID   types.LiveID
+	opts     *Options
+	logger   *livelogger.LiveLogger
+	attempts atomic.Int32
+	failTill int32
+}
+
+func (f *flakyInitLive) GetLiveId() types.LiveID           { return f.liveID }
+func (f *flakyInitLive) GetRawUrl() string                 { return f.rawURL }
+func (f *flakyInitLive) GetPlatformCNName() string         { return "测试平台" }
+func (f *flakyInitLive) GetOptions() *Options              { return f.opts }
+func (f *flakyInitLive) GetLogger() *livelogger.LiveLogger { return f.logger }
+func (f *flakyInitLive) UpdateLiveOptionsbyConfig(context.Context, *configs.LiveRoom) error {
+	return nil
+}
+func (f *flakyInitLive) GetInfo() (*Info, error) {
+	if f.attempts.Add(1) <= f.failTill {
+		return nil, errors.New("平台暂不可用")
+	}
+	return &Info{Live: f, HostName: "恢复后主播", RoomName: "恢复后房间", Status: true}, nil
+}
+
+type flakyBuilder struct {
+	live *flakyInitLive
+}
+
+func (b *flakyBuilder) Build(*url.URL) (Live, error) {
+	return b.live, nil
+}
+
+type testInitializingLive struct {
+	Live
+	original Live
+}
+
+func (t *testInitializingLive) GetInfo() (*Info, error) {
+	info, err := t.original.GetInfo()
+	if err != nil {
+		return &Info{
+			Live:         t,
+			RoomName:     t.original.GetRawUrl(),
+			Initializing: true,
+			LastError:    err.Error(),
+		}, nil
+	}
+	return info, nil
+}
+
+func (t *testInitializingLive) UpdateLiveOptionsbyConfig(ctx context.Context, room *configs.LiveRoom) error {
+	return t.original.UpdateLiveOptionsbyConfig(ctx, room)
+}
+
+type testInitializingBuilder struct{}
+
+func (b *testInitializingBuilder) Build(original Live, _ *url.URL) (Live, error) {
+	return &testInitializingLive{Live: original, original: original}, nil
+}
+
+// TestNewFallbackDoesNotLeakInnerWrappedLiveCache 验证 live.New() 首次三次请求失败降级到
+// InitializingLive 后，不会保留双层 WrappedLive；平台恢复并删除房间清理外层后，缓存中不应有任何残留条目。
+func TestNewFallbackDoesNotLeakInnerWrappedLiveCache(t *testing.T) {
+	const testHost = "fallback-cache-test.example.invalid"
+
+	prevBuilder, hadBuilder := m[testHost]
+	prevInitBuilder := InitializingLiveBuilderInstance
+	prevRetryDelay := newLiveRetryDelay
+	t.Cleanup(func() {
+		if hadBuilder {
+			m[testHost] = prevBuilder
+		} else {
+			delete(m, testHost)
+		}
+		InitializingLiveBuilderInstance = prevInitBuilder
+		newLiveRetryDelay = prevRetryDelay
+	})
+
+	newLiveRetryDelay = 0
+	flaky := &flakyInitLive{
+		rawURL:   "https://" + testHost + "/room/42",
+		liveID:   types.LiveID("fallback-42"),
+		opts:     MustNewOptions(),
+		logger:   livelogger.New(1024, nil),
+		failTill: 4, // 前 3 次重试 + 降级后的首次占位请求失败，第 5 次起恢复成功
+	}
+	Register(testHost, &flakyBuilder{live: flaky})
+	InitializingLiveBuilderInstance = &testInitializingBuilder{}
+
+	cache := simplecache.New[Live, *Info]()
+	room := &configs.LiveRoom{Url: flaky.rawURL}
+
+	created, err := New(context.Background(), room, cache)
+	require.NoError(t, err)
+	defer created.Close()
+
+	outer, ok := created.(*WrappedLive)
+	require.True(t, ok, "New 返回值应为 *WrappedLive")
+	initLive, ok := outer.Live.(*testInitializingLive)
+	require.True(t, ok, "降级路径应包装 InitializingLive")
+	_, innerIsWrapped := initLive.original.(*WrappedLive)
+	assert.False(t, innerIsWrapped, "InitializingLive 内部不应再嵌套一层 WrappedLive")
+
+	assert.Equal(t, 1, cache.Len(), "降级初始化后缓存应仅含外层包装器 1 条记录")
+	assert.True(t, cache.Has(created))
+
+	// 模拟平台恢复后并发触发 GetInfo()
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			info, getErr := created.GetInfo()
+			assert.NoError(t, getErr)
+			assert.NotNil(t, info)
+		}()
+	}
+	wg.Wait()
+
+	assert.Equal(t, 1, cache.Len(), "平台恢复后缓存仍应仅含外层 1 条记录，无内层键泄漏")
+	assert.True(t, cache.Has(created))
+
+	// 模拟删除房间清理缓存
+	EvictLiveCache(cache, created)
+	assert.Equal(t, 0, cache.Len(), "清理外层后缓存应完全清空")
+	assert.False(t, cache.Has(created))
+
+	// 驱逐后即使再触发 GetInfo 也不得重新写入缓存
+	_, err = created.GetInfo()
+	require.NoError(t, err)
+	assert.Equal(t, 0, cache.Len(), "驱逐后再次 GetInfo 不得回写缓存")
+}
+
+// TestWrappedLiveEvictCacheCascadesToNestedWrapper 验证防御性嵌套场景下，
+// 对外层 WrappedLive 调用 EvictLiveCache 也会级联清理并禁用内层 WrappedLive。
+func TestWrappedLiveEvictCacheCascadesToNestedWrapper(t *testing.T) {
+	cache := simplecache.New[Live, *Info]()
+	base := &handoverMockLive{
+		rawURL: "https://live.bilibili.com/10002",
+		liveID: types.LiveID("live-nested-10002"),
+		opts:   MustNewOptions(),
+		logger: livelogger.New(1024, nil),
+	}
+	inner := NewWrappedLive(context.Background(), base, cache).(*WrappedLive)
+	defer inner.Close()
+	outer := NewWrappedLive(context.Background(), inner, cache).(*WrappedLive)
+	defer outer.Close()
+
+	_, err := outer.GetInfo()
+	require.NoError(t, err)
+	require.Equal(t, 2, cache.Len())
+
+	EvictLiveCache(cache, outer)
+	assert.Equal(t, 0, cache.Len(), "级联驱逐应同时清空内外层缓存")
+
+	_, err = inner.GetInfo()
+	require.NoError(t, err)
+	_, err = outer.GetInfo()
+	require.NoError(t, err)
+	assert.Equal(t, 0, cache.Len(), "级联驱逐后内外层均不得再次写回缓存")
 }
