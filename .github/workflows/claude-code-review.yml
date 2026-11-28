@@ -12,8 +12,12 @@ on:
 
 jobs:
   claude-review:
-    # 跳过来自 Fork 仓库的 PR，因为 GitHub 安全机制不允许 Fork PR 获取 OIDC Token
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    # 跳过来自 Fork 仓库的 PR（GitHub 安全机制不允许 Fork PR 获取 OIDC Token）
+    # 以及由 Bot（如 dependabot[bot]）创建或触发的 PR（无 secrets 权限且会被 claude-code-action 拒绝）
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.type != 'Bot' &&
+      !endsWith(github.actor, '[bot]')
 
     runs-on: ubuntu-latest
     permissions:
