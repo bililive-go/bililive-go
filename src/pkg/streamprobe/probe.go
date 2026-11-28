@@ -30,6 +30,10 @@ type Config struct {
 	// Headers 下载用 HTTP headers（如 Cookie、Referer 等）
 	Headers map[string]string
 
+	// Format 流信息中声明的封装格式（如 "flv"），可为空。
+	// 用于 URL 路径看不出格式时的判断，见 LooksLikeFLV。
+	Format string
+
 	// OnProbed 探测完成回调
 	// 在成功解析到流信息后调用
 	OnProbed func(info *StreamHeaderInfo)
@@ -40,6 +44,10 @@ type Config struct {
 
 	// Logger 日志记录器
 	Logger *livelogger.LiveLogger
+
+	// Reconnect 上游断线重连配置；nil 表示不重连（上游一断，转发即结束）。
+	// 仅对头部解析成功的 FLV 流生效，详见 ReconnectConfig。
+	Reconnect *ReconnectConfig
 }
 
 // StreamProbe 直播流探测代理
@@ -54,6 +62,8 @@ type StreamProbe struct {
 	serverErr chan error
 
 	// 上游连接
+	transport    *http.Transport
+	client       *http.Client
 	upstreamResp *http.Response
 	upstreamBody io.ReadCloser
 
@@ -63,6 +73,8 @@ type StreamProbe struct {
 
 	// 探测结果
 	headerInfo atomic.Pointer[StreamHeaderInfo]
+	// flvProbed 为 true 表示 probedData 是从 FLV 文件头开始的一段合法数据，可以按 tag 接续转发
+	flvProbed bool
 
 	// 生命周期
 	ctx    context.Context
@@ -129,23 +141,35 @@ func (p *StreamProbe) GetHeaderInfo() *StreamHeaderInfo {
 
 // connectUpstream 连接上游直播流
 func (p *StreamProbe) connectUpstream() error {
-	// 创建带下载代理的 HTTP 客户端
-	transport := &http.Transport{
+	// 创建带下载代理的 HTTP 客户端（重连时复用）
+	p.transport = &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 	}
-	proxy.ApplyDownloadProxyToTransport(transport)
+	proxy.ApplyDownloadProxyToTransport(p.transport)
 
-	client := &http.Client{
-		Transport: transport,
+	p.client = &http.Client{
+		Transport: p.transport,
 		Timeout:   0, // 不设超时，直播流是持久连接
 	}
 
-	req, err := http.NewRequestWithContext(p.ctx, http.MethodGet, p.config.UpstreamURL.String(), nil)
+	resp, err := p.openUpstream(p.ctx)
 	if err != nil {
 		return err
+	}
+
+	p.upstreamResp = resp
+	p.upstreamBody = resp.Body
+	return nil
+}
+
+// openUpstream 向上游发起一次取流请求；ctx 取消时连接随之中止（包括之后对响应体的读取）
+func (p *StreamProbe) openUpstream(ctx context.Context) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.config.UpstreamURL.String(), nil)
+	if err != nil {
+		return nil, err
 	}
 
 	// 设置下载 headers
@@ -156,19 +180,17 @@ func (p *StreamProbe) connectUpstream() error {
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 	}
 
-	resp, err := client.Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return fmt.Errorf("上游返回 HTTP %d", resp.StatusCode)
+		return nil, &UpstreamStatusError{StatusCode: resp.StatusCode}
 	}
 
-	p.upstreamResp = resp
-	p.upstreamBody = resp.Body
-	return nil
+	return resp, nil
 }
 
 // probeStreamHeader 探测 FLV 流头信息
@@ -187,6 +209,7 @@ func (p *StreamProbe) probeStreamHeader() {
 		}
 
 		p.probedData = bufferedData
+		p.flvProbed = true
 		p.headerInfo.Store(info)
 		p.notifyProbed(info)
 	} else if p.isHLSStream() {
@@ -220,8 +243,7 @@ func (p *StreamProbe) probeHLSStream() *StreamHeaderInfo {
 
 // isFLVStream 判断上游是否为 FLV 流
 func (p *StreamProbe) isFLVStream() bool {
-	urlPath := strings.ToLower(p.config.UpstreamURL.Path)
-	if strings.Contains(urlPath, ".flv") {
+	if LooksLikeFLV(p.config.UpstreamURL, p.config.Format) {
 		return true
 	}
 	// 检查 Content-Type
@@ -314,6 +336,14 @@ func (p *StreamProbe) handleStreamRequest(w http.ResponseWriter, r *http.Request
 	buffered := p.probedData
 	p.probedDataMu.Unlock()
 
+	// 启用了断线重连：改为按 FLV tag 转发，上游中断时重连并接续
+	if p.config.Reconnect != nil && p.flvProbed && p.upstreamBody != nil {
+		// 接续后的总长度与上游首个响应声明的长度无关
+		w.Header().Del("Content-Length")
+		p.serveSpliced(w, r, buffered)
+		return
+	}
+
 	if len(buffered) > 0 {
 		if _, err := w.Write(buffered); err != nil {
 			return
@@ -366,6 +396,9 @@ func (p *StreamProbe) cleanup() {
 	if p.upstreamBody != nil {
 		p.upstreamBody.Close()
 	}
+	if p.transport != nil {
+		p.transport.CloseIdleConnections()
+	}
 	p.wg.Wait()
 }
 
@@ -387,6 +420,20 @@ func (p *StreamProbe) notifyError(err error, msg string) {
 // 这是一个工具函数，供外部判断是否应该使用 StreamProbe
 func IsStreamFLV(u *url.URL) bool {
 	return strings.Contains(strings.ToLower(u.Path), ".flv")
+}
+
+// LooksLikeFLV 综合所有已知线索判断是否为 FLV 流，比 IsStreamFLV 更宽：
+//   - URL 路径中含 .flv；
+//   - 查询参数含 format=flv（与 FFmpeg parser 的既有规则一致）；
+//   - 流信息明确标明格式为 flv。
+//
+// 任何一条成立都不能把重连交给 FFmpeg 自身的 -reconnect（见 ReconnectConfig），
+// 录制器据此决定这类流也走探测代理。
+func LooksLikeFLV(u *url.URL, format string) bool {
+	if strings.EqualFold(strings.TrimSpace(format), "flv") {
+		return true
+	}
+	return IsStreamFLV(u) || strings.Contains(strings.ToLower(u.RawQuery), "format=flv")
 }
 
 // IsStreamHLS 判断给定的 URL 是否看起来像 HLS 流

@@ -589,7 +589,8 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	// 直接否决。只有当前直播间实际取不到 FFmpeg 且后台仍在 checking/downloading
 	// 时才等待；终态后仍取不到则直接返回，不再连接上游 / 启动 StreamProbe，避免
 	// FFmpeg 缺失或下载失败时每 5 秒重试都触碰直播源、触发平台限流。
-	if resolveParserName(downloaderType, strings.Contains(url.Path, ".flv"), nil) == ffmpeg.Name {
+	usesFFmpeg := resolveParserName(downloaderType, strings.Contains(url.Path, ".flv"), nil) == ffmpeg.Name
+	if usesFFmpeg {
 		_, ffmpegPathErr := utils.GetFFmpegPathForLive(ctx, r.Live)
 		ffmpegState := tools.GetFFmpegStatus().State
 		if ffmpegPathErr != nil && resolvedConfig.FfmpegPath != "" {
@@ -617,11 +618,29 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	// 如果用代理 URL 判断，所有 FLV 流都会被误判为"非 FLV"，导致 Native/录播姬下载器回退到 ffmpeg。
 	originalURL := url
 	isFLV := streamprobe.IsStreamFLV(url)
+
+	// 断线重连（feature.ffmpeg_reconnect）只在本次录制最终由 FFmpeg 下载时生效，做法取决于 FFmpeg 连的是谁：
+	//   - FLV 流：FFmpeg 读取的是本地探测代理，由代理重连上游并接续时间戳（见 streamprobe.ReconnectConfig），
+	//     FFmpeg 看到的始终是同一条连续的流。此时不能再给 FFmpeg 传 -reconnect：它只会作用在本地回环
+	//     连接上，到不了直播源；而且 FFmpeg 8.x 重连后遇到新的 FLV 文件头会把时间戳算坏并报错退出。
+	//     探测代理启动失败、回退到直连上游时同理，不重连。
+	//   - 其余 http(s) 流：FFmpeg 直连上游，使用它自身的 -reconnect 参数。
+	reconnect := resolvedConfig.Feature.FfmpegReconnect && usesFFmpeg
+	if reconnect && !isFLV && streamprobe.LooksLikeFLV(url, streamInfo.Format) {
+		// 路径里没有 .flv，但查询参数（format=flv）或流信息标明是 FLV：同样必须交给探测代理，
+		// 否则会落到 FFmpeg 自身的 -reconnect 上。只在开启重连时放宽，未开启时取流路径保持原样。
+		isFLV = true
+	}
+	if reconnect && !isFLV {
+		parserCfg["ffmpeg_reconnect"] = "true"
+	}
+
 	if isFLV {
 		// FLV 流：启动探测代理
 		probeConfig := streamprobe.Config{
 			UpstreamURL: url,
 			Headers:     streamInfo.HeadersForDownloader,
+			Format:      streamInfo.Format,
 			OnProbed: func(info *streamprobe.StreamHeaderInfo) {
 				r.actualStreamInfo.Store(info)
 				r.getLogger().Infof("流探测完成: 编码=%s, 分辨率=%s, 帧率=%.1f, 状态=%s",
@@ -641,11 +660,19 @@ func (r *recorder) tryRecord(ctx context.Context) {
 			},
 			Logger: r.getLogger(),
 		}
+		if reconnect {
+			// 以下载器的读超时为基准：代理必须赶在 FFmpeg 的 -rw_timeout 触发之前恢复数据或放弃
+			probeConfig.Reconnect = streamprobe.NewReconnectConfig(time.Duration(resolvedConfig.TimeoutInUs) * time.Microsecond)
+		}
 
 		probe := streamprobe.New(probeConfig)
 		if probeErr := probe.Start(ctx); probeErr != nil {
 			// 探测代理启动失败不应影响录制，回退到直连上游
-			r.getLogger().WithError(probeErr).Warn("流探测代理启动失败，将直接连接上游")
+			if reconnect {
+				r.getLogger().WithError(probeErr).Warn("流探测代理启动失败，将直接连接上游（本次录制不支持断线重连）")
+			} else {
+				r.getLogger().WithError(probeErr).Warn("流探测代理启动失败，将直接连接上游")
+			}
 			r.actualStreamInfo.Store(&streamprobe.StreamHeaderInfo{
 				Unsupported:    true,
 				UnsupportedMsg: fmt.Sprintf("流探测代理启动失败: %v", probeErr),

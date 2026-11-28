@@ -151,3 +151,26 @@ func TestGetPlatformStatsReportsDisabledRateLimit(t *testing.T) {
 		assert.Empty(t, response.Platforms[0].WarningMessage)
 	}
 }
+
+// 全局 PATCH /api/config 与平台/房间覆盖走的是两套更新函数，新增 feature 开关必须两边都接入，
+// 否则对应接口会"返回成功但静默忽略"。
+func TestFfmpegReconnectConfigUpdates(t *testing.T) {
+	feature := func(fields map[string]interface{}) map[string]interface{} {
+		return map[string]interface{}{"feature": fields}
+	}
+
+	cfg := configs.NewConfig()
+	require.False(t, cfg.Feature.FfmpegReconnect, "默认应为关闭")
+	require.NoError(t, applyConfigUpdates(cfg, feature(map[string]interface{}{"ffmpeg_reconnect": true})))
+	require.True(t, cfg.Feature.FfmpegReconnect, "全局更新应能开启")
+	// 局部更新未携带该字段时不能改动已有取值
+	require.NoError(t, applyConfigUpdates(cfg, feature(map[string]interface{}{"use_native_flv_parser": true})))
+	require.True(t, cfg.Feature.FfmpegReconnect)
+	require.NoError(t, applyConfigUpdates(cfg, feature(map[string]interface{}{"ffmpeg_reconnect": false})))
+	require.False(t, cfg.Feature.FfmpegReconnect, "全局更新应能关闭")
+
+	room := configs.LiveRoom{Url: "https://live.bilibili.com/1"}
+	require.NoError(t, applyOverridableConfigUpdates(&room.OverridableConfig, feature(map[string]interface{}{"ffmpeg_reconnect": true})))
+	require.NotNil(t, room.Feature)
+	require.True(t, cfg.ResolveConfigForRoom(&room, "bilibili").Feature.FfmpegReconnect, "房间级覆盖应生效")
+}

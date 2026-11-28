@@ -1964,6 +1964,9 @@ func applyConfigUpdates(c *configs.Config, updates map[string]interface{}) error
 		if removeSymbolOther, ok := feature["remove_symbol_other_character"].(bool); ok {
 			c.Feature.RemoveSymbolOtherCharacter = removeSymbolOther
 		}
+		if ffmpegReconnect, ok := feature["ffmpeg_reconnect"].(bool); ok {
+			c.Feature.FfmpegReconnect = ffmpegReconnect
+		}
 	}
 
 	// 处理视频分割策略
@@ -2529,6 +2532,9 @@ func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[st
 		}
 		if enableFlvProxySegment, ok := feature["enable_flv_proxy_segment"].(bool); ok {
 			oc.Feature.EnableFlvProxySegment = enableFlvProxySegment
+		}
+		if ffmpegReconnect, ok := feature["ffmpeg_reconnect"].(bool); ok {
+			oc.Feature.FfmpegReconnect = ffmpegReconnect
 		}
 	}
 
