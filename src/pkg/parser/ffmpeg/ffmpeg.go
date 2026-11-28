@@ -48,7 +48,7 @@ func (b *builder) Build(cfg map[string]string, logger *livelogger.LiveLogger) (p
 		audioOnly:   audioOnly,
 		useFlvProxy: useFlvProxy,
 		reconnect:   cfg["ffmpeg_reconnect"] == "true",
-		logger:     logger,
+		logger:      logger,
 	}, nil
 }
 
