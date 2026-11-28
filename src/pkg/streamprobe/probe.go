@@ -384,15 +384,22 @@ func (p *StreamProbe) notifyError(err error, msg string) {
 }
 
 // IsStreamFLV 判断给定的 URL 是否看起来像 FLV 流
-// 这是一个工具函数，供外部判断是否应该使用 StreamProbe
+// 这是一个工具函数，供外部判断是否应该使用 StreamProbe。
+// 若路径明确为 HLS 播放列表（如 /archive.flv/index.M3U8），优先识别为非 FLV。
 func IsStreamFLV(u *url.URL) bool {
+	if u == nil || IsStreamHLS(u) {
+		return false
+	}
 	return strings.Contains(strings.ToLower(u.Path), ".flv")
 }
 
 // IsStreamHLS 判断给定的 URL 是否看起来像 HLS 流
 func IsStreamHLS(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
 	path := strings.ToLower(u.Path)
-	return strings.Contains(path, ".m3u8") || strings.HasSuffix(path, ".m3u")
+	return strings.HasSuffix(path, ".m3u8") || strings.HasSuffix(path, ".m3u") || strings.Contains(path, ".m3u8")
 }
 
 // WaitForClient 等待下载器连接到代理

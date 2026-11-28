@@ -11,6 +11,7 @@ import (
 
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/live/internal"
+	"github.com/bililive-go/bililive-go/src/types"
 )
 
 const (
@@ -85,7 +86,7 @@ func (l *Live) GetPlatformCNName() string {
 // 仅当服务端返回 2xx 且正文包含有效 #EXTM3U 标记时判定为开播（Status: true）；
 // 网络错误、非 2xx 或非 M3U8 正文均视为未开播（Status: false），不返回 error 以避免房间初始化失败或崩溃。
 func (l *Live) GetInfo() (*live.Info, error) {
-	hostName, roomName := deriveDisplayNames(l.Url, l.GetOptions())
+	hostName, roomName := deriveDisplayNames(l.Url, l.GetOptions(), l.GetLiveId())
 	info := &live.Info{
 		Live:     l,
 		HostName: hostName,
@@ -105,11 +106,8 @@ func (l *Live) GetInfo() (*live.Info, error) {
 	}
 	req.Header.Set("User-Agent", defaultUserAgent)
 	req.Header.Set("Accept", "application/vnd.apple.mpegurl, application/x-mpegURL, */*")
-	if cookieHeader := l.buildCookieHeader(); cookieHeader != "" {
-		req.Header.Set("Cookie", cookieHeader)
-	}
 
-	client := l.httpClient()
+	client := l.probeHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		if l.Logger != nil {
@@ -146,12 +144,9 @@ func (l *Live) GetInfo() (*live.Info, error) {
 }
 
 // GetStreamInfos 返回原始 M3U8 流地址与 HLS 格式元数据，确保录制器使用 FFmpeg 拉流。
+// 不把源站 Cookie 放入 HeadersForDownloader，避免 HLS 探测或 FFmpeg 将源站凭据透传给播放列表指向的第三方分片域名。
 func (l *Live) GetStreamInfos() ([]*live.StreamUrlInfo, error) {
 	streamURL := *l.Url
-	headers := make(map[string]string)
-	if cookieHeader := l.buildCookieHeader(); cookieHeader != "" {
-		headers["Cookie"] = cookieHeader
-	}
 	return []*live.StreamUrlInfo{
 		{
 			Url:                  &streamURL,
@@ -159,7 +154,7 @@ func (l *Live) GetStreamInfos() ([]*live.StreamUrlInfo, error) {
 			Description:          "自定义 M3U8 流",
 			Quality:              "原画",
 			Format:               "hls",
-			HeadersForDownloader: headers,
+			HeadersForDownloader: map[string]string{},
 		},
 	}, nil
 }
@@ -170,52 +165,32 @@ func (l *Live) GetStreamUrls() ([]*url.URL, error) {
 	return []*url.URL{&streamURL}, nil
 }
 
-func (l *Live) httpClient() *http.Client {
+// probeHTTPClient 返回用于在线探测的 HTTP 客户端。
+// 若配置了 CookieJar，通过客户端的 Jar 自动遵守 RFC 6265 域名/路径/协议约束，避免跨域名重定向泄露 Cookie。
+func (l *Live) probeHTTPClient() *http.Client {
+	var base http.Client
 	if l.RequestSession != nil && l.RequestSession.Client != nil {
-		return l.RequestSession.Client
+		base = *l.RequestSession.Client
+	} else {
+		base = http.Client{Timeout: probeTimeout}
 	}
-	return &http.Client{Timeout: probeTimeout}
+	if opts := l.GetOptions(); opts != nil && opts.Cookies != nil {
+		base.Jar = opts.Cookies
+	}
+	return &base
 }
 
-func (l *Live) buildCookieHeader() string {
-	opts := l.GetOptions()
-	if opts == nil || opts.Cookies == nil || l.Url == nil {
-		return ""
-	}
-	cookies := opts.Cookies.Cookies(l.Url)
-	if len(cookies) == 0 {
-		return ""
-	}
-	parts := make([]string, 0, len(cookies))
-	for _, c := range cookies {
-		parts = append(parts, c.Name+"="+c.Value)
-	}
-	return strings.Join(parts, "; ")
-}
-
-// isValidM3U8Playlist 判断响应体是否为有效的 M3U8 播放列表。
-// 允许 UTF-8 BOM 与前导空白，要求首个非空行或某行行首以 #EXTM3U 开头。
+// isValidM3U8Playlist 判断响应体是否为有效的 M3U8 播放列表（RFC 8216）。
+// 使用零分配 bytes 操作去除可选 UTF-8 BOM 与前导空白后检查 #EXTM3U 头部。
 func isValidM3U8Playlist(body []byte) bool {
-	// 去除可能存在的 UTF-8 BOM
 	body = bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF})
-	trimmed := strings.TrimSpace(string(body))
-	if trimmed == "" {
-		return false
-	}
-	if strings.HasPrefix(trimmed, "#EXTM3U") {
-		return true
-	}
-	for _, line := range strings.Split(trimmed, "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "#EXTM3U") {
-			return true
-		}
-	}
-	return false
+	return bytes.HasPrefix(bytes.TrimSpace(body), []byte("#EXTM3U"))
 }
 
-// deriveDisplayNames 根据 URL 与房间选项生成清晰的 HostName 和 RoomName。
-// 若用户设置了 nick_name，则优先将其作为 HostName 展示（兼容自定义来源命名）。
-func deriveDisplayNames(u *url.URL, opts *live.Options) (hostName, roomName string) {
+// deriveDisplayNames 根据 URL、房间选项与 LiveId 生成清晰的 HostName 和 RoomName。
+// 若用户设置了 nick_name，则优先将其作为 HostName 展示；
+// 当 URL 含查询参数时，为 RoomName 追加 LiveId 短后缀，避免同路径不同 query 的频道在默认输出模板下发生文件名碰撞，且不直接暴露 query 中的 token。
+func deriveDisplayNames(u *url.URL, opts *live.Options, liveID types.LiveID) (hostName, roomName string) {
 	if opts != nil {
 		if nick := strings.TrimSpace(opts.NickName); nick != "" {
 			hostName = nick
@@ -234,6 +209,13 @@ func deriveDisplayNames(u *url.URL, opts *live.Options) (hostName, roomName stri
 	roomName = extractRoomNameFromPath(u)
 	if roomName == "" {
 		roomName = hostName
+	}
+	if u != nil && u.RawQuery != "" && liveID != "" {
+		suffix := string(liveID)
+		if len(suffix) > 8 {
+			suffix = suffix[:8]
+		}
+		roomName = roomName + "-" + suffix
 	}
 	return hostName, roomName
 }

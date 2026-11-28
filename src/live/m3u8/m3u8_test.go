@@ -116,7 +116,8 @@ func TestGetInfo_OnlineWithBOMAndGenericPlaylistName(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, info.Status)
 	assert.Equal(t, "自定义频道", info.HostName)
-	assert.Equal(t, "room42-index", info.RoomName)
+	assert.True(t, strings.HasPrefix(info.RoomName, "room42-index-"), "带 query 参数的频道应追加 LiveId 短后缀防重名: %s", info.RoomName)
+	assert.NotContains(t, info.RoomName, "xyz", "RoomName 不应直接暴露 query 中的敏感 token")
 }
 
 func TestGetInfo_OfflineOn404(t *testing.T) {
@@ -210,7 +211,7 @@ func TestGetStreamInfosAndUrls_WithQueryAndCookies(t *testing.T) {
 	built, err := b.Build(u)
 	require.NoError(t, err)
 
-	// 注入 Cookie 选项验证探测与下载头透传
+	// 注入 Cookie 选项：探测同域请求应通过 CookieJar 携带 Cookie，但下载头不应携带 Cookie 以防跨域名分片泄露
 	m3u8Live := built.(*Live)
 	m3u8Live.SetOptions(live.MustNewOptions(live.WithKVStringCookies(u, "sid=token1; uid=42")))
 
@@ -226,7 +227,7 @@ func TestGetStreamInfosAndUrls_WithQueryAndCookies(t *testing.T) {
 	assert.Equal(t, rawURL, streams[0].Url.String())
 	assert.Equal(t, "hls", streams[0].Format)
 	assert.Equal(t, "原画", streams[0].Quality)
-	assert.Contains(t, streams[0].HeadersForDownloader["Cookie"], "sid=token1")
+	assert.NotContains(t, streams[0].HeadersForDownloader, "Cookie", "不得将源站 Cookie 放入通用下载头以免跨域名分片泄露")
 
 	// 兼容旧接口 GetStreamUrls
 	urls, err := m3u8Live.GetStreamUrls()
@@ -235,7 +236,38 @@ func TestGetStreamInfosAndUrls_WithQueryAndCookies(t *testing.T) {
 	assert.Equal(t, rawURL, urls[0].String())
 }
 
-func TestDistinctLiveIDForDifferentQueryParams(t *testing.T) {
+func TestGetInfo_NoCookieLeakOnCrossHostRedirect(t *testing.T) {
+	var targetCookie string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetCookie = r.Header.Get("Cookie")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n"))
+	}))
+	defer targetSrv.Close()
+
+	// 将目标地址 host 替换为 localhost，与 127.0.0.1 形成跨域名重定向
+	targetURL := strings.Replace(targetSrv.URL, "127.0.0.1", "localhost", 1) + "/cdn/live.m3u8"
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetURL, http.StatusFound)
+	}))
+	defer originSrv.Close()
+
+	rawURL := originSrv.URL + "/live/redirect.m3u8"
+	u, err := url.Parse(rawURL)
+	require.NoError(t, err)
+
+	built, err := new(builder).Build(u)
+	require.NoError(t, err)
+	m3u8Live := built.(*Live)
+	m3u8Live.SetOptions(live.MustNewOptions(live.WithKVStringCookies(u, "secret=dontleak")))
+
+	info, err := m3u8Live.GetInfo()
+	require.NoError(t, err)
+	assert.True(t, info.Status)
+	assert.Empty(t, targetCookie, "跨域名重定向不得将源站 Cookie 泄露到目标域名")
+}
+
+func TestDistinctLiveIDAndRoomNameForDifferentQueryParams(t *testing.T) {
 	b := new(builder)
 	u1, err := url.Parse("https://cdn.example.com/live/stream.m3u8?channel=1")
 	require.NoError(t, err)
@@ -248,6 +280,25 @@ func TestDistinctLiveIDForDifferentQueryParams(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.NotEqual(t, l1.GetLiveId(), l2.GetLiveId(), "不同 query 参数的 M3U8 应生成不同的 LiveId")
+
+	// 验证通过启动路径 NewInitializing 创建时同样保留各自的 query LiveId，避免重启去重跳过
+	init1, err := live.NewInitializing(context.Background(), &configs.LiveRoom{Url: u1.String()}, gcache.New(4).Build(), nil)
+	require.NoError(t, err)
+	defer init1.Close()
+	init2, err := live.NewInitializing(context.Background(), &configs.LiveRoom{Url: u2.String()}, gcache.New(4).Build(), nil)
+	require.NoError(t, err)
+	defer init2.Close()
+
+	assert.Equal(t, l1.GetLiveId(), init1.GetLiveId(), "NewInitializing 必须保留原始 Live 的 query LiveId")
+	assert.Equal(t, l2.GetLiveId(), init2.GetLiveId(), "NewInitializing 必须保留原始 Live 的 query LiveId")
+	assert.NotEqual(t, init1.GetLiveId(), init2.GetLiveId(), "不同 query 参数的 M3U8 经 NewInitializing 后仍应有不同 LiveId")
+
+	// 验证同路径不同 query 的自动生成 RoomName 互异且不暴露原始 query
+	_, name1 := deriveDisplayNames(u1, nil, l1.GetLiveId())
+	_, name2 := deriveDisplayNames(u2, nil, l2.GetLiveId())
+	assert.NotEqual(t, name1, name2, "仅 query 不同的频道应生成不同 RoomName 防止录制文件碰撞")
+	assert.NotContains(t, name1, "channel=1")
+	assert.NotContains(t, name2, "channel=2")
 }
 
 func TestExistingRegisteredDomainNotHijacked(t *testing.T) {

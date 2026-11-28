@@ -17,8 +17,14 @@ func init() {
 type builder struct{}
 
 func (b *builder) Build(originalLive live.Live, url *url.URL) (live.Live, error) {
+	base := internal.NewBaseLive(url)
+	// 保留原始 Live 计算出的 LiveId（例如带查询参数区分频道的自定义 M3U8），
+	// 避免启动路径通过 NewInitializing 包装后回退为不含 query 的默认 ID 引发去重误判。
+	if originalLive != nil && originalLive.GetLiveId() != "" {
+		base.LiveId = originalLive.GetLiveId()
+	}
 	return &InitializingLive{
-		BaseLive:     internal.NewBaseLive(url),
+		BaseLive:     base,
 		OriginalLive: originalLive,
 	}, nil
 }

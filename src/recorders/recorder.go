@@ -63,13 +63,31 @@ const (
 	maxRecordRetryIntervalAfterHold = 15 * time.Second
 )
 
+// isStreamFLV 统一判断流是否为 FLV：优先信任显式 Format 字段，缺失时再按 URL 推断。
+func isStreamFLV(format string, u *url.URL) bool {
+	f := strings.ToLower(strings.TrimSpace(format))
+	if f != "" {
+		return f == "flv"
+	}
+	return streamprobe.IsStreamFLV(u)
+}
+
+// isStreamHLS 统一判断流是否为 HLS：优先信任显式 Format 字段，缺失时再按 URL 推断。
+func isStreamHLS(format string, u *url.URL) bool {
+	f := strings.ToLower(strings.TrimSpace(format))
+	if f != "" {
+		return f == "hls" || f == "m3u8"
+	}
+	return streamprobe.IsStreamHLS(u)
+}
+
 // for test
 var (
 	// newParser 根据配置的下载器类型创建 parser，并实现回退逻辑：
 	// bililive-recorder -> ffmpeg -> native
 	newParser = func(u *url.URL, downloaderType configs.DownloaderType, cfg map[string]string, logger *livelogger.LiveLogger) (parser.Parser, error) {
-		// 判断是否为 FLV 流
-		isFLV := strings.Contains(strings.ToLower(u.Path), ".flv")
+		// 判断是否为 FLV 流（优先使用显式 stream_format）
+		isFLV := isStreamFLV(cfg["stream_format"], u)
 
 		// 根据下载器类型选择 parser，并实现回退逻辑
 		parserName := resolveParserName(downloaderType, isFLV, logger)
@@ -540,6 +558,10 @@ func (r *recorder) tryRecord(ctx context.Context) {
 		parserCfg["use_flv_proxy"] = "true"
 	}
 
+	if streamInfo.Format != "" {
+		parserCfg["stream_format"] = streamInfo.Format
+	}
+
 	// 预测本次录制最终使用的 parser：除显式选择 ffmpeg 外，bililive-recorder（工具不可用
 	// 或非 FLV 流）与 native（非 FLV 流）在回退后同样会使用 ffmpeg。传 nil logger 避免与
 	// 后续 newParser 内部的回退日志重复。
@@ -548,7 +570,9 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	// 直接否决。只有当前直播间实际取不到 FFmpeg 且后台仍在 checking/downloading
 	// 时才等待；终态后仍取不到则直接返回，不再连接上游 / 启动 StreamProbe，避免
 	// FFmpeg 缺失或下载失败时每 5 秒重试都触碰直播源、触发平台限流。
-	if resolveParserName(downloaderType, strings.Contains(strings.ToLower(url.Path), ".flv"), nil) == ffmpeg.Name {
+	originalURL := url
+	isFLV := isStreamFLV(streamInfo.Format, originalURL)
+	if resolveParserName(downloaderType, isFLV, nil) == ffmpeg.Name {
 		_, ffmpegPathErr := utils.GetFFmpegPathForLive(ctx, r.Live)
 		ffmpegState := tools.GetFFmpegStatus().State
 		if ffmpegPathErr != nil && resolvedConfig.FfmpegPath != "" {
@@ -571,11 +595,8 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	// StreamProbe 探测：仅对 FLV 流使用代理探测
 	// HLS 是分段 HTTP 请求协议，无法通过单一 HTTP 代理转发
 	//
-	// 保存原始流 URL：后续代理启动后 url 变量会被替换为 localhost 代理地址（路径固定为 /stream），
-	// 但 newParser 内部通过 URL 路径判断是否为 FLV 流来选择下载器类型。
-	// 如果用代理 URL 判断，所有 FLV 流都会被误判为"非 FLV"，导致 Native/录播姬下载器回退到 ffmpeg。
-	originalURL := url
-	isFLV := streamprobe.IsStreamFLV(url)
+	// 使用前面已保存的 originalURL 与 isFLV：后续代理启动后 url 变量会被替换为 localhost 代理地址（路径固定为 /stream），
+	// 但 newParser 需要基于原始流 URL 与显式 Format 选择下载器类型。
 	if isFLV {
 		// FLV 流：启动探测代理
 		probeConfig := streamprobe.Config{
@@ -627,7 +648,7 @@ func (r *recorder) tryRecord(ctx context.Context) {
 			}
 			url = probe.LocalURL()
 		}
-	} else if streamprobe.IsStreamHLS(url) {
+	} else if isStreamHLS(streamInfo.Format, originalURL) {
 		if r.Live.GetPlatformCNName() == "SOOP" {
 			hlsFilterProxy, proxyErr := hlsproxy.New(url, streamInfo.HeadersForDownloader, true)
 			if proxyErr != nil {
