@@ -62,9 +62,10 @@ type Feature struct {
 	// 这可以避免因编码参数变化导致的花屏问题
 	EnableFlvProxySegment bool `yaml:"enable_flv_proxy_segment,omitempty" json:"enable_flv_proxy_segment,omitempty"`
 
-	// FfmpegReconnect 为 FFmpeg 的 http/https 输入启用自动重连（默认关闭）
-	// 网络切换（有线 ↔ WiFi）等短暂断网时，FFmpeg 在同一进程内重连并继续写同一个文件，
-	// 避免同一场直播被切成多个文件。仅对 FFmpeg 下载器生效。
+	// FfmpegReconnect 断线自动重连（默认关闭），仅对 FFmpeg 下载器的 http/https 流生效
+	// 网络切换（有线 ↔ WiFi）等短暂断网后重新连接直播源并继续写同一个文件，
+	// 避免同一场直播被切成多个文件。
+	// FLV 流由本地探测代理负责重连并接续时间戳（FFmpeg 无感知），其余流使用 FFmpeg 自身的 -reconnect 参数。
 	FfmpegReconnect bool `yaml:"ffmpeg_reconnect,omitempty" json:"ffmpeg_reconnect,omitempty"`
 }
 

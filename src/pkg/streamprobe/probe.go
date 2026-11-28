@@ -40,6 +40,10 @@ type Config struct {
 
 	// Logger 日志记录器
 	Logger *livelogger.LiveLogger
+
+	// Reconnect 上游断线重连配置；nil 表示不重连（上游一断，转发即结束）。
+	// 仅对头部解析成功的 FLV 流生效，详见 ReconnectConfig。
+	Reconnect *ReconnectConfig
 }
 
 // StreamProbe 直播流探测代理
@@ -54,6 +58,8 @@ type StreamProbe struct {
 	serverErr chan error
 
 	// 上游连接
+	transport    *http.Transport
+	client       *http.Client
 	upstreamResp *http.Response
 	upstreamBody io.ReadCloser
 
@@ -63,6 +69,8 @@ type StreamProbe struct {
 
 	// 探测结果
 	headerInfo atomic.Pointer[StreamHeaderInfo]
+	// flvProbed 为 true 表示 probedData 是从 FLV 文件头开始的一段合法数据，可以按 tag 接续转发
+	flvProbed bool
 
 	// 生命周期
 	ctx    context.Context
@@ -129,23 +137,35 @@ func (p *StreamProbe) GetHeaderInfo() *StreamHeaderInfo {
 
 // connectUpstream 连接上游直播流
 func (p *StreamProbe) connectUpstream() error {
-	// 创建带下载代理的 HTTP 客户端
-	transport := &http.Transport{
+	// 创建带下载代理的 HTTP 客户端（重连时复用）
+	p.transport = &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 	}
-	proxy.ApplyDownloadProxyToTransport(transport)
+	proxy.ApplyDownloadProxyToTransport(p.transport)
 
-	client := &http.Client{
-		Transport: transport,
+	p.client = &http.Client{
+		Transport: p.transport,
 		Timeout:   0, // 不设超时，直播流是持久连接
 	}
 
-	req, err := http.NewRequestWithContext(p.ctx, http.MethodGet, p.config.UpstreamURL.String(), nil)
+	resp, err := p.openUpstream(p.ctx)
 	if err != nil {
 		return err
+	}
+
+	p.upstreamResp = resp
+	p.upstreamBody = resp.Body
+	return nil
+}
+
+// openUpstream 向上游发起一次取流请求；ctx 取消时连接随之中止（包括之后对响应体的读取）
+func (p *StreamProbe) openUpstream(ctx context.Context) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.config.UpstreamURL.String(), nil)
+	if err != nil {
+		return nil, err
 	}
 
 	// 设置下载 headers
@@ -156,19 +176,17 @@ func (p *StreamProbe) connectUpstream() error {
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 	}
 
-	resp, err := client.Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return fmt.Errorf("上游返回 HTTP %d", resp.StatusCode)
+		return nil, &UpstreamStatusError{StatusCode: resp.StatusCode}
 	}
 
-	p.upstreamResp = resp
-	p.upstreamBody = resp.Body
-	return nil
+	return resp, nil
 }
 
 // probeStreamHeader 探测 FLV 流头信息
@@ -187,6 +205,7 @@ func (p *StreamProbe) probeStreamHeader() {
 		}
 
 		p.probedData = bufferedData
+		p.flvProbed = true
 		p.headerInfo.Store(info)
 		p.notifyProbed(info)
 	} else if p.isHLSStream() {
@@ -314,6 +333,14 @@ func (p *StreamProbe) handleStreamRequest(w http.ResponseWriter, r *http.Request
 	buffered := p.probedData
 	p.probedDataMu.Unlock()
 
+	// 启用了断线重连：改为按 FLV tag 转发，上游中断时重连并接续
+	if p.config.Reconnect != nil && p.flvProbed && p.upstreamBody != nil {
+		// 接续后的总长度与上游首个响应声明的长度无关
+		w.Header().Del("Content-Length")
+		p.serveSpliced(w, r, buffered)
+		return
+	}
+
 	if len(buffered) > 0 {
 		if _, err := w.Write(buffered); err != nil {
 			return
@@ -365,6 +392,9 @@ func (p *StreamProbe) cleanup() {
 	}
 	if p.upstreamBody != nil {
 		p.upstreamBody.Close()
+	}
+	if p.transport != nil {
+		p.transport.CloseIdleConnections()
 	}
 	p.wg.Wait()
 }

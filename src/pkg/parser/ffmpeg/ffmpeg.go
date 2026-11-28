@@ -61,7 +61,7 @@ type Parser struct {
 	timeoutInUs string
 	audioOnly   bool
 	useFlvProxy bool // 是否使用 FLV 代理分段
-	reconnect   bool // 是否启用 FFmpeg http 重连
+	reconnect   bool // 是否为 FFmpeg 直连的 http/https 输入启用 -reconnect（FLV 流的重连由探测代理负责，不走这里）
 
 	statusReq  chan struct{}
 	statusResp chan map[string]interface{}
@@ -356,6 +356,10 @@ func buildInputArgs(a inputArgs) []string {
 }
 
 // buildReconnectArgs 返回 http/https 输入的重连参数。
+//
+// 只用于 FFmpeg 直连上游的非 FLV 流。FLV 流的断线重连由探测代理完成（streamprobe.ReconnectConfig），
+// 录制器不会为它开启这里的开关：FFmpeg 8.x 的 FLV 解复用器在重连后遇到新的 FLV 文件头会把时间戳
+// 算坏，随后封装报错退出，结果仍然是另起一个文件。
 //
 // -reconnect 是 http 协议的私有选项，用于 rtmp/rtsp 等协议会报 "Option reconnect not found"，
 // 因此必须按 scheme 判断。-reconnect_streamed 对不可 seek 的直播流是必需的。
