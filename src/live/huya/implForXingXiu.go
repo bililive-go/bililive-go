@@ -3,6 +3,7 @@ package huya
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/bililive-go/bililive-go/src/live"
@@ -60,35 +61,60 @@ func GetStreamInfos_ForXingXiu(l *Live) (infos []*live.StreamUrlInfo, err error)
 	}
 
 	streamInfoList := data.Get("data.stream.baseSteamInfoList").Array()
-	if len(streamInfoList) == 0 {
-		return nil, fmt.Errorf("streamInfoList 为空")
-	}
-	streamInfoObj := streamInfoList[0]
-	for _, info := range streamInfoList {
-		// 优先使用 TX cdn
-		if info.Get("sCdnType").String() == "TX" {
-			streamInfoObj = info
-			break
-		}
-	}
-	sFlvUrl := streamInfoObj.Get("sFlvUrl").String()
-	sStreamName := streamInfoObj.Get("sStreamName").String()
-	sFlvUrlSuffix := streamInfoObj.Get("sFlvUrlSuffix").String()
-	sFlvAntiCode := streamInfoObj.Get("sFlvAntiCode").String()
-	streamUrl := fmt.Sprintf("%s/%s.%s?%s", sFlvUrl, sStreamName, sFlvUrlSuffix, sFlvAntiCode)
-
-	// 如果选择的是 TX，执行额外的字符串替换
-	if streamInfoObj.Get("sCdnType").String() == "TX" {
-		streamUrl = strings.Replace(streamUrl, "&ctype=tars_mp", "&ctype=huya_webh5", 1)
-		streamUrl = strings.Replace(streamUrl, "&fs=bhct", "&fs=bgct", 1)
-	}
-
-	res, err := utils.GenUrls(streamUrl)
+	res, err := getStreamUrlsFromXingXiuStreamInfoList(streamInfoList)
 	if err != nil {
 		return nil, err
 	}
 	infos = utils.GenUrlInfos(res, downloaderHeadersForXingXiu)
 	return infos, nil
+}
+
+// getStreamUrlsFromXingXiuStreamInfoList 遍历星秀接口返回的候选流列表，
+// 跳过无效条目并优先将有效的 TX CDN 流排在前面；若全部条目均无效则返回错误。
+func getStreamUrlsFromXingXiuStreamInfoList(streamInfoList []gjson.Result) ([]*url.URL, error) {
+	if len(streamInfoList) == 0 {
+		return nil, fmt.Errorf("streamInfoList 为空")
+	}
+
+	var (
+		txUrls    []*url.URL
+		otherUrls []*url.URL
+		lastErr   error
+	)
+	for _, info := range streamInfoList {
+		u, err := buildXingXiuStreamURL(info)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		// 优先使用 TX cdn
+		if info.Get("sCdnType").String() == "TX" {
+			txUrls = append(txUrls, u)
+		} else {
+			otherUrls = append(otherUrls, u)
+		}
+	}
+
+	urls := append(txUrls, otherUrls...)
+	if len(urls) == 0 {
+		return nil, fmt.Errorf("未找到有效的虎牙直播流地址（共 %d 条候选，最后错误: %w）", len(streamInfoList), lastErr)
+	}
+	return urls, nil
+}
+
+func buildXingXiuStreamURL(streamInfoObj gjson.Result) (*url.URL, error) {
+	sFlvUrl := streamInfoObj.Get("sFlvUrl").String()
+	sStreamName := streamInfoObj.Get("sStreamName").String()
+	sFlvUrlSuffix := streamInfoObj.Get("sFlvUrlSuffix").String()
+	sFlvAntiCode := streamInfoObj.Get("sFlvAntiCode").String()
+
+	// 如果选择的是 TX，执行额外的字符串替换
+	if streamInfoObj.Get("sCdnType").String() == "TX" {
+		sFlvAntiCode = strings.Replace(sFlvAntiCode, "&ctype=tars_mp", "&ctype=huya_webh5", 1)
+		sFlvAntiCode = strings.Replace(sFlvAntiCode, "&fs=bhct", "&fs=bgct", 1)
+	}
+
+	return buildValidStreamURL(sFlvUrl, sStreamName, sFlvUrlSuffix, sFlvAntiCode)
 }
 
 func (l *Live) getJsonFromBody(htmlBody string) (result *gjson.Result, err error) {

@@ -121,3 +121,34 @@ func getGeneralHeadersForDownloader() map[string]string {
 		"Accept-Language": `zh-CN,zh;q=0.8,en-US;q=0.5,en;q=0.3`,
 	}
 }
+
+// validateStreamURL 校验流地址必须为合法的 http 或 https URL，且包含非空主机名，
+// 防止 "/.flv?..." 等相对路径或非法 scheme 流入下载器。
+func validateStreamURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("解析虎牙流地址失败: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Host == "" || u.Hostname() == "" {
+		return nil, fmt.Errorf("无效的虎牙流地址: %q", rawURL)
+	}
+	return u, nil
+}
+
+// buildValidStreamURL 校验流核心字段并拼接解析为合法的 http/https 流地址。
+// sFlvUrl 或 sStreamName 为空（含纯空白）时返回错误；suffix 为空时默认回退为 "flv"。
+func buildValidStreamURL(sFlvUrl, sStreamName, suffix, query string) (*url.URL, error) {
+	baseURL := strings.TrimSpace(sFlvUrl)
+	streamName := strings.TrimSpace(sStreamName)
+	if baseURL == "" || streamName == "" {
+		return nil, fmt.Errorf("无效的虎牙流信息: sFlvUrl=%q, sStreamName=%q", sFlvUrl, sStreamName)
+	}
+	cleanSuffix := strings.TrimSpace(suffix)
+	if cleanSuffix == "" {
+		cleanSuffix = "flv"
+	}
+
+	rawURL := fmt.Sprintf("%s/%s.%s?%s", strings.TrimRight(baseURL, "/"), streamName, cleanSuffix, query)
+	return validateStreamURL(rawURL)
+}

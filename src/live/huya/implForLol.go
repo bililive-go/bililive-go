@@ -85,17 +85,43 @@ func GetStreamInfos_ForLol(l *Live) (infos []*live.StreamUrlInfo, err error) {
 	if len(streamInfoJsons) == 0 {
 		return nil, fmt.Errorf("gameStreamInfoList not found")
 	}
-	index := l.LastCdnIndex
-	if index >= len(streamInfoJsons) {
-		index = 0
-	}
-	l.LastCdnIndex = index + 1
-	gameStreamInfoJson := streamInfoJsons[index]
-	urls, err := getStreamUrlsFromGameStreamInfoJson(gameStreamInfoJson)
+	urls, nextCdnIndex, err := selectStreamUrlsFromGameStreamInfoList(streamInfoJsons, l.LastCdnIndex)
 	if err != nil {
 		return nil, err
 	}
+	l.LastCdnIndex = nextCdnIndex
 	return utils.GenUrlInfos(urls, downloaderHeadersForLol), nil
+}
+
+// selectStreamUrlsFromGameStreamInfoList 从 startIndex 开始轮询全部候选流条目，
+// 跳过无效条目并收集所有有效流地址；若全部条目均无效则返回错误。
+func selectStreamUrlsFromGameStreamInfoList(streamInfoJsons []gjson.Result, startIndex int) (urls []*url.URL, nextCdnIndex int, err error) {
+	if len(streamInfoJsons) == 0 {
+		return nil, 0, fmt.Errorf("gameStreamInfoList not found")
+	}
+	if startIndex < 0 || startIndex >= len(streamInfoJsons) {
+		startIndex = 0
+	}
+
+	var lastErr error
+	firstValidIdx := -1
+	for offset := 0; offset < len(streamInfoJsons); offset++ {
+		idx := (startIndex + offset) % len(streamInfoJsons)
+		itemURLs, itemErr := getStreamUrlsFromGameStreamInfoJson(streamInfoJsons[idx])
+		if itemErr != nil {
+			lastErr = itemErr
+			continue
+		}
+		if firstValidIdx == -1 {
+			firstValidIdx = idx
+		}
+		urls = append(urls, itemURLs...)
+	}
+
+	if len(urls) == 0 {
+		return nil, startIndex, fmt.Errorf("未找到有效的虎牙直播流地址（共 %d 条候选，最后错误: %w）", len(streamInfoJsons), lastErr)
+	}
+	return urls, (firstValidIdx + 1) % len(streamInfoJsons), nil
 }
 
 func getStreamUrlsFromGameStreamInfoJson(gameStreamInfoJson gjson.Result) (us []*url.URL, err error) {
@@ -105,15 +131,21 @@ func getStreamUrlsFromGameStreamInfoJson(gameStreamInfoJson gjson.Result) (us []
 	sFlvAntiCode := gameStreamInfoJson.Get("sFlvAntiCode").String()
 	// get sFlvUrl
 	sFlvUrl := gameStreamInfoJson.Get("sFlvUrl").String()
+
+	// 先校验必填字段，避免空值参与签名计算或拼出 "/.flv?..." 等非法地址
+	cleanStreamName := strings.TrimSpace(sStreamName)
+	if strings.TrimSpace(sFlvUrl) == "" || cleanStreamName == "" {
+		return nil, fmt.Errorf("无效的虎牙流信息: sFlvUrl=%q, sStreamName=%q", sFlvUrl, sStreamName)
+	}
+
 	// get random uid
 	uid := rand.Int63n(99999999999) + 1200000000000
 
-	query, err := parseAntiCode(sFlvAntiCode, uid, sStreamName)
+	query, err := parseAntiCode(sFlvAntiCode, uid, cleanStreamName)
 	if err != nil {
 		return nil, err
 	}
-	tmpUrlString := fmt.Sprintf("%s/%s.flv?%s", sFlvUrl, sStreamName, query)
-	u, err := url.Parse(tmpUrlString)
+	u, err := buildValidStreamURL(sFlvUrl, sStreamName, "flv", query)
 	if err != nil {
 		return nil, err
 	}
