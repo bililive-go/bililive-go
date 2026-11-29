@@ -167,13 +167,40 @@ func (m *manager) Close(ctx context.Context) {
 	}
 
 	m.lock.Lock()
-	defer m.lock.Unlock()
+	savers := make([]Recorder, 0, len(m.savers))
 	for id, recorder := range m.savers {
-		recorder.Close()
+		savers = append(savers, recorder)
 		delete(m.savers, id)
 	}
+	m.lock.Unlock()
+	for _, rec := range savers {
+		rec.Close()
+	}
+	// 限时等待已启动且已停止的录制器完成收尾（例如将主动停止挽救的 FLV 持久化入队），
+	// 避免应用关闭流程紧接着调用 PipelineManager.Close() 关闭数据库导致入队竞态失败。
+	waitRecordersDone(savers, 5*time.Second)
 	inst := instance.GetInstance(ctx)
 	inst.WaitGroup.Done()
+}
+
+// waitRecordersDone 在指定超时上限内等待所有已启动且已停止的录制器退出 run()。
+func waitRecordersDone(savers []Recorder, timeout time.Duration) {
+	if len(savers) == 0 {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for _, rec := range savers {
+		r, ok := rec.(*recorder)
+		if !ok || r.done == nil || !r.started.Load() || !r.isUserStopped() {
+			continue
+		}
+		select {
+		case <-r.done:
+		case <-timer.C:
+			return
+		}
+	}
 }
 
 // WaitForNotifications 等待所有异步通知 goroutine 完成

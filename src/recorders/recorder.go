@@ -223,6 +223,32 @@ func findBililiveRecorderOutputFiles(expectedFileName string) []string {
 	return validFiles
 }
 
+// hasNonEmptyRecordingOutput 检查本次录制是否产出了至少一个非空输出文件。
+// 除预期的 fileName 外，使用录播姬下载器时还会检查其实际生成的 *_PARTXXX 分段文件。
+func hasNonEmptyRecordingOutput(fileName string, downloaderType configs.DownloaderType) bool {
+	if fi, err := os.Stat(fileName); err == nil && !fi.IsDir() && fi.Size() > 0 {
+		return true
+	}
+	if downloaderType == configs.DownloaderBililiveRecorder {
+		for _, partFile := range findBililiveRecorderOutputFiles(fileName) {
+			if fi, err := os.Stat(partFile); err == nil && !fi.IsDir() && fi.Size() > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// removeEmptyRecordingOutputs 清理 0 字节的录制输出文件（含录播姬的空分段文件）。
+func removeEmptyRecordingOutputs(fileName string, downloaderType configs.DownloaderType) {
+	removeEmptyFile(fileName)
+	if downloaderType == configs.DownloaderBililiveRecorder {
+		for _, partFile := range findBililiveRecorderOutputFiles(fileName) {
+			removeEmptyFile(partFile)
+		}
+	}
+}
+
 // resolveParserName 根据下载器类型返回实际使用的 parser 名称
 // 实现回退逻辑：bililive-recorder -> ffmpeg -> native
 func resolveParserName(downloaderType configs.DownloaderType, isFLV bool, logger *livelogger.LiveLogger) string {
@@ -407,8 +433,9 @@ type recorder struct {
 	recordedFilesMu sync.Mutex
 	recordedFiles   []notify.RecordingFileDetail
 
-	// done 在 run() 退出时关闭，用于 CloseForRestart 等待 goroutine 完成
-	done chan struct{}
+	// done 在 run() 退出时关闭，用于 CloseForRestart / Manager.Close 等待 goroutine 完成
+	done    chan struct{}
+	started atomic.Bool
 	// suppressSummary 已移入 pipelineSharedState，用 pipelineState.mu 保护
 
 	retryLogMu              sync.Mutex
@@ -863,33 +890,41 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	r.lastAttemptHeldStream = time.Since(parseStartedAt) >= fastFailThreshold
 
 	if err != nil {
-		r.getLogger().WithError(err).Error("failed to parse live stream")
-		// 视频流快速失败时（如 404），清理没有对应视频文件的残留弹幕
-		if elapsed := time.Since(r.startTime); elapsed < fastFailThreshold {
-			cleanupOrphanedDanmakuFiles(dmFile)
+		if !r.isUserStopped() {
+			r.getLogger().WithError(err).Error("failed to parse live stream")
+			// 视频流快速失败时（如 404），清理没有对应视频文件的残留弹幕
+			if elapsed := time.Since(r.startTime); elapsed < fastFailThreshold {
+				cleanupOrphanedDanmakuFiles(dmFile)
+			}
+			return
 		}
 		// LiveEnd/Close 会先关闭 r.stop 再调用 parser.Stop()：FFmpeg 若未能在 3 秒内
 		// 响应 stdin 的 "q" 退出请求（例如直播存在延迟缓冲、仍在阻塞读取网络数据），
 		// 会被强制 SIGKILL，此处的 err 即为该次强制终止（如 "signal: killed"）。
 		// 这种情况下已经写入的部分数据仍然有效，若直接 return 会把它们遗弃为
 		// 一个未经过 fix_flv/convert_mp4 修复、往往无法直接播放的 FLV。
-		// 因此只要是主动停止且输出文件非空，就继续走下面的后处理流程，尽量保留已录制内容。
-		if !r.isUserStopped() {
+		// 因此只要是主动停止且存在非空输出文件（含录播姬的 *_PARTXXX 分段文件），
+		// 就继续走下面的后处理流程，尽量保留已录制内容。
+		if !hasNonEmptyRecordingOutput(fileName, downloaderType) {
+			r.getLogger().WithError(err).Info("录制被主动停止中断，未产生非空输出文件，跳过后处理")
+			removeEmptyRecordingOutputs(fileName, downloaderType)
+			if elapsed := time.Since(r.startTime); elapsed < fastFailThreshold {
+				cleanupOrphanedDanmakuFiles(dmFile)
+			}
 			return
 		}
-		if fi, statErr := os.Stat(fileName); statErr != nil || fi.Size() == 0 {
-			return
-		}
-		r.getLogger().Warn("录制被主动停止中断（可能是直播延迟导致 FFmpeg 被强制终止），尝试对已写入的部分文件进行后处理")
-	} else if dmFile != "" {
-		// 录制成功，累积弹幕文件
+		r.getLogger().WithError(err).Warn("录制被主动停止中断（可能是直播延迟导致 FFmpeg 被强制终止），尝试对已写入的部分文件进行后处理")
+	}
+
+	// 录制成功或主动停止挽救路径，均需累积非空弹幕文件（避免摘要与分段交接遗漏弹幕）
+	if dmFile != "" {
 		if fi, dmErr := os.Stat(dmFile); dmErr == nil && fi.Size() > 0 {
 			r.accumulateRecordedFiles(dmFile)
 		}
 	}
 
 	r.getLogger().Debugln("End ParseLiveStream(" + url.String() + ", " + fileName + ")")
-	removeEmptyFile(fileName)
+	removeEmptyRecordingOutputs(fileName, downloaderType)
 
 	// 使用层级配置的 OnRecordFinished
 	cmdStr := strings.Trim(resolvedConfig.OnRecordFinished.CustomCommandline, "")
@@ -901,16 +936,20 @@ func (r *recorder) tryRecord(ctx context.Context) {
 		// legacy custom_commandline 只有在模板确实引用 .Ffmpeg 时才需要等待 / 查找
 		// FFmpeg；纯上传、通知等无关命令不应被首次启动的 FFmpeg 下载阻塞。
 		if strings.Contains(cmdStr, ".Ffmpeg") {
-			// FFmpeg 可能仍在后台异步下载（如 native 下载器录制的短直播刚结束时），
-			// 等待其就绪后再查找，避免后处理命令因 FFmpeg 未下载完成而失败。
-			// tryRecord 的 ctx 继承自应用全局 Context，单个录制器被停止时不会取消，
-			// 只有 r.stop 会关闭；故传入 r.stop 作为中断信号，避免下载卡住时协程无法优雅退出
-			if waitErr := tools.WaitFFmpegAsyncInitDone(ctx, r.stop); waitErr != nil {
-				r.getLogger().WithError(waitErr).Warn("等待 FFmpeg 就绪被中断，跳过后处理命令")
-				return
-			}
+			// 先按当前直播间的层级配置查找 FFmpeg：若房间/平台/全局已配置可用路径
+			// 或系统 PATH 已就绪，无需等待全局 FFmpeg 异步下载，也不受已关闭的 r.stop 影响。
 			var ffmpegErr error
 			ffmpegPath, ffmpegErr = utils.GetFFmpegPathForLive(ctx, r.Live)
+			if ffmpegErr != nil && resolvedConfig.FfmpegPath == "" {
+				// 仅在未显式指定 ffmpeg_path 且后台仍在异步初始化时等待；
+				// 录制结束后（含主动停止挽救路径）r.stop 可能已关闭，
+				// 因此不再传入 r.stop，仅在应用上下文 ctx 取消时中断等待。
+				if waitErr := tools.WaitFFmpegAsyncInitDone(ctx, nil); waitErr != nil {
+					r.getLogger().WithError(waitErr).Warn("等待 FFmpeg 就绪被中断，跳过后处理命令")
+					return
+				}
+				ffmpegPath, ffmpegErr = utils.GetFFmpegPathForLive(ctx, r.Live)
+			}
 			if ffmpegErr != nil {
 				r.getLogger().WithError(ffmpegErr).Error("failed to find ffmpeg")
 				return
@@ -1670,6 +1709,7 @@ func (r *recorder) Start(ctx context.Context) error {
 	if !atomic.CompareAndSwapUint32(&r.state, begin, pending) {
 		return nil
 	}
+	r.started.Store(true)
 	bilisentry.GoWithContext(ctx, func(ctx context.Context) { r.run(ctx) })
 	r.getLogger().Info("Record Start ", r.Live.GetRawUrl())
 	r.ed.DispatchEvent(events.NewEvent(RecorderStart, r.Live))
