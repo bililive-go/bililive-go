@@ -103,8 +103,10 @@ go build -o "$WORK_DIR/update-mock-server" ./test/update-mock-server
   > "$WORK_DIR/native/mock-a.log" 2>&1 &
 MOCK_PID=$!
 
-# 2) 使用隔离 HOME 与 VERSION_API_URL 启动旧版原生二进制
+# 2) 将旧版二进制复制到原生隔离运行目录，并使用隔离 HOME 与 VERSION_API_URL 启动
 mkdir -p "$WORK_DIR/native/home"
+cp "$WORK_DIR/old-release/bililive-linux-amd64" "$WORK_DIR/native/bililive-linux-amd64"
+chmod +x "$WORK_DIR/native/bililive-linux-amd64"
 HOME="$WORK_DIR/native/home" \
 VERSION_API_URL="http://127.0.0.1:18888/api/versions" \
 "$WORK_DIR/native/bililive-linux-amd64" -c "$WORK_DIR/native/config.yml" \
@@ -150,9 +152,9 @@ curl -s -w "\nHTTP=%{http_code}\n" -X POST -H 'Content-Type: application/json' \
    OLD_MS=$((NOW_MS - 30 * 86400 * 1000))
    sqlite3 "$WORK_DIR/native/.appdata/db/iostats.db" \
      "PRAGMA journal_mode; SELECT * FROM schema_migrations; SELECT count(*) FROM io_stats; SELECT count(*) FROM memory_stats;"
-   curl -s "http://127.0.0.1:18080/api/iostats?start_time=${OLD_MS}&end_time=${NOW_MS}&granularity=auto" | jq '{err_no, count: (.data.stats | length)}'
+   curl -s "http://127.0.0.1:18080/api/iostats?start_time=${OLD_MS}&end_time=${NOW_MS}&aggregation=hour" | jq '{err_no, count: (.data.stats | length), first_ts: .data.stats[0].timestamp}'
    curl -s "http://127.0.0.1:18080/api/iostats/disk?start_time=${OLD_MS}&end_time=${NOW_MS}" | jq '{err_no, count: (.data.stats | length)}'
-   curl -s "http://127.0.0.1:18080/api/iostats/memory?start_time=${OLD_MS}&end_time=${NOW_MS}" | jq '{err_no, stats_count: (.data.stats | length)}'
+   curl -s "http://127.0.0.1:18080/api/iostats/memory?start_time=${OLD_MS}&end_time=${NOW_MS}&aggregation=hour" | jq '{err_no, stats_count: (.data.stats | length), first_ts: .data.stats[0].timestamp}'
    ```
 4. **自动续录**：确认 `/api/lives` 显示 `recording: true` 且录制目录出现新的增长中 `.flv`。
 
@@ -201,6 +203,7 @@ docker run --rm --entrypoint cat "chigusa/bililive-go:${BASE_TAG}" \
   -package "$WORK_DIR/pkg-a/bililive-linux-amd64.tar.gz" \
   -version 0.9.101 -changelog "Docker E2E hot-update test" \
   > "$DOCKER_WORK/mock-a.log" 2>&1 &
+DOCKER_MOCK_PID=$!
 
 # 以真实用户卷挂载方式启动旧版容器
 docker run -d \
@@ -238,7 +241,10 @@ docker run -d \
 1. **资源清理**：按精确 PID、容器名和端口号清理测试进程与大体积临时文件（切勿使用宽泛模式匹配命令误杀其他会话进程）：
    ```bash
    docker rm -f bgo-hotupdate-e2e 2>/dev/null || true
-   kill -TERM "$OLD_PID" "$MOCK_PID" 2>/dev/null || true
+   kill -TERM "$OLD_PID" "$MOCK_PID" "$DOCKER_MOCK_PID" 2>/dev/null || true
+   wait "$OLD_PID" "$MOCK_PID" "$DOCKER_MOCK_PID" 2>/dev/null || true
+   # 若 Launcher 托管下仍有测试端口残留子进程，按精确测试端口复查并清理
+   lsof -ti :18080,:18888,:18889 2>/dev/null | xargs -r kill -TERM 2>/dev/null || true
    rm -rf "$WORK_DIR"
    ```
 2. **文档与代码隐私自检**（凡涉及新增/更新文档、Skill 或代码提交前必跑）：

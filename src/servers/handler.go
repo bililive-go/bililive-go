@@ -16,7 +16,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"text/template"
 	"time"
 
@@ -35,6 +34,7 @@ import (
 	soop "github.com/bililive-go/bililive-go/src/live/sooplive"
 	"github.com/bililive-go/bililive-go/src/livestate"
 	applog "github.com/bililive-go/bililive-go/src/log"
+	"github.com/bililive-go/bililive-go/src/notify/gotify"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	"github.com/bililive-go/bililive-go/src/pkg/memstats"
 	"github.com/bililive-go/bililive-go/src/pkg/metadata"
@@ -46,54 +46,104 @@ import (
 	"github.com/bililive-go/bililive-go/src/types"
 )
 
-// FIXME: remove this
-func parseInfo(ctx context.Context, l live.Live) *live.Info {
-	inst := instance.GetInstance(ctx)
+var validatePreviewOutputFilePath = utils.ValidateOutputFilePath
 
-	// 尝试从缓存获取信息
-	info, err := inst.Cache.Get(l)
-	if err != nil || info == nil {
-		// 缓存中没有信息，可能是 InitializingLive 还未初始化
-		// 创建一个基础信息
+type recordingErrorProvider interface {
+	RecordingError() string
+}
+
+// buildBaseLiveInfo 构建直播间的基础展示信息（只读访问缓存，始终返回新副本以避免并发脏写共享对象）。
+// 当缓存未命中或处于初始化中且缺少名称时，会尝试从底层 InitializingLive 读取数据库历史缓存。
+func buildBaseLiveInfo(inst *instance.Instance, l live.Live) *live.Info {
+	var info *live.Info
+	if inst != nil && inst.Cache != nil {
+		if cached, err := inst.Cache.Get(l); err == nil && cached != nil {
+			copied := *cached
+			info = &copied
+		}
+	}
+
+	if info == nil {
+		// 缓存中没有信息，可能是 InitializingLive 还未完成首次刷新
 		info = &live.Info{
 			Live:         l,
-			HostName:     "初始化中...",
-			RoomName:     l.GetRawUrl(),
 			Status:       false,
 			Initializing: true,
 		}
+	} else if info.Live == nil {
+		info.Live = l
 	}
+
+	rawURL := l.GetRawUrl()
+	if info.Initializing && (info.HostName == "" || info.RoomName == "" || info.RoomName == rawURL) {
+		// 尝试从 InitializingLive 获取数据库缓存的历史名称
+		target := l
+		if wrapped, ok := l.(*live.WrappedLive); ok {
+			target = wrapped.Live
+		}
+		if setter, ok := target.(live.CachedInfoSetter); ok {
+			h, r := setter.GetCachedInfo()
+			if info.HostName == "" && h != "" {
+				info.HostName = h
+			}
+			if (info.RoomName == "" || info.RoomName == rawURL) && r != "" {
+				info.RoomName = r
+			}
+		}
+	}
+
+	if info.HostName == "" {
+		if info.Initializing {
+			info.HostName = "初始化中..."
+		} else {
+			info.HostName = "获取失败"
+		}
+	}
+	if info.RoomName == "" {
+		info.RoomName = rawURL
+	}
+
+	return info
+}
+
+// FIXME: remove this
+func parseInfo(ctx context.Context, l live.Live) *live.Info {
+	inst := instance.GetInstance(ctx)
+	info := buildBaseLiveInfo(inst, l)
 
 	info.Listening = inst.ListenerManager.(listeners.Manager).HasListener(ctx, l.GetLiveId())
 	// 区分"有 recorder"和"真正在录制"
 	// HasRecorder=true 但输出文件没有数据时，说明在重试（获取流 URL、连接失败等）
 	// 前端应显示"录制准备中"而非"录制中"，避免用户误以为正在正常录制
 	//
-	// 注意：info 是从缓存获取的共享对象，必须先重置两个互斥字段，
-	// 否则前一次调用的残留值会导致 recording=true + recording_preparing=true 同时返回
+	// 每次从当前 Recorder 状态重新计算这些临时 API 字段。
 	info.Recording = false
 	info.RecordingPreparing = false
+	info.RecordingError = ""
 	recorderMgr := inst.RecorderManager.(recorders.Manager)
 	if recorderMgr.HasRecorder(ctx, l.GetLiveId()) {
-		if recorder, err := recorderMgr.GetRecorder(ctx, l.GetLiveId()); err == nil && recorder.IsRecording() {
-			info.Recording = true
+		if recorder, err := recorderMgr.GetRecorder(ctx, l.GetLiveId()); err == nil {
+			if recorder.IsRecording() {
+				info.Recording = true
+			} else {
+				info.RecordingPreparing = true
+			}
+			if provider, ok := recorder.(recordingErrorProvider); ok {
+				info.RecordingError = provider.RecordingError()
+			}
 		} else {
 			// 有 recorder 但尚未真正开始录制（例如流 URL 404 导致不断重试）
 			info.RecordingPreparing = true
 		}
 	}
-	if info.HostName == "" {
-		info.HostName = "获取失败"
-	}
-	if info.RoomName == "" {
-		info.RoomName = l.GetRawUrl()
-	}
 
 	// 设置 NotifyOnly 状态
 	info.NotifyOnly = false
+	info.Pinned = false
 	if cfg := configs.GetCurrentConfig(); cfg != nil {
 		if room, err := cfg.GetLiveRoomByUrl(l.GetRawUrl()); err == nil {
 			info.NotifyOnly = room.NotifyOnly
+			info.Pinned = room.Pinned
 		}
 	}
 
@@ -1007,28 +1057,116 @@ func removeLive(writer http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func removeListenerOwnedByTarget(ctx context.Context, lm listeners.Manager, liveID types.LiveID, targetLive live.Live) error {
+	var err error
+	if conditional, ok := lm.(listeners.ConditionalRemover); ok {
+		err = conditional.RemoveListenerIfMatch(ctx, liveID, func(owner live.Live) bool {
+			return owner == nil || live.IsHandedOffFrom(owner, targetLive)
+		})
+	} else {
+		err = lm.RemoveListener(ctx, liveID)
+	}
+	if errors.Is(err, listeners.ErrListenerNotExist) {
+		return nil
+	}
+	return err
+}
+
 func removeLiveImpl(ctx context.Context, targetLive live.Live) error {
 	inst := instance.GetInstance(ctx)
 	liveId := targetLive.GetLiveId()
+	rawURL := targetLive.GetRawUrl()
 	lm := inst.ListenerManager.(listeners.Manager)
-	if lm.HasListener(ctx, liveId) {
-		if err := lm.RemoveListener(ctx, liveId); err != nil {
-			return err
+
+	// 与同 URL/同 ID 的添加及配置热更新共用同一房间锁，防止删除操作与并发重新添加交错
+	// 导致新添加的房间被旧删除请求误删。
+	unlock := lockRoomLiveOptions(&configs.LiveRoom{LiveId: liveId, Url: rawURL}, rawURL)
+	defer unlock()
+
+	// 仅删除本次 targetLive 本身，或其正在初始化交接中生成的 WrappedLive，
+	// 绝不无条件按 URL 删除并发重新添加的全新 Live 实例。
+	removedLives := inst.Lives.DeleteIfMatches(func(_ types.LiveID, candidate live.Live) bool {
+		return live.IsHandedOffFrom(candidate, targetLive)
+	})
+	// 无论后续移除 listener / recorder / 配置是否返回错误，始终释放已摘除的 Live 与缓存，
+	// 避免提前返回造成调度器 goroutine 或缓存泄漏（WrappedLive.Close 已由 sync.Once 保证并发幂等）。
+	defer func() {
+		live.EvictLiveCache(inst.Cache, targetLive)
+		targetLive.Close()
+		for _, removedLive := range removedLives {
+			if removedLive != nil && removedLive != targetLive {
+				live.EvictLiveCache(inst.Cache, removedLive)
+				removedLive.Close()
+			}
+		}
+	}()
+
+	// 若 LiveMap 中已不存在匹配 targetLive 血缘的对象，说明该对象已被并发删除。
+	// 若同 URL 已存在重新添加的新房间，绝不能按 rawURL 删除新房间配置或新房间的 listener/recorder。
+	if len(removedLives) == 0 {
+		hasNewRoomForURL := false
+		inst.Lives.Range(func(_ types.LiveID, candidate live.Live) bool {
+			if candidate != nil && candidate.GetRawUrl() == rawURL {
+				hasNewRoomForURL = true
+				return false
+			}
+			return true
+		})
+		if hasNewRoomForURL {
+			return fmt.Errorf("live id: %s can not find", liveId)
+		}
+		_, removeCfgErr := configs.RemoveLiveRoomByUrl(rawURL)
+		var cleanupErr error
+		if err := removeListenerOwnedByTarget(ctx, lm, liveId, targetLive); err != nil {
+			cleanupErr = err
+		}
+		if recorderMgr, ok := inst.RecorderManager.(recorders.Manager); ok {
+			if err := recorderMgr.RemoveRecorder(ctx, liveId); err != nil && !errors.Is(err, recorders.ErrRecorderNotExist) && cleanupErr == nil {
+				cleanupErr = err
+			}
+		}
+		if removeCfgErr != nil {
+			return removeCfgErr
+		}
+		if cleanupErr != nil {
+			return cleanupErr
+		}
+		GetSSEHub().BroadcastListChange(liveId, "room_removed", map[string]interface{}{
+			"live_id": string(liveId),
+		})
+		return nil
+	}
+
+	// 先删除配置，使并发迟到的初始化回调在二次校验配置时能立即感知删除；
+	// 即使配置已被上层（如 putRawConfig）提前删除，仍继续完成全部运行态清理后再返回错误。
+	_, removeCfgErr := configs.RemoveLiveRoomByUrl(rawURL)
+
+	liveIDs := map[types.LiveID]struct{}{liveId: {}}
+	for _, removedLive := range removedLives {
+		if removedLive != nil {
+			liveIDs[removedLive.GetLiveId()] = struct{}{}
 		}
 	}
-	// ListenStop 默认异步派发，而且同 ID 的房间可能已经以“不监听”状态重新添加。
-	// 这两种情况下删除请求返回时 recorder 仍可能留在 manager 中，后续切流会重启
-	// 这个孤儿 recorder，优雅更新也会一直认为有活跃录制。无论当前是否有 listener，
-	// 删除房间都同步兜底回收同 ID recorder；并发的 ListenStop 先一步回收时忽略不存在错误。
-	if recorderMgr, ok := inst.RecorderManager.(recorders.Manager); ok && recorderMgr.HasRecorder(ctx, liveId) {
-		if err := recorderMgr.RemoveRecorder(ctx, liveId); err != nil && !errors.Is(err, recorders.ErrRecorderNotExist) {
-			return err
+
+	var firstCleanupErr error
+	for id := range liveIDs {
+		// 直接尝试条件移除 listener 并忽略 ErrListenerNotExist，消除 HasListener -> RemoveListener 的 TOCTOU 竞态。
+		if err := removeListenerOwnedByTarget(ctx, lm, id, targetLive); err != nil && firstCleanupErr == nil {
+			firstCleanupErr = err
+		}
+		// ListenStop 默认异步派发，而且同 ID 的房间可能已经以“不监听”状态重新添加。
+		// 无论当前是否有 listener，删除房间都同步兜底回收相关 ID 的 recorder；并发的 ListenStop 先一步回收时忽略不存在错误。
+		if recorderMgr, ok := inst.RecorderManager.(recorders.Manager); ok {
+			if err := recorderMgr.RemoveRecorder(ctx, id); err != nil && !errors.Is(err, recorders.ErrRecorderNotExist) && firstCleanupErr == nil {
+				firstCleanupErr = err
+			}
 		}
 	}
-	inst.Lives.Delete(liveId)
-	live.EvictLiveCache(inst.Cache, targetLive)
-	if _, err := configs.RemoveLiveRoomByUrl(targetLive.GetRawUrl()); err != nil {
-		return err
+	if removeCfgErr != nil {
+		return removeCfgErr
+	}
+	if firstCleanupErr != nil {
+		return firstCleanupErr
 	}
 	// 广播直播间列表变更事件
 	GetSSEHub().BroadcastListChange(liveId, "room_removed", map[string]interface{}{
@@ -1506,11 +1644,11 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 		}
 
 		// 计算 LiveId（从 URL 生成，与 live/internal/genLiveId 逻辑一致）
-		var liveId string
+		var liveId types.LiveID
 		if room.LiveId != "" {
-			liveId = string(room.LiveId)
+			liveId = room.LiveId
 		} else if parsedUrl, err := url.Parse(room.Url); err == nil {
-			liveId = string(types.LiveID(utils.GetMd5String([]byte(parsedUrl.Host + parsedUrl.Path))))
+			liveId = types.LiveID(utils.GetMd5String([]byte(parsedUrl.Host + parsedUrl.Path)))
 		}
 
 		roomInfo := map[string]interface{}{
@@ -1519,7 +1657,7 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 			"quality":                room.Quality,
 			"audio_only":             room.AudioOnly,
 			"nick_name":              room.NickName,
-			"live_id":                liveId,
+			"live_id":                string(liveId),
 			"video_split_strategies": room.VideoSplitStrategies,
 			"room_config": map[string]interface{}{
 				"danmaku_enable": room.DanmakuEnable,
@@ -1527,9 +1665,10 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 			},
 		}
 
-		// 从缓存获取直播间信息（不触发网络请求）
-		if liveInstance, ok := inst.Lives.Get(room.LiveId); ok {
-			if info, err := inst.Cache.Get(liveInstance); err == nil && info != nil {
+		// 获取直播间基础展示信息（不触发网络请求，复用已计算的 liveId 查表）
+		if liveId != "" {
+			if liveInstance, ok := inst.Lives.Get(liveId); ok {
+				info := buildBaseLiveInfo(inst, liveInstance)
 				roomInfo["host_name"] = info.HostName
 				roomInfo["room_name"] = info.RoomName
 				roomInfo["status"] = info.Status
@@ -1750,6 +1889,15 @@ func previewOutputTmpl(writer http.ResponseWriter, r *http.Request) {
 	// 计算最终路径
 	absOutPutPath, _ := filepath.Abs(outPutPath)
 	previewPath := filepath.Join(absOutPutPath, buf.String())
+	if err := validatePreviewOutputFilePath(previewPath); err != nil {
+		writeJSON(writer, map[string]interface{}{
+			"success":      false,
+			"error":        err.Error(),
+			"error_type":   "path_too_long",
+			"preview_path": previewPath,
+		})
+		return
+	}
 
 	writeJSON(writer, map[string]interface{}{
 		"success":       true,
@@ -1791,6 +1939,9 @@ func (m *mockLiveForPreview) UpdateLiveOptionsbyConfig(ctx context.Context, room
 }
 func (m *mockLiveForPreview) GetLogger() *livelogger.LiveLogger { return nil }
 
+// errInvalidConfigParam 标识配置更新接口中的客户端参数校验错误（应返回 400）
+var errInvalidConfigParam = errors.New("invalid config parameter")
+
 // updateConfig 更新配置（支持部分更新）
 func updateConfig(writer http.ResponseWriter, r *http.Request) {
 	b, err := io.ReadAll(r.Body)
@@ -1821,8 +1972,12 @@ func updateConfig(writer http.ResponseWriter, r *http.Request) {
 	}, 3, 10*time.Millisecond)
 
 	if err != nil {
-		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
-			ErrNo:  http.StatusInternalServerError,
+		statusCode := http.StatusInternalServerError
+		if errors.Is(err, errInvalidConfigParam) {
+			statusCode = http.StatusBadRequest
+		}
+		writeJsonWithStatusCode(writer, statusCode, commonResp{
+			ErrNo:  statusCode,
 			ErrMsg: "更新配置失败: " + err.Error(),
 		})
 		return
@@ -2134,6 +2289,40 @@ func applyConfigUpdates(c *configs.Config, updates map[string]interface{}) error
 				c.Notify.WxPusher.UIDs = uidList
 			}
 		}
+		if gotifyCfg, ok := notify["gotify"].(map[string]interface{}); ok {
+			if enable, ok := gotifyCfg["enable"].(bool); ok {
+				c.Notify.Gotify.Enable = enable
+			}
+			if serverURL, ok := gotifyCfg["serverURL"].(string); ok {
+				c.Notify.Gotify.ServerURL = strings.TrimSpace(serverURL)
+			}
+			if token, ok := gotifyCfg["token"].(string); ok {
+				c.Notify.Gotify.Token = strings.TrimSpace(token)
+			}
+			if rawPriority, exists := gotifyCfg["priority"]; exists && rawPriority != nil {
+				priority, ok := rawPriority.(float64)
+				if !ok {
+					return fmt.Errorf("%w: Gotify 消息优先级必须为 0-10 之间的整数", errInvalidConfigParam)
+				}
+				p := int(priority)
+				if float64(p) != priority || p < 0 || p > 10 {
+					return fmt.Errorf("%w: Gotify 消息优先级必须为 0-10 之间的整数", errInvalidConfigParam)
+				}
+				c.Notify.Gotify.Priority = p
+			}
+			if c.Notify.Gotify.Enable {
+				if err := gotify.ValidateServerURL(c.Notify.Gotify.ServerURL); err != nil {
+					return fmt.Errorf("%w: Gotify 服务器地址无效: %v", errInvalidConfigParam, err)
+				}
+				if c.Notify.Gotify.Token == "" {
+					return fmt.Errorf("%w: 启用 Gotify 通知时，应用 Token 不能为空", errInvalidConfigParam)
+				}
+			} else if c.Notify.Gotify.ServerURL != "" {
+				if err := gotify.ValidateServerURL(c.Notify.Gotify.ServerURL); err != nil {
+					return fmt.Errorf("%w: Gotify 服务器地址无效: %v", errInvalidConfigParam, err)
+				}
+			}
+		}
 	}
 
 	// 处理代理配置
@@ -2340,12 +2529,25 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 	inst := instance.GetInstance(r.Context())
 
 	_, err = configs.UpdateWithRetry(func(c *configs.Config) error {
-		// 查找直播间（先按 LiveId，回退按 URL 计算的 hash）
+		// 查找直播间（先按 LiveId，再通过运行态 inst.Lives 按 ID 反查 URL，最后回退按 URL 计算的 hash）
 		roomIdx := -1
 		for i, room := range c.LiveRooms {
 			if string(room.LiveId) == liveId {
 				roomIdx = i
 				break
+			}
+		}
+		// 对使用 CustomLiveId 的平台（如斗鱼/YY/花椒），或配置中的 LiveId 尚未回填/刚完成初始化交接时，
+		// 通过运行态 inst.Lives 反查 RawUrl 以精准匹配配置项。
+		if roomIdx == -1 && inst != nil {
+			if liveObj, ok := inst.Lives.Get(types.LiveID(liveId)); ok && liveObj != nil {
+				rawURL := liveObj.GetRawUrl()
+				for i, room := range c.LiveRooms {
+					if room.Url == rawURL {
+						roomIdx = i
+						break
+					}
+				}
 			}
 		}
 		// LiveId 可能未初始化（yaml:"-"），回退按 URL 计算 hash 匹配
@@ -2377,6 +2579,9 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 		}
 		if isListening, ok := updates["is_listening"].(bool); ok {
 			room.IsListening = isListening
+		}
+		if pinned, ok := updates["pinned"].(bool); ok {
+			room.Pinned = pinned
 		}
 		if quality, ok := updates["quality"].(float64); ok {
 			room.Quality = int(quality)
@@ -2454,6 +2659,14 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+
+	if pinned, ok := updates["pinned"].(bool); ok {
+		broadcastLiveID := resolveRoomLiveID(inst, &updatedRoom, originalURL, types.LiveID(liveId))
+		GetSSEHub().BroadcastListChange(broadcastLiveID, "pin_change", map[string]interface{}{
+			"live_id": string(broadcastLiveID),
+			"pinned":  pinned,
+		})
 	}
 
 	writeJSON(writer, commonResp{
@@ -2675,18 +2888,8 @@ func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[st
 	return nil
 }
 
-type roomLiveOptionsLockEntry struct {
-	mu   sync.Mutex
-	refs int
-}
-
-// roomLiveOptionsLocks 只串行化同一房间的运行态应用。WrappedLive 的更新可能等待平台
-// 限流并执行网络请求；不同房间不能因此共用一把全局锁而互相阻塞。
-var roomLiveOptionsLocks = struct {
-	sync.Mutex
-	entries map[string]*roomLiveOptionsLockEntry
-}{entries: make(map[string]*roomLiveOptionsLockEntry)}
-
+// roomLiveOptionsLockKeys 构造房间互斥锁的别名键集合。不同房间不共用一把全局锁，
+// 而同一房间的添加、删除、配置热更新与别名冲突清理通过 instance.LockRoomKeys 串行化。
 func roomLiveOptionsLockKeys(room *configs.LiveRoom, originalURL string) []string {
 	keys := make([]string, 0, 4)
 	seen := make(map[string]struct{}, 4)
@@ -2714,40 +2917,7 @@ func roomLiveOptionsLockKeys(room *configs.LiveRoom, originalURL string) []strin
 }
 
 func lockRoomLiveOptions(room *configs.LiveRoom, originalURL string) func() {
-	keys := roomLiveOptionsLockKeys(room, originalURL)
-	roomLiveOptionsLocks.Lock()
-	var entry *roomLiveOptionsLockEntry
-	for _, key := range keys {
-		if current := roomLiveOptionsLocks.entries[key]; current != nil {
-			entry = current
-			break
-		}
-	}
-	if entry == nil {
-		entry = &roomLiveOptionsLockEntry{}
-	}
-	for _, key := range keys {
-		if current := roomLiveOptionsLocks.entries[key]; current == nil || current == entry {
-			roomLiveOptionsLocks.entries[key] = entry
-		}
-	}
-	entry.refs++
-	roomLiveOptionsLocks.Unlock()
-
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
-		roomLiveOptionsLocks.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			for key, current := range roomLiveOptionsLocks.entries {
-				if current == entry {
-					delete(roomLiveOptionsLocks.entries, key)
-				}
-			}
-		}
-		roomLiveOptionsLocks.Unlock()
-	}
+	return instance.LockRoomKeys(roomLiveOptionsLockKeys(room, originalURL)...)
 }
 
 func latestRoomForLiveOptions(room *configs.LiveRoom, originalURL string) (configs.LiveRoom, bool) {
@@ -2789,6 +2959,35 @@ func findRoomLive(inst *instance.Instance, room *configs.LiveRoom, originalURL s
 		return true
 	})
 	return liveObj
+}
+
+func resolveRoomLiveID(inst *instance.Instance, room *configs.LiveRoom, originalURL string, fallback types.LiveID) types.LiveID {
+	if inst != nil && room != nil {
+		if liveObj := findRoomLive(inst, room, originalURL); liveObj != nil {
+			if id := liveObj.GetLiveId(); id != "" {
+				return id
+			}
+		}
+	}
+	if room != nil && room.LiveId != "" {
+		return room.LiveId
+	}
+	if fallback != "" {
+		return fallback
+	}
+	candidateURLs := []string{originalURL}
+	if room != nil && room.Url != "" {
+		candidateURLs = []string{room.Url, originalURL}
+	}
+	for _, candidateURL := range candidateURLs {
+		if candidateURL == "" {
+			continue
+		}
+		if parsedURL, err := url.Parse(candidateURL); err == nil {
+			return types.LiveID(utils.GetMd5String([]byte(parsedURL.Host + parsedURL.Path)))
+		}
+	}
+	return ""
 }
 
 // applyRoomLiveOptions 在配置提交成功后同步现有 Live，录制参数由下一次录制采用。
@@ -2873,6 +3072,9 @@ func updateRoomConfig(writer http.ResponseWriter, r *http.Request) {
 		if audioOnly, ok := updates["audio_only"].(bool); ok {
 			room.AudioOnly = audioOnly
 		}
+		if pinned, ok := updates["pinned"].(bool); ok {
+			room.Pinned = pinned
+		}
 		if notifyOnly, ok := updates["notify_only"].(bool); ok {
 			room.NotifyOnly = notifyOnly
 		}
@@ -2915,6 +3117,15 @@ func updateRoomConfig(writer http.ResponseWriter, r *http.Request) {
 			ErrMsg: "直播间配置已保存，但应用运行时选项失败: " + err.Error(),
 		})
 		return
+	}
+
+	if pinned, ok := updates["pinned"].(bool); ok {
+		inst := instance.GetInstance(r.Context())
+		broadcastLiveID := resolveRoomLiveID(inst, &updatedRoom, decodedUrl, "")
+		GetSSEHub().BroadcastListChange(broadcastLiveID, "pin_change", map[string]interface{}{
+			"live_id": string(broadcastLiveID),
+			"pinned":  pinned,
+		})
 	}
 
 	writeJSON(writer, commonResp{
