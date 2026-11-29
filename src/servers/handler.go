@@ -47,31 +47,69 @@ import (
 	"github.com/bililive-go/bililive-go/src/types"
 )
 
-// FIXME: remove this
-func parseInfo(ctx context.Context, l live.Live) *live.Info {
-	inst := instance.GetInstance(ctx)
+// buildBaseLiveInfo 构建直播间的基础展示信息（只读访问缓存，始终返回新副本以避免并发脏写共享对象）。
+// 当缓存未命中或处于初始化中且缺少名称时，会尝试从底层 InitializingLive 读取数据库历史缓存。
+func buildBaseLiveInfo(inst *instance.Instance, l live.Live) *live.Info {
+	var info *live.Info
+	if inst != nil && inst.Cache != nil {
+		if cached, err := inst.Cache.Get(l); err == nil && cached != nil {
+			copied := *cached
+			info = &copied
+		}
+	}
 
-	// 尝试从缓存获取信息
-	info, err := inst.Cache.Get(l)
-	if err != nil || info == nil {
-		// 缓存中没有信息，可能是 InitializingLive 还未初始化
-		// 创建一个基础信息
+	if info == nil {
+		// 缓存中没有信息，可能是 InitializingLive 还未完成首次刷新
 		info = &live.Info{
 			Live:         l,
-			HostName:     "初始化中...",
-			RoomName:     l.GetRawUrl(),
 			Status:       false,
 			Initializing: true,
 		}
+	} else if info.Live == nil {
+		info.Live = l
 	}
+
+	rawURL := l.GetRawUrl()
+	if info.Initializing && (info.HostName == "" || info.RoomName == "" || info.RoomName == rawURL) {
+		// 尝试从 InitializingLive 获取数据库缓存的历史名称
+		target := l
+		if wrapped, ok := l.(*live.WrappedLive); ok {
+			target = wrapped.Live
+		}
+		if setter, ok := target.(live.CachedInfoSetter); ok {
+			h, r := setter.GetCachedInfo()
+			if info.HostName == "" && h != "" {
+				info.HostName = h
+			}
+			if (info.RoomName == "" || info.RoomName == rawURL) && r != "" {
+				info.RoomName = r
+			}
+		}
+	}
+
+	if info.HostName == "" {
+		if info.Initializing {
+			info.HostName = "初始化中..."
+		} else {
+			info.HostName = "获取失败"
+		}
+	}
+	if info.RoomName == "" {
+		info.RoomName = rawURL
+	}
+
+	return info
+}
+
+// FIXME: remove this
+func parseInfo(ctx context.Context, l live.Live) *live.Info {
+	inst := instance.GetInstance(ctx)
+	info := buildBaseLiveInfo(inst, l)
 
 	info.Listening = inst.ListenerManager.(listeners.Manager).HasListener(ctx, l.GetLiveId())
 	// 区分"有 recorder"和"真正在录制"
 	// HasRecorder=true 但输出文件没有数据时，说明在重试（获取流 URL、连接失败等）
 	// 前端应显示"录制准备中"而非"录制中"，避免用户误以为正在正常录制
-	//
-	// 注意：info 是从缓存获取的共享对象，必须先重置两个互斥字段，
-	// 否则前一次调用的残留值会导致 recording=true + recording_preparing=true 同时返回
 	info.Recording = false
 	info.RecordingPreparing = false
 	recorderMgr := inst.RecorderManager.(recorders.Manager)
@@ -82,12 +120,6 @@ func parseInfo(ctx context.Context, l live.Live) *live.Info {
 			// 有 recorder 但尚未真正开始录制（例如流 URL 404 导致不断重试）
 			info.RecordingPreparing = true
 		}
-	}
-	if info.HostName == "" {
-		info.HostName = "获取失败"
-	}
-	if info.RoomName == "" {
-		info.RoomName = l.GetRawUrl()
 	}
 
 	// 设置 NotifyOnly 状态
@@ -1507,11 +1539,11 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 		}
 
 		// 计算 LiveId（从 URL 生成，与 live/internal/genLiveId 逻辑一致）
-		var liveId string
+		var liveId types.LiveID
 		if room.LiveId != "" {
-			liveId = string(room.LiveId)
+			liveId = room.LiveId
 		} else if parsedUrl, err := url.Parse(room.Url); err == nil {
-			liveId = string(types.LiveID(utils.GetMd5String([]byte(parsedUrl.Host + parsedUrl.Path))))
+			liveId = types.LiveID(utils.GetMd5String([]byte(parsedUrl.Host + parsedUrl.Path)))
 		}
 
 		roomInfo := map[string]interface{}{
@@ -1520,7 +1552,7 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 			"quality":                room.Quality,
 			"audio_only":             room.AudioOnly,
 			"nick_name":              room.NickName,
-			"live_id":                liveId,
+			"live_id":                string(liveId),
 			"video_split_strategies": room.VideoSplitStrategies,
 			"room_config": map[string]interface{}{
 				"danmaku_enable": room.DanmakuEnable,
@@ -1528,9 +1560,10 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 			},
 		}
 
-		// 从缓存获取直播间信息（不触发网络请求）
-		if liveInstance, ok := inst.Lives.Get(room.LiveId); ok {
-			if info, err := inst.Cache.Get(liveInstance); err == nil && info != nil {
+		// 获取直播间基础展示信息（不触发网络请求，复用已计算的 liveId 查表）
+		if liveId != "" {
+			if liveInstance, ok := inst.Lives.Get(liveId); ok {
+				info := buildBaseLiveInfo(inst, liveInstance)
 				roomInfo["host_name"] = info.HostName
 				roomInfo["room_name"] = info.RoomName
 				roomInfo["status"] = info.Status

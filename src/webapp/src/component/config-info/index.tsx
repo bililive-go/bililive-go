@@ -18,6 +18,7 @@ import { highlight, languages } from 'prismjs';
 import 'prismjs/components/prism-yaml';
 import 'prismjs/themes/prism.css';
 import API from '../../utils/api';
+import { subscribeSSE, unsubscribeSSE } from '../../utils/sse';
 import './config-info.css';
 import './config-gui.css';
 import {
@@ -1320,28 +1321,75 @@ const PlatformConfigForm: React.FC<{
   globalConfig: EffectiveConfig;
   globalInterval: number;
   platformRateLimitEnabled: boolean;
-  onSave: (values: any) => void;
-  onDelete: () => void;
+  onSave: (values: any) => Promise<void> | void;
+  onDelete: () => Promise<void> | void;
   loading: boolean;
   onNavigateToRoom: (liveId: string) => void;
 }> = ({ platform, globalConfig, globalInterval, platformRateLimitEnabled, onSave, onDelete, loading, onNavigateToRoom }) => {
   const [form] = Form.useForm();
+  const lastTargetKeyRef = useRef<string | null>(null);
+  const lastHasConfigRef = useRef<boolean | null>(null);
+  const lastSyncedValuesRef = useRef<Record<string, any> | null>(null);
+  const lastSyncedSnapshotRef = useRef<string | null>(null);
+  const dirtyFieldsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (platform) {
-      // 转换 attributes: map -> array
-      const displayPlatform = {
-        ...platform,
-        ...videoSplitFormValues((platform as any).video_split_strategies, globalConfig?.video_split_strategies),
-        stream_preference: (platform as any).stream_preference ? {
-          ...(platform as any).stream_preference,
-          attributes: (platform as any).stream_preference.attributes
-            ? Object.entries((platform as any).stream_preference.attributes).map(([key, value]) => ({ key, value }))
-            : []
-        } : { attributes: [] }
-      };
+    if (!platform) return;
+    // 仅提取表单实际编辑的配置字段，隔离 rooms / listening_count / warning_message 等实时展示字段，
+    // 避免 SSE 刷新变更 platform 引用时反复重写表单、静默丢弃用户未保存修改
+    const displayPlatform: Record<string, any> = {
+      interval: platform.interval,
+      min_access_interval_sec: platform.min_access_interval_sec,
+      out_put_path: platform.out_put_path,
+      ffmpeg_path: platform.ffmpeg_path,
+      out_put_tmpl: (platform as any).out_put_tmpl,
+      feature: (platform as any).feature,
+      ...videoSplitFormValues((platform as any).video_split_strategies, globalConfig?.video_split_strategies),
+      stream_preference: (platform as any).stream_preference ? {
+        ...(platform as any).stream_preference,
+        attributes: (platform as any).stream_preference.attributes
+          ? Object.entries((platform as any).stream_preference.attributes).map(([key, value]) => ({ key, value }))
+          : []
+      } : { attributes: [] }
+    };
+
+    const targetKey = platform.platform_key;
+    const snapshot = JSON.stringify(displayPlatform);
+    const targetChanged = lastTargetKeyRef.current !== targetKey;
+    const configDeleted = lastHasConfigRef.current === true && !platform.has_config;
+
+    if (targetChanged || configDeleted || lastSyncedSnapshotRef.current === null) {
+      dirtyFieldsRef.current.clear();
       form.setFieldsValue(displayPlatform);
+      lastTargetKeyRef.current = targetKey;
+      lastHasConfigRef.current = platform.has_config;
+      lastSyncedValuesRef.current = displayPlatform;
+      lastSyncedSnapshotRef.current = snapshot;
+      return;
     }
+
+    lastHasConfigRef.current = platform.has_config;
+    if (snapshot === lastSyncedSnapshotRef.current) {
+      return;
+    }
+
+    if (dirtyFieldsRef.current.size === 0) {
+      form.setFieldsValue(displayPlatform);
+    } else {
+      // 用户正在编辑部分字段：仅增量同步未被用户修改且服务端确实变化的字段
+      const prevValues = lastSyncedValuesRef.current || {};
+      const patch: Record<string, any> = {};
+      for (const [key, nextVal] of Object.entries(displayPlatform)) {
+        if (!dirtyFieldsRef.current.has(key) && JSON.stringify(prevValues[key]) !== JSON.stringify(nextVal)) {
+          patch[key] = nextVal;
+        }
+      }
+      if (Object.keys(patch).length > 0) {
+        form.setFieldsValue(patch);
+      }
+    }
+    lastSyncedValuesRef.current = displayPlatform;
+    lastSyncedSnapshotRef.current = snapshot;
   }, [platform, form, globalConfig]);
 
 
@@ -1363,7 +1411,8 @@ const PlatformConfigForm: React.FC<{
           attributes: Object.keys(attributesMap).length > 0 ? attributesMap : undefined
         } : undefined
       };
-      onSave(updatedValues);
+      await onSave(updatedValues);
+      dirtyFieldsRef.current.clear();
     } catch (error) {
       // Validation failed
     }
@@ -1379,7 +1428,15 @@ const PlatformConfigForm: React.FC<{
 
   return (
     <div id={`platforms-${platformKey}`}>
-      <Form form={form} layout="vertical">
+      <Form
+        form={form}
+        layout="vertical"
+        onValuesChange={(changedValues) => {
+          Object.keys(changedValues).forEach((field) => {
+            dirtyFieldsRef.current.add(field);
+          });
+        }}
+      >
         <VideoSplitFields form={form} source="全局" inherited={globalConfig?.video_split_strategies} />
         <ConfigField
           label="检测间隔 (秒)"
@@ -1687,22 +1744,69 @@ export const RoomConfigForm: React.FC<{
   const [form] = Form.useForm();
   const platformKey = platformId || room.address || '';
   const platformConfig = (globalConfig?.platform_configs as any)?.[platformKey];
+  const lastTargetKeyRef = useRef<string | null>(null);
+  const lastSyncedValuesRef = useRef<Record<string, any> | null>(null);
+  const lastSyncedSnapshotRef = useRef<string | null>(null);
+  const dirtyFieldsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (room) {
-      // 转换 attributes: map -> array
-      const displayRoom = {
-        ...room,
-        ...videoSplitFormValues(room.video_split_strategies, platformConfig?.video_split_strategies ?? globalConfig?.video_split_strategies),
-        stream_preference: room.stream_preference ? {
-          ...room.stream_preference,
-          attributes: room.stream_preference.attributes
-            ? Object.entries(room.stream_preference.attributes).map(([key, value]) => ({ key, value }))
-            : []
-        } : { attributes: [] }
-      };
+    if (!room) return;
+    // 仅提取表单实际编辑的配置字段，隔离 host_name / room_name / status 等动态展示字段，
+    // 避免 SSE 自动刷新引起 room 对象引用变化后覆盖用户尚未保存的配置输入
+    const displayRoom: Record<string, any> = {
+      nick_name: room.nick_name,
+      is_listening: room.is_listening,
+      notify_only: room.notify_only,
+      quality: room.quality,
+      audio_only: room.audio_only,
+      interval: room.interval,
+      out_put_path: room.out_put_path,
+      ffmpeg_path: room.ffmpeg_path,
+      out_put_tmpl: room.out_put_tmpl,
+      feature: room.feature,
+      ...videoSplitFormValues(room.video_split_strategies, platformConfig?.video_split_strategies ?? globalConfig?.video_split_strategies),
+      stream_preference: room.stream_preference ? {
+        ...room.stream_preference,
+        attributes: room.stream_preference.attributes
+          ? Object.entries(room.stream_preference.attributes).map(([key, value]) => ({ key, value }))
+          : []
+      } : { attributes: [] }
+    };
+
+    const targetKey = room.live_id || room.url || '';
+    const snapshot = JSON.stringify(displayRoom);
+    const targetChanged = lastTargetKeyRef.current !== targetKey;
+
+    if (targetChanged || lastSyncedSnapshotRef.current === null) {
+      dirtyFieldsRef.current.clear();
       form.setFieldsValue(displayRoom);
+      lastTargetKeyRef.current = targetKey;
+      lastSyncedValuesRef.current = displayRoom;
+      lastSyncedSnapshotRef.current = snapshot;
+      return;
     }
+
+    if (snapshot === lastSyncedSnapshotRef.current) {
+      return;
+    }
+
+    if (dirtyFieldsRef.current.size === 0) {
+      form.setFieldsValue(displayRoom);
+    } else {
+      // 用户正在编辑部分字段：仅增量同步未被用户修改且服务端确实变化的字段
+      const prevValues = lastSyncedValuesRef.current || {};
+      const patch: Record<string, any> = {};
+      for (const [key, nextVal] of Object.entries(displayRoom)) {
+        if (!dirtyFieldsRef.current.has(key) && JSON.stringify(prevValues[key]) !== JSON.stringify(nextVal)) {
+          patch[key] = nextVal;
+        }
+      }
+      if (Object.keys(patch).length > 0) {
+        form.setFieldsValue(patch);
+      }
+    }
+    lastSyncedValuesRef.current = displayRoom;
+    lastSyncedSnapshotRef.current = snapshot;
   }, [room, form, platformConfig, globalConfig]);
 
   const handleSubmit = async () => {
@@ -1724,6 +1828,7 @@ export const RoomConfigForm: React.FC<{
         } : undefined
       };
       await onSave(updatedValues);
+      dirtyFieldsRef.current.clear();
       message.success('直播间配置已更新');
       if (onRefresh) onRefresh();
     } catch (error: any) {
@@ -1738,7 +1843,15 @@ export const RoomConfigForm: React.FC<{
   };
 
   return (
-    <Form form={form} layout="vertical">
+    <Form
+      form={form}
+      layout="vertical"
+      onValuesChange={(changedValues) => {
+        Object.keys(changedValues).forEach((field) => {
+          dirtyFieldsRef.current.add(field);
+        });
+      }}
+    >
       <VideoSplitFields form={form} source={platformConfig?.video_split_strategies != null ? "平台" : "全局"}
         inherited={platformConfig?.video_split_strategies ?? globalConfig?.video_split_strategies} />
       <ConfigField
@@ -2140,10 +2253,53 @@ const ConfigInfo: React.FC = () => {
     loadConfig();
   }, [loadConfig]);
 
+  // 订阅 SSE 事件，当直播间初始化完成或列表变更时做防抖自动刷新，
+  // 避免异步初始化完成后设置页停留在“未知主播”同时防止并发刷新请求风暴
+  useEffect(() => {
+    let disposed = false;
+    let requestSeq = 0;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleRefreshPlatformStats = () => {
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+      }
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        const seq = ++requestSeq;
+        api.getPlatformStats()
+          .then(platforms => {
+            if (!disposed && seq === requestSeq) {
+              setPlatformStats(platforms as PlatformStatsResponse);
+            }
+          })
+          .catch(() => {
+            // 后台自动刷新失败时静默忽略，保留当前已展示数据
+          });
+      }, 400);
+    };
+
+    const liveUpdateSubId = subscribeSSE('*', 'live_update', scheduleRefreshPlatformStats);
+    const listChangeSubId = subscribeSSE('*', 'list_change', scheduleRefreshPlatformStats);
+
+    return () => {
+      disposed = true;
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      unsubscribeSSE(liveUpdateSubId);
+      unsubscribeSSE(listChangeSubId);
+    };
+  }, []);
+
   // 处理 Hash 路由
   // 处理路由导航 (Hash & Search Params)
+  const hasPlatformStats = platformStats !== null;
   const location = useLocation();
   useEffect(() => {
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+
     const handleNavigation = () => {
       // 优先解析 Search Params
       const searchParams = new URLSearchParams(location.search);
@@ -2162,9 +2318,13 @@ const ConfigInfo: React.FC = () => {
         setActiveTab(tab);
       }
 
+      if (!hasPlatformStats) {
+        return;
+      }
+
       // 尝试定位元素 (Scrolling)
       // 如果有 param id (platform=xxx or room=xxx)，或者是 hash element id
-      setTimeout(() => {
+      const scrollTimer = setTimeout(() => {
         let elementId = '';
 
         // 1. Check params
@@ -2184,14 +2344,20 @@ const ConfigInfo: React.FC = () => {
           if (element) {
             element.scrollIntoView({ behavior: 'smooth', block: 'center' });
             element.classList.add('config-item-highlight');
-            setTimeout(() => element.classList.remove('config-item-highlight'), 2000);
+            const highlightTimer = setTimeout(() => element.classList.remove('config-item-highlight'), 2000);
+            timers.push(highlightTimer);
           }
         }
       }, 500);
+      timers.push(scrollTimer);
     };
 
     handleNavigation();
-  }, [location, platformStats]); // 监听 location 变化
+
+    return () => {
+      timers.forEach(timer => clearTimeout(timer));
+    };
+  }, [location, hasPlatformStats]); // 仅在路由变化或平台统计首次加载完成时定位，避免 SSE 刷新反复抢占焦距
 
 
   // 更新全局配置
