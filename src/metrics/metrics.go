@@ -12,9 +12,8 @@ import (
 	"github.com/bililive-go/bililive-go/src/instance"
 	"github.com/bililive-go/bililive-go/src/interfaces"
 	"github.com/bililive-go/bililive-go/src/listeners"
-	"github.com/bililive-go/bililive-go/src/live"
+	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
 	"github.com/bililive-go/bililive-go/src/recorders"
-	"github.com/bililive-go/bililive-go/src/types"
 )
 
 var (
@@ -57,15 +56,14 @@ func bool2float64(b bool) float64 {
 
 func (c collector) Collect(ch chan<- prometheus.Metric) {
 	wg := sync.WaitGroup{}
-	for id, l := range c.inst.Lives {
+	for id, l := range c.inst.Lives.Snapshot() {
 		wg.Add(1)
-		go func(id types.LiveID, l live.Live) {
+		bilisentry.Go(func() {
 			defer wg.Done()
-			obj, err := c.inst.Cache.Get(l)
-			if err != nil {
+			info, err := c.inst.Cache.Get(l)
+			if err != nil || info == nil {
 				return
 			}
-			info := obj.(*live.Info)
 			listening := c.inst.ListenerManager.(listeners.Manager).HasListener(context.Background(), id)
 			ch <- prometheus.MustNewConstMetric(
 				liveStatus, prometheus.GaugeValue, bool2float64(info.Status),
@@ -80,14 +78,16 @@ func (c collector) Collect(ch chan<- prometheus.Metric) {
 
 				if r, err := c.inst.RecorderManager.(recorders.Manager).GetRecorder(context.Background(), id); err == nil {
 					if status, err := r.GetStatus(); err == nil {
-						if value, err := strconv.ParseFloat(status["total_size"], 64); err == nil {
-							ch <- prometheus.MustNewConstMetric(recorderTotalBytes, prometheus.CounterValue, value,
-								string(id), l.GetRawUrl(), info.HostName, info.RoomName)
+						if totalSize, ok := status["total_size"].(string); ok {
+							if value, err := strconv.ParseFloat(totalSize, 64); err == nil {
+								ch <- prometheus.MustNewConstMetric(recorderTotalBytes, prometheus.CounterValue, value,
+									string(id), l.GetRawUrl(), info.HostName, info.RoomName)
+							}
 						}
 					}
 				}
 			}
-		}(id, l)
+		})
 	}
 	wg.Wait()
 }

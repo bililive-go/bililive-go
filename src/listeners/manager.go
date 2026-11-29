@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/instance"
 	"github.com/bililive-go/bililive-go/src/interfaces"
 	"github.com/bililive-go/bililive-go/src/live"
@@ -39,27 +40,44 @@ func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
 	ed.AddEventListener(RoomInitializingFinished, events.NewEventListener(func(event *events.Event) {
 		param := event.Object.(live.InitializingFinishedParam)
 		initializingLive := param.InitializingLive
-		live := param.Live
+		originalLive := param.Live
 		info := param.Info
 		if info.CustomLiveId != "" {
-			live.SetLiveIdByString(info.CustomLiveId)
+			originalLive.SetLiveIdByString(info.CustomLiveId)
 		}
 		inst := instance.GetInstance(ctx)
-		logger := inst.Logger
-		inst.Lives[live.GetLiveId()] = live
+		logger := originalLive.GetLogger()
 
-		room, err := inst.Config.GetLiveRoomByUrl(live.GetRawUrl())
+		// 将原始 Live 包装为 WrappedLive（使用全局缓存）
+		// 传入 ctx 以便调度器可以被统一取消
+		oldLiveId := initializingLive.GetLiveId()
+		wrappedLive := live.NewWrappedLive(ctx, originalLive, inst.Cache)
+
+		// 原子地替换 Lives map 中的条目（删除旧 InitializingLive，添加新 wrappedLive）
+		inst.Lives.ReplaceKey(oldLiveId, wrappedLive.GetLiveId(), wrappedLive)
+		// 禁用旧包装器后续缓存写入并立即清理，防止同步交接返回后旧 WrappedLive.GetInfo() 将旧键重新写回
+		live.EvictLiveCache(inst.Cache, initializingLive)
+
+		// 将已有的 info 注入新的 WrappedLive，避免 listener 交接后立即重复请求平台，
+		// 同时让新调度器从本次成功请求开始计算下一轮间隔。
+		info.Live = wrappedLive
+		if err := wrappedLive.(*live.WrappedLive).SeedInfo(info); err != nil {
+			logger.WithError(err).Warn("failed to cache info for new live")
+		}
+
+		cfg := configs.GetCurrentConfig()
+		room, err := cfg.GetLiveRoomByUrl(wrappedLive.GetRawUrl())
 		if err != nil {
 			logger.WithFields(map[string]any{
-				"room": live.GetRawUrl(),
+				"room": wrappedLive.GetRawUrl(),
 			}).Error(err)
 			panic(err)
 		}
-		room.LiveId = live.GetLiveId()
+		configs.SetLiveRoomId(wrappedLive.GetRawUrl(), wrappedLive.GetLiveId())
 		if room.IsListening {
-			if err := m.replaceListener(ctx, initializingLive, live); err != nil {
+			if err := m.replaceListener(ctx, initializingLive, wrappedLive, info); err != nil {
 				logger.WithFields(map[string]any{
-					"url": live.GetRawUrl(),
+					"url": wrappedLive.GetRawUrl(),
 				}).Error(err)
 			}
 		}
@@ -68,7 +86,7 @@ func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
 
 func (m *manager) Start(ctx context.Context) error {
 	inst := instance.GetInstance(ctx)
-	if inst.Config.RPC.Enable || len(inst.Lives) > 0 {
+	if cfg := configs.GetCurrentConfig(); (cfg != nil && cfg.RPC.Enable) || inst.Lives.Len() > 0 {
 		inst.WaitGroup.Add(1)
 	}
 	m.registryListener(ctx, inst.EventDispatcher.(events.Dispatcher))
@@ -110,7 +128,7 @@ func (m *manager) RemoveListener(ctx context.Context, liveId types.LiveID) error
 	return nil
 }
 
-func (m *manager) replaceListener(ctx context.Context, oldLive live.Live, newLive live.Live) error {
+func (m *manager) replaceListener(ctx context.Context, oldLive live.Live, newLive live.Live, info *live.Info) error {
 	m.lock.Lock()
 	defer m.lock.Unlock()
 	oldLiveId := oldLive.GetLiveId()
@@ -118,7 +136,8 @@ func (m *manager) replaceListener(ctx context.Context, oldLive live.Live, newLiv
 	if !ok {
 		return ErrListenerNotExist
 	}
-	oldListener.Close()
+	// 必须等旧 ListenStop 的录制器清理完成后，才能让新 listener 发布 LiveStart。
+	oldListener.CloseSync()
 	newListener := newListener(ctx, newLive)
 	if oldLiveId == newLive.GetLiveId() {
 		m.savers[oldLiveId] = newListener
@@ -126,7 +145,7 @@ func (m *manager) replaceListener(ctx context.Context, oldLive live.Live, newLiv
 		delete(m.savers, oldLiveId)
 		m.savers[newLive.GetLiveId()] = newListener
 	}
-	return newListener.Start()
+	return newListener.StartWithInfo(info)
 }
 
 func (m *manager) GetListener(ctx context.Context, liveId types.LiveID) (Listener, error) {

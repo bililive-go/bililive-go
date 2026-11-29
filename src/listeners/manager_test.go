@@ -50,11 +50,11 @@ func TestManagerStartAndClose(t *testing.T) {
 	defer ctrl.Finish()
 	ed := evtmock.NewMockDispatcher(ctrl)
 	ed.EXPECT().AddEventListener(RoomInitializingFinished, gomock.Any())
+	configs.SetCurrentConfig(&configs.Config{
+		RPC: configs.RPC{Enable: true},
+	})
 	ctx := context.WithValue(context.Background(), instance.Key, &instance.Instance{
 		EventDispatcher: ed,
-		Config: &configs.Config{
-			RPC: configs.RPC{Enable: true},
-		},
 	})
 	backup := newListener
 	newListener = func(ctx context.Context, live live.Live) Listener {
@@ -73,4 +73,29 @@ func TestManagerStartAndClose(t *testing.T) {
 		assert.NoError(t, m.AddListener(ctx, l))
 	}
 	m.Close(ctx)
+}
+
+func TestReplaceListenerUsesSynchronousHandoverAndInitialInfo(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	oldListener := NewMockListener(ctrl)
+	oldListener.EXPECT().CloseSync()
+	newListenerMock := NewMockListener(ctrl)
+	info := &live.Info{Status: true}
+	newListenerMock.EXPECT().StartWithInfo(info).Return(nil)
+
+	oldLive := livemock.NewMockLive(ctrl)
+	oldLive.EXPECT().GetLiveId().Return(types.LiveID("old"))
+	newLive := livemock.NewMockLive(ctrl)
+	newLive.EXPECT().GetLiveId().Return(types.LiveID("new")).Times(2)
+
+	m := &manager{savers: map[types.LiveID]Listener{"old": oldListener}}
+	backup := newListener
+	newListener = func(context.Context, live.Live) Listener { return newListenerMock }
+	defer func() { newListener = backup }()
+
+	assert.NoError(t, m.replaceListener(context.Background(), oldLive, newLive, info))
+	assert.Same(t, newListenerMock, m.savers["new"])
+	assert.NotContains(t, m.savers, types.LiveID("old"))
 }

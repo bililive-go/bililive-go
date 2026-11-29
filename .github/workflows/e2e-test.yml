@@ -1,0 +1,151 @@
+name: E2E Tests
+
+on:
+  push:
+    branches:
+      - '*'
+  pull_request:
+    branches:
+      - '*'
+
+# 取消之前排队/进行中的运行（同一 PR）
+concurrency:
+  group: e2e-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: Playwright E2E Tests
+    # 固定 ubuntu-24.04：Playwright 1.58.0 暂不支持 ubuntu-26.04（ubuntu-latest）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+          cache: 'yarn'
+      
+      # Playwright 浏览器缓存
+      - name: Get Playwright version
+        id: playwright-version
+        run: echo "version=$(node -e "console.log(require('@playwright/test/package.json').version)")" >> $GITHUB_OUTPUT
+      
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
+      
+      # bililive-tools 缓存（存储在 test-output/.appdata 下）
+      - name: Cache bililive-tools
+        uses: actions/cache@v4
+        with:
+          path: test-output/.appdata
+          key: bililive-tools-${{ runner.os }}-v1
+      
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      
+      - name: Install Node dependencies
+        run: yarn install --frozen-lockfile
+      
+      - name: Install Playwright browsers
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+      
+      - name: Install Playwright deps only
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
+      
+      - name: Pre-download osrp-stream-tester
+        run: go install github.com/kira1928/osrp-stream-tester/cmd/stream-tester@latest
+      
+      - name: Build Web frontend
+        run: make build-web
+      
+      - name: Build bililive-go with dev tag
+        run: |
+          mkdir -p bin
+          go build -tags dev -o bin/bililive-dev ./src/cmd/bililive
+      
+      - name: Create test output directory
+        run: mkdir -p test-output
+      
+      - name: Run E2E tests
+        run: npx playwright test
+
+      # FFmpeg 异步下载流程 e2e（独立配置：8085 端口 + mock 下载服务器）
+      - name: Run FFmpeg download E2E tests
+        run: npx playwright test -c playwright.ffmpeg.config.ts
+      
+      # 写入报告元数据（供 Trace Viewer 使用）
+      - name: Write report metadata
+        if: always()
+        run: |
+          mkdir -p playwright-report
+          cat > playwright-report/.report-meta.json << EOF
+          {
+            "commit": "${{ github.sha }}",
+            "branch": "${{ github.ref_name }}",
+            "repo": "${{ github.repository }}",
+            "run_id": "${{ github.run_id }}",
+            "run_number": "${{ github.run_number }}",
+            "created_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+      
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 14
+      
+      - name: Upload test artifacts
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: test-results
+          path: test-results/
+          retention-days: 7
+
+      - name: Upload FFmpeg test report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playwright-report-ffmpeg
+          path: playwright-report-ffmpeg/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload FFmpeg test artifacts
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: test-results-ffmpeg
+          path: test-results-ffmpeg/
+          retention-days: 7
+          if-no-files-found: ignore
+      
+      # 输出在线报告查看链接
+      - name: Print report viewer link
+        if: always()
+        run: |
+          echo ""
+          echo "=============================================="
+          echo "📊 查看测试报告："
+          echo "https://bililive-go.com/dev/playwright/open?run=${{ github.run_id }}"
+          echo "=============================================="
+          echo ""
