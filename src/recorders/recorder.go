@@ -54,6 +54,10 @@ const soopRetryWarnInterval = time.Minute
 // fastFailThreshold 判断一次尝试是否真的拉到了流：解析持续时间短于它就按"秒退"处理。
 const fastFailThreshold = 5 * time.Second
 
+// salvageFFmpegWaitTimeout 主动停止挽救路径在 legacy custom_commandline 下等待后台 FFmpeg
+// 异步初始化的超时上限，避免后台下载卡住时收尾协程或 CloseForRestart 无限挂起。
+var salvageFFmpegWaitTimeout = 2 * time.Minute
+
 // 取流/录制连续失败时的重试间隔：
 // 本场从未录上过说明源此刻根本不可用，慢慢试（本来也没在丢内容）；
 // 已经录上过则优先保断流后的内容连续性，只稍微拉长间隔。
@@ -941,10 +945,23 @@ func (r *recorder) tryRecord(ctx context.Context) {
 			var ffmpegErr error
 			ffmpegPath, ffmpegErr = utils.GetFFmpegPathForLive(ctx, r.Live)
 			if ffmpegErr != nil && resolvedConfig.FfmpegPath == "" {
-				// 仅在未显式指定 ffmpeg_path 且后台仍在异步初始化时等待；
-				// 录制结束后（含主动停止挽救路径）r.stop 可能已关闭，
-				// 因此不再传入 r.stop，仅在应用上下文 ctx 取消时中断等待。
-				if waitErr := tools.WaitFFmpegAsyncInitDone(ctx, nil); waitErr != nil {
+				// 仅在未显式指定 ffmpeg_path 且后台仍在异步初始化时等待：
+				// - 录制尚未被主动停止时传入 r.stop，保持可响应后续用户停止或分段重启信号；
+				// - 已被主动停止（挽救路径）时 r.stop 已关闭，传入 nil 并附带有界超时，
+				//   既避免被已关闭的 r.stop 立即中断，又防止后台下载卡住导致收尾无限挂起。
+				waitCtx := ctx
+				var waitCancel context.CancelFunc
+				var stopCh <-chan struct{}
+				if r.isUserStopped() {
+					waitCtx, waitCancel = context.WithTimeout(ctx, salvageFFmpegWaitTimeout)
+				} else {
+					stopCh = r.stop
+				}
+				waitErr := tools.WaitFFmpegAsyncInitDone(waitCtx, stopCh)
+				if waitCancel != nil {
+					waitCancel()
+				}
+				if waitErr != nil {
 					r.getLogger().WithError(waitErr).Warn("等待 FFmpeg 就绪被中断，跳过后处理命令")
 					return
 				}

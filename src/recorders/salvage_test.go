@@ -605,4 +605,109 @@ func TestTryRecordSalvage_LegacyCustomCommandFfmpegNotInterruptedByClosedStop(t 
 			t.Fatalf("渲染的 .Ffmpeg 路径不符，期望 %q，实际 %q", readyFFmpeg, string(content))
 		}
 	})
+
+	t.Run("正常录制结束后等待FFmpeg下载时仍可响应后续r.stop停止信号", func(t *testing.T) {
+		restore := swapTestConfig(t)
+		defer restore()
+
+		t.Setenv(utils.EnvIgnoreSystemFFmpeg, "1")
+
+		outDir := t.TempDir()
+		markerFile := filepath.Join(t.TempDir(), "marker-normal-stop.txt")
+		roomURL := "https://example.com/room-legacy-normal-stop"
+
+		cfg := configs.GetCurrentConfig()
+		cfg.OutPutPath = outDir
+		cfg.OutputTmpl = "legacy-normal.flv"
+		cfg.Feature.DownloaderType = configs.DownloaderNative
+		cfg.OnRecordFinished.CustomCommandline = "printf '%s' '{{ .Ffmpeg }}' > '" + markerFile + "'"
+
+		tools.ForceFFmpegStatus(tools.FFmpegStatus{State: "downloading"})
+
+		r, _, logger, ctx := newSalvageTestEnv(t, context.Background(), roomURL, "flv")
+		swapNewParser(t, &stubSalvageParser{
+			parseFn: func(_ context.Context, _ *live.StreamUrlInfo, _ live.Live, file string) error {
+				if err := os.WriteFile(file, []byte("NORMAL_FLV_DATA"), 0644); err != nil {
+					return err
+				}
+				// 模拟正常录制结束（r.stop 尚未关闭），稍后用户点击停止关闭 r.stop
+				go func() {
+					time.Sleep(50 * time.Millisecond)
+					close(r.stop)
+				}()
+				return nil
+			},
+		})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.tryRecord(ctx)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("正常录制结束后等待 FFmpeg 下载未能响应 r.stop 中断")
+		}
+
+		if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
+			t.Fatalf("被 r.stop 中断后不应继续执行 custom_commandline: %v", err)
+		}
+		if !strings.Contains(logger.GetLogs(), "等待 FFmpeg 就绪被中断，跳过后处理命令") {
+			t.Fatalf("应记录等待 FFmpeg 被中断日志: %s", logger.GetLogs())
+		}
+	})
+
+	t.Run("主动停止挽救等待FFmpeg下载超时后及时退出不无限挂起", func(t *testing.T) {
+		restore := swapTestConfig(t)
+		defer restore()
+
+		t.Setenv(utils.EnvIgnoreSystemFFmpeg, "1")
+		origTimeout := salvageFFmpegWaitTimeout
+		salvageFFmpegWaitTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { salvageFFmpegWaitTimeout = origTimeout })
+
+		outDir := t.TempDir()
+		markerFile := filepath.Join(t.TempDir(), "marker-timeout.txt")
+		roomURL := "https://example.com/room-legacy-timeout"
+
+		cfg := configs.GetCurrentConfig()
+		cfg.OutPutPath = outDir
+		cfg.OutputTmpl = "legacy-timeout.flv"
+		cfg.Feature.DownloaderType = configs.DownloaderNative
+		cfg.OnRecordFinished.CustomCommandline = "printf '%s' '{{ .Ffmpeg }}' > '" + markerFile + "'"
+
+		tools.ForceFFmpegStatus(tools.FFmpegStatus{State: "downloading"})
+
+		r, _, logger, ctx := newSalvageTestEnv(t, context.Background(), roomURL, "flv")
+		swapNewParser(t, &stubSalvageParser{
+			parseFn: func(_ context.Context, _ *live.StreamUrlInfo, _ live.Live, file string) error {
+				if err := os.WriteFile(file, []byte("TIMEOUT_FLV_DATA"), 0644); err != nil {
+					return err
+				}
+				close(r.stop)
+				return errors.New("signal: killed")
+			},
+		})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.tryRecord(ctx)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("挽救路径等待 FFmpeg 下载未在超时后退出")
+		}
+
+		if _, err := os.Stat(markerFile); !os.IsNotExist(err) {
+			t.Fatalf("等待超时后不应执行 custom_commandline: %v", err)
+		}
+		if !strings.Contains(logger.GetLogs(), "context deadline exceeded") {
+			t.Fatalf("超时退出日志应包含 context deadline exceeded: %s", logger.GetLogs())
+		}
+	})
 }
