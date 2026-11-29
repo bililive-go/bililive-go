@@ -3,7 +3,11 @@ package iostats
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -46,6 +50,9 @@ func TestQueryIOStatsGlobalAggregatesLiveSeries(t *testing.T) {
 	if resp.Stats[0].Speed != 30 {
 		t.Fatalf("expected merged speed 30, got %d", resp.Stats[0].Speed)
 	}
+	if resp.Stats[0].TotalBytes != 0 {
+		t.Fatalf("expected global aggregated total_bytes 0, got %d", resp.Stats[0].TotalBytes)
+	}
 	if resp.Stats[0].LiveID != "" {
 		t.Fatalf("expected global live_id, got %q", resp.Stats[0].LiveID)
 	}
@@ -78,9 +85,109 @@ func TestQueryIOStatsGlobalKeepsNetworkSeries(t *testing.T) {
 	if resp.Stats[0].Speed != 40 {
 		t.Fatalf("expected network speed 40, got %d", resp.Stats[0].Speed)
 	}
+	if resp.Stats[0].TotalBytes != 400 {
+		t.Fatalf("expected network total_bytes 400, got %d", resp.Stats[0].TotalBytes)
+	}
 }
 
-func TestQueryMemoryStatsDropsFlatStatsPayload(t *testing.T) {
+func TestQueryIOStatsGlobalKeepsDiskSystemIOSeries(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+	timestamp := int64(2_500)
+
+	err := store.SaveIOStats(ctx, []*IOStat{
+		{Timestamp: timestamp, StatType: StatTypeDiskSystemIO, LiveID: "", Platform: "", Speed: 88, TotalBytes: 880},
+	})
+	if err != nil {
+		t.Fatalf("save io stats failed: %v", err)
+	}
+
+	// 显式指定 disk_system_io 查询
+	resp, err := store.QueryIOStats(ctx, IOStatsQuery{
+		StartTime: timestamp,
+		EndTime:   timestamp,
+		StatTypes: []StatType{StatTypeDiskSystemIO},
+	})
+	if err != nil {
+		t.Fatalf("query disk_system_io failed: %v", err)
+	}
+	if len(resp.Stats) != 1 {
+		t.Fatalf("expected 1 disk_system_io point, got %d", len(resp.Stats))
+	}
+	if resp.Stats[0].Speed != 88 || resp.Stats[0].TotalBytes != 880 {
+		t.Fatalf("unexpected disk_system_io stat: %+v", resp.Stats[0])
+	}
+
+	// 不指定 stat_types 时也应包含 disk_system_io
+	allResp, err := store.QueryIOStats(ctx, IOStatsQuery{
+		StartTime: timestamp,
+		EndTime:   timestamp,
+	})
+	if err != nil {
+		t.Fatalf("query default stat_types failed: %v", err)
+	}
+	if len(allResp.Stats) != 1 || allResp.Stats[0].StatType != StatTypeDiskSystemIO {
+		t.Fatalf("expected default global query to include disk_system_io, got %+v", allResp.Stats)
+	}
+}
+
+func TestQueryIOStatsGlobalMixedTotalBytesSemantics(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+
+	// 同一分钟内写入多个直播间录制写入点与全局网络下载点
+	err := store.SaveIOStats(ctx, []*IOStat{
+		{Timestamp: 0, StatType: StatTypeDiskRecordWrite, LiveID: "live-a", Platform: "bili", Speed: 100, TotalBytes: 1000},
+		{Timestamp: 0, StatType: StatTypeDiskRecordWrite, LiveID: "live-b", Platform: "bili", Speed: 200, TotalBytes: 2000},
+		{Timestamp: 5000, StatType: StatTypeDiskRecordWrite, LiveID: "live-a", Platform: "bili", Speed: 100, TotalBytes: 1500},
+		{Timestamp: 0, StatType: StatTypeNetworkDownload, LiveID: "", Platform: "", Speed: 300, TotalBytes: 5000},
+		{Timestamp: 5000, StatType: StatTypeNetworkDownload, LiveID: "", Platform: "", Speed: 100, TotalBytes: 5500},
+	})
+	if err != nil {
+		t.Fatalf("save io stats failed: %v", err)
+	}
+
+	resp, err := store.QueryIOStats(ctx, IOStatsQuery{
+		StartTime:   0,
+		EndTime:     5000,
+		StatTypes:   []StatType{StatTypeDiskRecordWrite, StatTypeNetworkDownload},
+		Aggregation: "minute",
+	})
+	if err != nil {
+		t.Fatalf("query io stats failed: %v", err)
+	}
+
+	byType := make(map[StatType]IOStat, len(resp.Stats))
+	for _, st := range resp.Stats {
+		byType[st.StatType] = st
+	}
+
+	diskStat, ok := byType[StatTypeDiskRecordWrite]
+	if !ok {
+		t.Fatalf("missing disk_record_write stat in %+v", resp.Stats)
+	}
+	// t=0: 100+200=300, t=5000: 100 => AVG=200；跨直播间聚合 total_bytes 应为 0
+	if diskStat.Speed != 200 {
+		t.Fatalf("expected avg disk speed 200, got %d", diskStat.Speed)
+	}
+	if diskStat.TotalBytes != 0 {
+		t.Fatalf("expected global disk_record_write total_bytes 0, got %d", diskStat.TotalBytes)
+	}
+
+	netStat, ok := byType[StatTypeNetworkDownload]
+	if !ok {
+		t.Fatalf("missing network_download stat in %+v", resp.Stats)
+	}
+	// t=0: 300, t=5000: 100 => AVG=200；全局网络序列保留桶内最新 total_bytes 5500
+	if netStat.Speed != 200 {
+		t.Fatalf("expected avg network speed 200, got %d", netStat.Speed)
+	}
+	if netStat.TotalBytes != 5500 {
+		t.Fatalf("expected global network_download latest total_bytes 5500, got %d", netStat.TotalBytes)
+	}
+}
+
+func TestQueryMemoryStatsKeepsFlatStatsForCompatibility(t *testing.T) {
 	store := newTestSQLiteStore(t)
 	ctx := context.Background()
 	timestamp := int64(3_000)
@@ -358,15 +465,135 @@ func TestSplitGlobalStatTypesEmpty(t *testing.T) {
 	if len(globalOnly) == 0 && len(aggregated) == 0 {
 		t.Fatal("expected non-empty results when passing nil stat types")
 	}
-	// network_download 应在 globalOnly 中
-	found := false
+	// network_download 与 disk_system_io 均应在 globalOnly 中
+	expectedGlobal := map[StatType]bool{
+		StatTypeNetworkDownload: false,
+		StatTypeDiskSystemIO:    false,
+	}
 	for _, st := range globalOnly {
-		if st == StatTypeNetworkDownload {
-			found = true
-			break
+		if _, ok := expectedGlobal[st]; ok {
+			expectedGlobal[st] = true
 		}
 	}
-	if !found {
-		t.Fatal("expected network_download in globalOnly types")
+	for st, found := range expectedGlobal {
+		if !found {
+			t.Fatalf("expected %s in globalOnly types", st)
+		}
+	}
+}
+
+func TestQuarantineSQLiteFilesMovesSidecarsBeforeMainDB(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "iostats.db")
+	allFiles := []string{
+		dbPath,
+		dbPath + "-wal",
+		dbPath + "-shm",
+		dbPath + "-journal",
+	}
+	for _, f := range allFiles {
+		if err := os.WriteFile(f, []byte("data"), 0644); err != nil {
+			t.Fatalf("write %s failed: %v", f, err)
+		}
+	}
+
+	var renameOrder []string
+	archivedPath, err := quarantineSQLiteFilesWithRenamer(dbPath, func(oldpath, newpath string) error {
+		renameOrder = append(renameOrder, oldpath)
+		return os.Rename(oldpath, newpath)
+	})
+	if err != nil {
+		t.Fatalf("quarantineSQLiteFilesWithRenamer failed: %v", err)
+	}
+
+	wantOrder := []string{
+		dbPath + "-wal",
+		dbPath + "-shm",
+		dbPath + "-journal",
+		dbPath,
+	}
+	if !reflect.DeepEqual(renameOrder, wantOrder) {
+		t.Fatalf("unexpected rename order: got %v, want %v", renameOrder, wantOrder)
+	}
+	if !strings.HasPrefix(archivedPath, dbPath+".dirty-") {
+		t.Fatalf("unexpected archivedPath: %q", archivedPath)
+	}
+	for _, f := range allFiles {
+		if _, err := os.Stat(f); !os.IsNotExist(err) {
+			t.Fatalf("expected original file %s to be moved, stat err=%v", f, err)
+		}
+		matches, err := filepath.Glob(f + ".dirty-*")
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("expected 1 archived file for %s, got %v (err=%v)", f, matches, err)
+		}
+	}
+}
+
+func TestQuarantineSQLiteFilesRollsBackOnRenameFailure(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "iostats.db")
+	allFiles := []string{
+		dbPath,
+		dbPath + "-wal",
+		dbPath + "-shm",
+		dbPath + "-journal",
+	}
+	for _, f := range allFiles {
+		if err := os.WriteFile(f, []byte("data-"+filepath.Base(f)), 0644); err != nil {
+			t.Fatalf("write %s failed: %v", f, err)
+		}
+	}
+
+	injectedErr := errors.New("simulated rename failure")
+	_, err := quarantineSQLiteFilesWithRenamer(dbPath, func(oldpath, newpath string) error {
+		if oldpath == dbPath+"-shm" {
+			return injectedErr
+		}
+		return os.Rename(oldpath, newpath)
+	})
+	if !errors.Is(err, injectedErr) {
+		t.Fatalf("expected injected error, got %v", err)
+	}
+
+	// 之前已隔离的 -wal 应被回滚回原路径，且所有原文件保持完好
+	for _, f := range allFiles {
+		if _, err := os.Stat(f); err != nil {
+			t.Fatalf("expected %s to remain after rollback, got err=%v", f, err)
+		}
+		matches, err := filepath.Glob(f + ".dirty-*")
+		if err != nil || len(matches) != 0 {
+			t.Fatalf("expected no dirty archive left for %s after rollback, got %v (err=%v)", f, matches, err)
+		}
+	}
+}
+
+func TestOpenSQLiteDBSetsWALAndBusyTimeout(t *testing.T) {
+	store := newTestSQLiteStore(t)
+
+	var journalMode string
+	if err := store.db.QueryRow("PRAGMA journal_mode;").Scan(&journalMode); err != nil {
+		t.Fatalf("query journal_mode failed: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("expected journal_mode=wal, got %q", journalMode)
+	}
+
+	var busyTimeout int
+	if err := store.db.QueryRow("PRAGMA busy_timeout;").Scan(&busyTimeout); err != nil {
+		t.Fatalf("query busy_timeout failed: %v", err)
+	}
+	if busyTimeout != 5000 {
+		t.Fatalf("expected busy_timeout=5000, got %d", busyTimeout)
+	}
+
+	// reopenDB 后应继续保留 WAL 与 busy_timeout 设置
+	if err := store.reopenDB(); err != nil {
+		t.Fatalf("reopenDB failed: %v", err)
+	}
+	if err := store.db.QueryRow("PRAGMA busy_timeout;").Scan(&busyTimeout); err != nil {
+		t.Fatalf("query busy_timeout after reopen failed: %v", err)
+	}
+	if busyTimeout != 5000 {
+		t.Fatalf("expected busy_timeout=5000 after reopen, got %d", busyTimeout)
 	}
 }

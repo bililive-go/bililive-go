@@ -31,8 +31,8 @@ type Store interface {
 	// QueryIOStats 查询 IO 统计数据
 	QueryIOStats(ctx context.Context, query IOStatsQuery) (*IOStatsResponse, error)
 
-	// SaveRequestStatus 保存请求状态
-	SaveRequestStatus(ctx context.Context, status *RequestStatus) error
+	// SaveRequestStatuses 批量保存请求状态
+	SaveRequestStatuses(ctx context.Context, statuses []*RequestStatus) error
 	// QueryRequestStatus 查询请求状态
 	QueryRequestStatus(ctx context.Context, query RequestStatusQuery) ([]RequestStatus, error)
 	// QueryRequestStatusSegments 查询请求状态时间段（用于横条图）
@@ -74,6 +74,10 @@ func openSQLiteDB(dbPath string) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
+	if _, err := db.Exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to set pragmas: %w", err)
+	}
 
 	// 设置连接池参数
 	db.SetMaxOpenConns(1) // SQLite 单写入
@@ -101,7 +105,9 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 
 	// 运行数据库迁移
 	if err := store.runMigrations(); err != nil {
-		db.Close()
+		if store.db != nil {
+			store.db.Close()
+		}
 		return nil, fmt.Errorf("failed to run migrations: %w", err)
 	}
 
@@ -168,6 +174,7 @@ func (s *SQLiteStore) reopenDB() error {
 		if err := s.db.Close(); err != nil {
 			return err
 		}
+		s.db = nil
 	}
 
 	db, err := openSQLiteDB(s.dbPath)
@@ -210,12 +217,34 @@ func (s *SQLiteStore) rebuildDirtyDatabase(dirtyErr *migration.DirtyDatabaseErro
 }
 
 func quarantineSQLiteFiles(dbPath string) (string, error) {
+	return quarantineSQLiteFilesWithRenamer(dbPath, os.Rename)
+}
+
+func quarantineSQLiteFilesWithRenamer(dbPath string, rename func(oldpath, newpath string) error) (string, error) {
 	suffix := fmt.Sprintf(".dirty-%d", time.Now().UnixNano())
+	// 优先隔离附属文件，最后再隔离主库文件，避免主库已移走但残留旧 WAL/SHM/journal 被新库误挂载
 	paths := []string{
-		dbPath,
 		dbPath + "-wal",
 		dbPath + "-shm",
 		dbPath + "-journal",
+		dbPath,
+	}
+
+	type renamedFile struct {
+		from string
+		to   string
+	}
+	renamed := make([]renamedFile, 0, len(paths))
+	rollback := func() {
+		for i := len(renamed) - 1; i >= 0; i-- {
+			item := renamed[i]
+			if rbErr := rename(item.to, item.from); rbErr != nil {
+				logrus.WithError(rbErr).WithFields(logrus.Fields{
+					"from": item.to,
+					"to":   item.from,
+				}).Warn("回滚已隔离的 SQLite 文件失败")
+			}
+		}
 	}
 
 	var archivedPath string
@@ -224,13 +253,16 @@ func quarantineSQLiteFiles(dbPath string) (string, error) {
 			if os.IsNotExist(err) {
 				continue
 			}
+			rollback()
 			return "", err
 		}
 
 		targetPath := path + suffix
-		if err := os.Rename(path, targetPath); err != nil {
+		if err := rename(path, targetPath); err != nil {
+			rollback()
 			return "", err
 		}
+		renamed = append(renamed, renamedFile{from: path, to: targetPath})
 		if path == dbPath {
 			archivedPath = targetPath
 		}
@@ -327,7 +359,7 @@ func (s *SQLiteStore) queryLiveIOStats(ctx context.Context, query IOStatsQuery, 
 		args = append(args, query.Platform)
 	}
 
-	return s.queryIOStatsFromRaw(ctx, rawQuery.String(), args, plan, "MAX(total_bytes)")
+	return s.queryIOStatsFromRaw(ctx, rawQuery.String(), args, plan)
 }
 
 func (s *SQLiteStore) queryGlobalIOStats(ctx context.Context, query IOStatsQuery, plan downsamplePlan) ([]IOStat, error) {
@@ -336,8 +368,11 @@ func (s *SQLiteStore) queryGlobalIOStats(ctx context.Context, query IOStatsQuery
 		return []IOStat{}, nil
 	}
 
+	// 全局查询中，仅单一全局序列（COALESCE(live_id, '') = ''，如 network_download / disk_system_io）保留 total_bytes；
+	// 跨直播间聚合类型各自维护独立会话的累计计数器，直接 SUM 会导致不同流叠加且在停播时骤降，因此置 0。
 	rawQuery := strings.Builder{}
-	rawQuery.WriteString(`SELECT timestamp, stat_type, '' AS live_id, '' AS platform, speed, total_bytes
+	rawQuery.WriteString(`SELECT timestamp, stat_type, '' AS live_id, '' AS platform, speed,
+		CASE WHEN COALESCE(live_id, '') = '' THEN total_bytes ELSE 0 END AS total_bytes
 		FROM io_stats WHERE timestamp >= ? AND timestamp <= ?`)
 
 	args := []interface{}{query.StartTime, query.EndTime}
@@ -361,10 +396,10 @@ func (s *SQLiteStore) queryGlobalIOStats(ctx context.Context, query IOStatsQuery
 		rawQuery.WriteString(")")
 	}
 
-	return s.queryIOStatsFromRaw(ctx, rawQuery.String(), args, plan, "SUM(total_bytes)")
+	return s.queryIOStatsFromRaw(ctx, rawQuery.String(), args, plan)
 }
 
-func (s *SQLiteStore) queryIOStatsFromRaw(ctx context.Context, rawQuery string, args []interface{}, plan downsamplePlan, totalBytesExpr string) ([]IOStat, error) {
+func (s *SQLiteStore) queryIOStatsFromRaw(ctx context.Context, rawQuery string, args []interface{}, plan downsamplePlan) ([]IOStat, error) {
 	var sqlQuery string
 	queryArgs := append([]interface{}{}, args...)
 
@@ -374,7 +409,7 @@ func (s *SQLiteStore) queryIOStatsFromRaw(ctx context.Context, rawQuery string, 
 			series_points AS (
 				SELECT timestamp, stat_type, live_id, platform,
 					CAST(SUM(speed) AS INTEGER) AS speed,
-					%s AS total_bytes
+					MAX(total_bytes) AS total_bytes
 				FROM filtered
 				GROUP BY timestamp, stat_type, live_id, platform
 			),
@@ -406,17 +441,17 @@ func (s *SQLiteStore) queryIOStatsFromRaw(ctx context.Context, rawQuery string, 
 				AND latest_totals.live_id = aggregated.live_id
 				AND latest_totals.platform = aggregated.platform
 				AND latest_totals.row_num = 1
-			ORDER BY aggregated.timestamp ASC`, rawQuery, totalBytesExpr)
+			ORDER BY aggregated.timestamp ASC`, rawQuery)
 		queryArgs = append(queryArgs, plan.bucketMs, plan.bucketMs)
 	} else {
 		sqlQuery = fmt.Sprintf(`
 			WITH filtered AS (%s)
 			SELECT timestamp, stat_type, live_id, platform,
 				CAST(SUM(speed) AS INTEGER) AS speed,
-				%s AS total_bytes
+				MAX(total_bytes) AS total_bytes
 			FROM filtered
 			GROUP BY timestamp, stat_type, live_id, platform
-			ORDER BY timestamp ASC`, rawQuery, totalBytesExpr)
+			ORDER BY timestamp ASC`, rawQuery)
 	}
 
 	rows, err := s.db.QueryContext(ctx, sqlQuery, queryArgs...)
@@ -425,7 +460,7 @@ func (s *SQLiteStore) queryIOStatsFromRaw(ctx context.Context, rawQuery string, 
 	}
 	defer rows.Close()
 
-	var stats []IOStat
+	stats := make([]IOStat, 0)
 	for rows.Next() {
 		var stat IOStat
 		var liveID, platform sql.NullString
@@ -491,22 +526,43 @@ func splitGlobalStatTypes(requested []StatType) ([]StatType, []StatType) {
 	return globalOnlyTypes, aggregatedTypes
 }
 
-// SaveRequestStatus 保存请求状态
-func (s *SQLiteStore) SaveRequestStatus(ctx context.Context, status *RequestStatus) error {
+// SaveRequestStatuses 批量保存请求状态。
+// 直播间轮询失败时会在短时间内产生大量记录，逐条写入会带来大量事务提交，
+// 因此调用方应尽量成批提交。
+func (s *SQLiteStore) SaveRequestStatuses(ctx context.Context, statuses []*RequestStatus) error {
+	if len(statuses) == 0 {
+		return nil
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	successInt := 0
-	if status.Success {
-		successInt = 1
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
+	defer tx.Rollback()
 
-	_, err := s.db.ExecContext(ctx,
+	stmt, err := tx.PrepareContext(ctx,
 		`INSERT INTO request_status (timestamp, live_id, platform, success, error_message)
 		 VALUES (?, ?, ?, ?, ?)`,
-		status.Timestamp, status.LiveID, status.Platform, successInt, status.ErrorMessage,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, status := range statuses {
+		successInt := 0
+		if status.Success {
+			successInt = 1
+		}
+		if _, err = stmt.ExecContext(ctx, status.Timestamp, status.LiveID, status.Platform, successInt, status.ErrorMessage); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
 }
 
 // QueryRequestStatus 查询请求状态
@@ -724,6 +780,9 @@ func (s *SQLiteStore) Cleanup(ctx context.Context, retentionDays int) error {
 
 // Close 关闭存储
 func (s *SQLiteStore) Close() error {
+	if s.db == nil {
+		return nil
+	}
 	return s.db.Close()
 }
 

@@ -104,15 +104,15 @@ func autoBucketMs(spanMs int64) int64 {
 	return supportedBucketMs[len(supportedBucketMs)-1]
 }
 
-func ceilDiv(value, divisor int64) int {
-	if divisor <= 0 {
+func ceilDiv(value, divisor int64) int64 {
+	if value <= 0 || divisor <= 0 {
 		return 0
 	}
-	return int((value + divisor - 1) / divisor)
+	return (value-1)/divisor + 1
 }
 
 func globalOnlyStatType(statType StatType) bool {
-	return statType == StatTypeNetworkDownload
+	return statType == StatTypeNetworkDownload || statType == StatTypeDiskSystemIO
 }
 
 func allQueryableStatTypes() []StatType {
@@ -123,5 +123,6 @@ func allQueryableStatTypes() []StatType {
 		StatTypeDiskFixWrite,
 		StatTypeDiskConvertRead,
 		StatTypeDiskConvertWrite,
+		StatTypeDiskSystemIO,
 	}
 }

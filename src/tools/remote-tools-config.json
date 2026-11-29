@@ -26,26 +26,26 @@
     }
   },
   "ffmpeg": {
-    "n8.0-latest": {
+    "n8.1-latest": {
       "downloadUrl": {
         "linux": {
           "amd64": [
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-linux64-gpl-8.0.tar.xz",
-            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-linux64-gpl-8.0.tar.xz"
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz"
           ],
           "arm64": [
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-linuxarm64-gpl-8.0.tar.xz",
-            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-linuxarm64-gpl-8.0.tar.xz"
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linuxarm64-gpl-8.1.tar.xz",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linuxarm64-gpl-8.1.tar.xz"
           ]
         },
         "windows": {
           "amd64": [
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-win64-gpl-8.0.zip",
-            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-win64-gpl-8.0.zip"
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-8.1.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-gpl-8.1.zip"
           ],
           "arm64": [
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-winarm64-gpl-8.0.zip",
-            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-winarm64-gpl-8.0.zip"
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-winarm64-gpl-8.1.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-winarm64-gpl-8.1.zip"
           ]
         }
       },
@@ -100,6 +100,31 @@
         "windows": {
           "amd64": "https://nodejs.org/dist/v20.10.0/node-v20.10.0-win-x64.zip",
           "arm64": "https://nodejs.org/dist/v20.10.0/node-v20.10.0-win-arm64.zip"
+        }
+      },
+      "pathToEntry": {
+        "darwin": "bin/node",
+        "linux": "bin/node",
+        "windows": "node.exe"
+      },
+      "printInfoCmd": [
+        "--version"
+      ]
+    },
+    "v22.23.4": {
+      "downloadUrl": {
+        "darwin": {
+          "amd64": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-darwin-x64.tar.xz",
+          "arm64": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-darwin-arm64.tar.xz"
+        },
+        "linux": {
+          "amd64": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.xz",
+          "arm64": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-arm64.tar.xz",
+          "arm": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-armv7l.tar.xz"
+        },
+        "windows": {
+          "amd64": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-win-x64.zip",
+          "arm64": "https://nodejs.org/dist/v22.23.4/node-v22.23.4-win-arm64.zip"
         }
       },
       "pathToEntry": {
@@ -186,39 +211,78 @@
         "--help"
       ],
       "isExecutable": false
-    }
-  },
-  "openlist": {
-    "v4.1.9": {
+    },
+    "4.1.0-bgo.1": {
       "downloadUrl": {
         "darwin": {
           "amd64": [
-            "https://github.com/OpenListTeam/OpenList/releases/download/v4.1.9/openlist-darwin-amd64.tar.gz",
-            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/OpenListTeam/OpenList/releases/download/v4.1.9/openlist-darwin-amd64.tar.gz"
+            "https://github.com/kira1928/biliLive-tools/releases/download/4.1.0-bgo.1/bililive-cli-lib-macos-x64.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/kira1928/biliLive-tools/releases/download/4.1.0-bgo.1/bililive-cli-lib-macos-x64.zip"
           ],
           "arm64": [
-            "https://github.com/OpenListTeam/OpenList/releases/download/v4.1.9/openlist-darwin-arm64.tar.gz",
-            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/OpenListTeam/OpenList/releases/download/v4.1.9/openlist-darwin-arm64.tar.gz"
+            "https://github.com/kira1928/biliLive-tools/releases/download/4.1.0-bgo.1/bililive-cli-lib-macos-arm64.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/kira1928/biliLive-tools/releases/download/4.1.0-bgo.1/bililive-cli-lib-macos-arm64.zip"
           ]
         },
         "linux": {
           "amd64": [
-            "https://github.com/OpenListTeam/OpenList/releases/download/v4.1.9/openlist-linux-amd64.tar.gz",
-            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/OpenListTeam/OpenList/releases/download/v4.1.9/openlist-linux-amd64.tar.gz"
+            "https://github.com/kira1928/biliLive-tools/releases/download/4.1.0-bgo.1/bililive-cli-lib-ubuntu-x64.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/kira1928/biliLive-tools/releases/download/4.1.0-bgo.1/bililive-cli-lib-ubuntu-x64.zip"
           ],
           "arm64": [
-            "https://github.com/OpenListTeam/OpenList/releases/download/v4.1.9/openlist-linux-arm64.tar.gz",
-            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/OpenListTeam/OpenList/releases/download/v4.1.9/openlist-linux-arm64.tar.gz"
+            "https://github.com/kira1928/biliLive-tools/releases/download/4.1.0-bgo.1/bililive-cli-lib-ubuntu-arm64.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/kira1928/biliLive-tools/releases/download/4.1.0-bgo.1/bililive-cli-lib-ubuntu-arm64.zip"
           ],
           "arm": [
-            "https://github.com/OpenListTeam/OpenList/releases/download/v4.1.9/openlist-linux-armv7.tar.gz",
-            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/OpenListTeam/OpenList/releases/download/v4.1.9/openlist-linux-armv7.tar.gz"
+            "https://github.com/kira1928/biliLive-tools/releases/download/4.1.0-bgo.1/bililive-cli-lib-ubuntu-armv7.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/kira1928/biliLive-tools/releases/download/4.1.0-bgo.1/bililive-cli-lib-ubuntu-armv7.zip"
           ]
         },
         "windows": {
           "amd64": [
-            "https://github.com/OpenListTeam/OpenList/releases/download/v4.1.9/openlist-windows-amd64.zip",
-            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/OpenListTeam/OpenList/releases/download/v4.1.9/openlist-windows-amd64.zip"
+            "https://github.com/kira1928/biliLive-tools/releases/download/4.1.0-bgo.1/bililive-cli-lib-windows-x64.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/kira1928/biliLive-tools/releases/download/4.1.0-bgo.1/bililive-cli-lib-windows-x64.zip"
+          ]
+        }
+      },
+      "pathToEntry": "index.cjs",
+      "printInfoCmd": [
+        "--help"
+      ],
+      "isExecutable": false
+    }
+  },
+  "openlist": {
+    "v4.2.4": {
+      "downloadUrl": {
+        "darwin": {
+          "amd64": [
+            "https://github.com/OpenListTeam/OpenList/releases/download/v4.2.4/openlist-darwin-amd64.tar.gz",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/OpenListTeam/OpenList/releases/download/v4.2.4/openlist-darwin-amd64.tar.gz"
+          ],
+          "arm64": [
+            "https://github.com/OpenListTeam/OpenList/releases/download/v4.2.4/openlist-darwin-arm64.tar.gz",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/OpenListTeam/OpenList/releases/download/v4.2.4/openlist-darwin-arm64.tar.gz"
+          ]
+        },
+        "linux": {
+          "amd64": [
+            "https://github.com/OpenListTeam/OpenList/releases/download/v4.2.4/openlist-linux-amd64.tar.gz",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/OpenListTeam/OpenList/releases/download/v4.2.4/openlist-linux-amd64.tar.gz"
+          ],
+          "arm64": [
+            "https://github.com/OpenListTeam/OpenList/releases/download/v4.2.4/openlist-linux-arm64.tar.gz",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/OpenListTeam/OpenList/releases/download/v4.2.4/openlist-linux-arm64.tar.gz"
+          ],
+          "arm": [
+            "https://github.com/OpenListTeam/OpenList/releases/download/v4.2.4/openlist-linux-arm-7.tar.gz",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/OpenListTeam/OpenList/releases/download/v4.2.4/openlist-linux-arm-7.tar.gz"
+          ]
+        },
+        "windows": {
+          "amd64": [
+            "https://github.com/OpenListTeam/OpenList/releases/download/v4.2.4/openlist-windows-amd64.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/OpenListTeam/OpenList/releases/download/v4.2.4/openlist-windows-amd64.zip"
           ]
         }
       },
@@ -229,6 +293,58 @@
       },
       "printInfoCmd": [
         "version"
+      ]
+    }
+  },
+  "bililive-scheduler": {
+    "v0.1.0": {
+      "downloadUrl": {
+        "darwin": {
+          "amd64": [
+            "https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-darwin-amd64.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-darwin-amd64.zip"
+          ],
+          "arm64": [
+            "https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-darwin-arm64.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-darwin-arm64.zip"
+          ]
+        },
+        "linux": {
+          "amd64": [
+            "https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-linux-amd64.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-linux-amd64.zip"
+          ],
+          "arm64": [
+            "https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-linux-arm64.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-linux-arm64.zip"
+          ],
+          "arm": [
+            "https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-linux-arm.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-linux-arm.zip"
+          ]
+        },
+        "windows": {
+          "amd64": [
+            "https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-windows-amd64.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-windows-amd64.zip"
+          ],
+          "386": [
+            "https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-windows-386.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-windows-386.zip"
+          ],
+          "arm64": [
+            "https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-windows-arm64.zip",
+            "https://bililive-go.com/remotetools/download?downloadurl=https://github.com/Joftal/bililive-scheduler/releases/download/v0.1.0/bililive-scheduler-windows-arm64.zip"
+          ]
+        }
+      },
+      "pathToEntry": {
+        "darwin": "bililive-scheduler",
+        "linux": "bililive-scheduler",
+        "windows": "bililive-scheduler.exe"
+      },
+      "printInfoCmd": [
+        "--version"
       ]
     }
   }
