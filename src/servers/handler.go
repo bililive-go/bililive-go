@@ -421,6 +421,14 @@ func getLiveLogs(writer http.ResponseWriter, r *http.Request) {
 	writeJSON(writer, logResponse)
 }
 
+// forceRefreshErrorResponse 根据强制刷新失败的错误类型返回合适的 HTTP 状态码和面向用户的错误信息。
+func forceRefreshErrorResponse(err error) (int, string) {
+	if errors.Is(err, live.ErrPlatformToolsNotReady) {
+		return http.StatusServiceUnavailable, err.Error()
+	}
+	return http.StatusInternalServerError, fmt.Sprintf("force refresh failed: %s", err.Error())
+}
+
 func parseLiveAction(writer http.ResponseWriter, r *http.Request) {
 	inst := instance.GetInstance(r.Context())
 	vars := mux.Vars(r)
@@ -482,9 +490,10 @@ func parseLiveAction(writer http.ResponseWriter, r *http.Request) {
 		// 手动调用 GetInfo 获取最新信息
 		info, err := live.GetInfo()
 		if err != nil {
-			resp.ErrNo = http.StatusInternalServerError
-			resp.ErrMsg = fmt.Sprintf("force refresh failed: %s", err.Error())
-			writeJsonWithStatusCode(writer, http.StatusInternalServerError, resp)
+			statusCode, errMsg := forceRefreshErrorResponse(err)
+			resp.ErrNo = statusCode
+			resp.ErrMsg = errMsg
+			writeJsonWithStatusCode(writer, statusCode, resp)
 			return
 		}
 
