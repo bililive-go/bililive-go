@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -20,11 +22,13 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/events"
 	eventsmock "github.com/bililive-go/bililive-go/src/pkg/events/mock"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
+	"github.com/bililive-go/bililive-go/src/pkg/parser"
 	"github.com/bililive-go/bililive-go/src/pkg/parser/bililive_recorder"
 	"github.com/bililive-go/bililive-go/src/pkg/parser/ffmpeg"
 	parsermock "github.com/bililive-go/bililive-go/src/pkg/parser/mock"
 	"github.com/bililive-go/bililive-go/src/pkg/parser/native/flv"
 	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
+	"github.com/bililive-go/bililive-go/src/recorders/danmaku"
 	"github.com/bililive-go/bililive-go/src/types"
 )
 
@@ -765,4 +769,237 @@ func TestFinalRecorder_SummaryNotSuppressed(t *testing.T) {
 	if bSuppress {
 		t.Fatal("最终 recorder 的 suppressSummary 应为 false（不应从旧 recorder 继承）")
 	}
+}
+
+type stubDanmakuRecorder struct {
+	outputFile string
+	stopped    bool
+}
+
+func (s *stubDanmakuRecorder) Start(context.Context) error                        { return nil }
+func (s *stubDanmakuRecorder) Stop()                                              { s.stopped = true }
+func (s *stubDanmakuRecorder) OutputFile() string                                 { return s.outputFile }
+func (s *stubDanmakuRecorder) GetCount() int                                      { return 0 }
+func (s *stubDanmakuRecorder) IsRunning() bool                                    { return !s.stopped }
+func (s *stubDanmakuRecorder) GetStatus() map[string]interface{}                  { return nil }
+func (s *stubDanmakuRecorder) SetBroadcastCallback(danmaku.DanmakuBroadcastCallback) {}
+
+func setupTryRecordCleanupTest(
+	t *testing.T,
+	parseFn func(ctx context.Context, streamInfo *live.StreamUrlInfo, l live.Live, file string) error,
+) (*recorder, *stubDanmakuRecorder, string, string) {
+	t.Helper()
+
+	prevCfg := configs.GetCurrentConfig()
+	outDir := t.TempDir()
+	fakeFFmpeg := filepath.Join(t.TempDir(), "fake-ffmpeg")
+	if err := os.WriteFile(fakeFFmpeg, []byte("stub"), 0o755); err != nil {
+		t.Fatalf("创建占位 FFmpeg 文件失败: %v", err)
+	}
+	cfg := configs.NewConfig()
+	cfg.OutPutPath = outDir
+	cfg.OutputTmpl = "session.flv"
+	cfg.FfmpegPath = fakeFFmpeg
+	cfg.DanmakuEnable = true
+	cfg.Feature.DownloaderType = configs.DownloaderFFmpeg
+	cfg.OnRecordFinished.FixFlvAtFirst = false
+	cfg.OnRecordFinished.ConvertToMp4 = false
+	configs.SetCurrentConfig(cfg)
+	t.Cleanup(func() {
+		configs.SetCurrentConfig(prevCfg)
+	})
+
+	ctrl := gomock.NewController(t)
+	l := livemock.NewMockLive(ctrl)
+	logger := livelogger.New(0, logrus.Fields{"test": t.Name()})
+	streamURL := &url.URL{Scheme: "https", Host: "example.com", Path: "/live/stream"}
+
+	l.EXPECT().GetRawUrl().Return("https://example.com/room/1").AnyTimes()
+	l.EXPECT().GetLogger().Return(logger).AnyTimes()
+	l.EXPECT().GetPlatformCNName().Return("测试平台").AnyTimes()
+	l.EXPECT().GetOptions().Return(live.MustNewOptions()).AnyTimes()
+	l.EXPECT().GetLiveId().Return(types.LiveID("cleanup-test")).AnyTimes()
+	l.EXPECT().GetStreamInfos().Return([]*live.StreamUrlInfo{{
+		Url:    streamURL,
+		Format: "custom",
+	}}, nil)
+
+	mockParser := parsermock.NewMockParser(ctrl)
+	mockParser.EXPECT().
+		ParseLiveStream(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(parseFn)
+
+	origNewParser := newParser
+	newParser = func(u *url.URL, downloaderType configs.DownloaderType, parserCfg map[string]string, logger *livelogger.LiveLogger) (parser.Parser, error) {
+		return mockParser, nil
+	}
+	t.Cleanup(func() {
+		newParser = origNewParser
+	})
+
+	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
+	ctx := context.WithValue(context.Background(), instance.Key, inst)
+	events.NewDispatcher(ctx)
+	inst.Cache.Set(l, &live.Info{Live: l, HostName: "测试主播", RoomName: "测试房间"})
+
+	rec, err := NewRecorder(ctx, l)
+	if err != nil {
+		t.Fatalf("创建 recorder 失败: %v", err)
+	}
+	r := rec.(*recorder)
+
+	videoFile := filepath.Join(outDir, "session.flv")
+	assFile := filepath.Join(outDir, "session.ass")
+	dmRec := &stubDanmakuRecorder{outputFile: assFile}
+	r.danmakuRec = dmRec
+
+	return r, dmRec, videoFile, assFile
+}
+
+func TestCleanupOrder_EmptyVideoMustBeRemovedBeforeOrphanedDanmaku(t *testing.T) {
+	dir := t.TempDir()
+	videoFile := filepath.Join(dir, "clip.flv")
+	assFile := filepath.Join(dir, "clip.ass")
+
+	if err := os.WriteFile(videoFile, nil, 0o644); err != nil {
+		t.Fatalf("创建 0 字节视频文件失败: %v", err)
+	}
+	if err := os.WriteFile(assFile, []byte("[Script Info]\n"), 0o644); err != nil {
+		t.Fatalf("创建弹幕文件失败: %v", err)
+	}
+
+	// 若未先清理 0 字节视频文件，cleanupOrphanedDanmakuFiles 会把 0 字节视频误判为存在对应视频，从而残留孤立弹幕。
+	cleanupOrphanedDanmakuFiles(assFile)
+	if _, err := os.Stat(assFile); err != nil {
+		t.Fatalf("存在 0 字节视频文件时，单独调用 cleanupOrphanedDanmakuFiles 预期仍会保留弹幕文件: %v", err)
+	}
+
+	// 按正确顺序先删 0 字节视频文件再清理孤立弹幕，两者应均被删除。
+	removeEmptyFile(videoFile)
+	cleanupOrphanedDanmakuFiles(assFile)
+	if _, err := os.Stat(videoFile); !os.IsNotExist(err) {
+		t.Fatalf("0 字节视频文件应已被删除，实际 err=%v", err)
+	}
+	if _, err := os.Stat(assFile); !os.IsNotExist(err) {
+		t.Fatalf("孤立弹幕文件应已被删除，实际 err=%v", err)
+	}
+}
+
+func TestTryRecordParseError_RemovesEmptyVideoBeforeOrphanedDanmaku(t *testing.T) {
+	var createdAss string
+	r, dmRec, videoFile, assFile := setupTryRecordCleanupTest(t, func(ctx context.Context, streamInfo *live.StreamUrlInfo, l live.Live, file string) error {
+		if err := os.WriteFile(file, nil, 0o644); err != nil {
+			t.Fatalf("创建 0 字节输出文件失败: %v", err)
+		}
+		createdAss = replaceFileExt(file, ".ass")
+		if err := os.WriteFile(createdAss, []byte("[Script Info]\n"), 0o644); err != nil {
+			t.Fatalf("创建测试弹幕文件失败: %v", err)
+		}
+		return errors.New("exit status 1")
+	})
+
+	inst := &instance.Instance{Cache: r.cache}
+	ctx := context.WithValue(context.Background(), instance.Key, inst)
+	r.tryRecord(ctx)
+
+	if !dmRec.stopped {
+		t.Fatal("ParseLiveStream 报错后应停止弹幕录制器")
+	}
+	if _, err := os.Stat(videoFile); !os.IsNotExist(err) {
+		t.Fatalf("ParseLiveStream 失败产生的 0 字节视频文件应被删除，实际 err=%v", err)
+	}
+	if _, err := os.Stat(assFile); !os.IsNotExist(err) {
+		t.Fatalf("0 字节视频被清理后，对应的孤立弹幕文件应被同步清理，实际 err=%v", err)
+	}
+	if len(r.recordedFiles) != 0 {
+		t.Fatalf("失败路径不应累积任何录制文件，实际: %+v", r.recordedFiles)
+	}
+}
+
+func TestTryRecordParseError_KeepsNonEmptyVideoAndDanmaku(t *testing.T) {
+	videoPayload := []byte("non-empty-flv-payload")
+	assPayload := []byte("[Script Info]\nTitle: test\n")
+
+	r, dmRec, videoFile, assFile := setupTryRecordCleanupTest(t, func(ctx context.Context, streamInfo *live.StreamUrlInfo, l live.Live, file string) error {
+		if err := os.WriteFile(file, videoPayload, 0o644); err != nil {
+			t.Fatalf("写入非空视频文件失败: %v", err)
+		}
+		if err := os.WriteFile(replaceFileExt(file, ".ass"), assPayload, 0o644); err != nil {
+			t.Fatalf("写入弹幕文件失败: %v", err)
+		}
+		return errors.New("unexpected EOF")
+	})
+
+	inst := &instance.Instance{Cache: r.cache}
+	ctx := context.WithValue(context.Background(), instance.Key, inst)
+	r.tryRecord(ctx)
+
+	if !dmRec.stopped {
+		t.Fatal("ParseLiveStream 报错后应停止弹幕录制器")
+	}
+	gotVideo, err := os.ReadFile(videoFile)
+	if err != nil {
+		t.Fatalf("有内容的视频文件不应被删除: %v", err)
+	}
+	if string(gotVideo) != string(videoPayload) {
+		t.Fatalf("视频文件内容被意外改动: 得到 %q, 期望 %q", gotVideo, videoPayload)
+	}
+	gotAss, err := os.ReadFile(assFile)
+	if err != nil {
+		t.Fatalf("存在非空视频文件时，对应弹幕文件不应被误删: %v", err)
+	}
+	if string(gotAss) != string(assPayload) {
+		t.Fatalf("弹幕文件内容被意外改动: 得到 %q, 期望 %q", gotAss, assPayload)
+	}
+}
+
+func TestTryRecordNormalFinish_RemovesEmptyVideoAndKeepsNonEmptyFiles(t *testing.T) {
+	t.Run("正常结束保留非空视频与弹幕", func(t *testing.T) {
+		videoPayload := []byte("valid-recorded-video")
+		assPayload := []byte("[Script Info]\n")
+
+		r, dmRec, videoFile, assFile := setupTryRecordCleanupTest(t, func(ctx context.Context, streamInfo *live.StreamUrlInfo, l live.Live, file string) error {
+			if err := os.WriteFile(file, videoPayload, 0o644); err != nil {
+				t.Fatalf("写入视频文件失败: %v", err)
+			}
+			if err := os.WriteFile(replaceFileExt(file, ".ass"), assPayload, 0o644); err != nil {
+				t.Fatalf("写入弹幕文件失败: %v", err)
+			}
+			return nil
+		})
+
+		inst := &instance.Instance{Cache: r.cache}
+		ctx := context.WithValue(context.Background(), instance.Key, inst)
+		r.tryRecord(ctx)
+
+		if !dmRec.stopped {
+			t.Fatal("正常录制结束后应停止弹幕录制器")
+		}
+		if _, err := os.Stat(videoFile); err != nil {
+			t.Fatalf("正常录制的非空视频文件应保留: %v", err)
+		}
+		if _, err := os.Stat(assFile); err != nil {
+			t.Fatalf("正常录制的弹幕文件应保留: %v", err)
+		}
+		if len(r.recordedFiles) != 2 {
+			t.Fatalf("期望累积视频与弹幕共 2 个文件，实际 %+v", r.recordedFiles)
+		}
+	})
+
+	t.Run("正常结束仍清理 0 字节视频文件", func(t *testing.T) {
+		r, _, videoFile, _ := setupTryRecordCleanupTest(t, func(ctx context.Context, streamInfo *live.StreamUrlInfo, l live.Live, file string) error {
+			return os.WriteFile(file, nil, 0o644)
+		})
+
+		inst := &instance.Instance{Cache: r.cache}
+		ctx := context.WithValue(context.Background(), instance.Key, inst)
+		r.tryRecord(ctx)
+
+		if _, err := os.Stat(videoFile); !os.IsNotExist(err) {
+			t.Fatalf("正常结束产生的 0 字节视频文件应被清理，实际 err=%v", err)
+		}
+		if len(r.recordedFiles) != 0 {
+			t.Fatalf("0 字节视频文件不应被累积，实际 %+v", r.recordedFiles)
+		}
+	})
 }

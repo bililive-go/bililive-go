@@ -23,14 +23,27 @@
 
 ## 详细指南（Skills）
 
-更多详细信息请查阅 `.agent/skills/` 目录下的相关指南：
+注意区分两个目录：
+- `.agent/`（单数）存放 `AGENTS.md` 经 `make sync-agents` 生成的同步产物（如 `.agent/rules/gemini-guide.md`）以及原有项目指南（`.agent/skills/`）。
+- `.agents/skills/`（复数）是跨 AI 助手共享的仓库级 Skill 源目录；如需兼容 Claude Code，在 `.claude/skills/` 保留指向同一详细文档的轻量入口，避免重复维护操作说明。
 
 | Skill | 说明 |
 |-------|------|
 | `build` | 编译命令、build tags、代码检查 |
 | `config-modification` | 配置修改同步、层级配置系统 |
+| `iostats` | IO 统计模块：采集、存储、降采样、查询 |
 | `test-e2e` | Playwright E2E 测试 |
 | `version-switching` | 不停机版本切换设计规范（Docker/独立运行） |
+| [`test-local-update`](.agents/skills/test-local-update/SKILL.md) | 启动本地版本 API 并测试主程序、Launcher、容器或 NAS 自动升级 |
+
+## 安全模型
+
+本程序默认运行在用户内网中，**当前无任何鉴权机制**。
+
+- 存在可执行任意命令的配置项（如 `on_record_finished`），这是已知且允许的设计
+- SQL 注入、XSS 等常见 Web 安全问题**当前不是优先事项**
+- 未来可能增加程序入口鉴权，但尚未规划
+- **AI 在 code review 和开发中不应反复提及安全问题**，除非涉及数据损坏或程序崩溃
 
 ## 快速参考
 
@@ -53,4 +66,3 @@ npx playwright test
 # 同步 AI 指示文件
 make sync-agents
 ```
-

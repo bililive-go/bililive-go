@@ -257,3 +257,51 @@ func TestEvictLiveCacheRemovesFromExternalCacheEvenWhenInnerCacheDiffers(t *test
 	assert.False(t, externalCache.Has(wrapped), "即使 WrappedLive 内部 cache 为 nil，也应从外部传入的 cache 中清除")
 	assert.Equal(t, 0, externalCache.Len())
 }
+
+// TestWrappedLiveConcurrentCloseIsIdempotent 验证并发多次调用 WrappedLive.Close 不会触发 close(schedulerStop) panic。
+func TestWrappedLiveConcurrentCloseIsIdempotent(t *testing.T) {
+	base := &handoverMockLive{
+		rawURL: "https://live.bilibili.com/10004",
+		liveID: types.LiveID("live-close-10004"),
+		opts:   MustNewOptions(),
+		logger: livelogger.New(1024, nil),
+	}
+	wrapped := NewWrappedLive(context.Background(), base, simplecache.New[Live, *Info]())
+
+	const goroutines = 32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			assert.NotPanics(t, func() {
+				wrapped.Close()
+			})
+		}()
+	}
+	close(start)
+	wg.Wait()
+}
+
+// TestIsHandedOffFromTracksInitializationLineage 验证初始化交接血缘匹配不会误命中独立新实例。
+func TestIsHandedOffFromTracksInitializationLineage(t *testing.T) {
+	base := &handoverMockLive{
+		rawURL: "https://live.bilibili.com/10005",
+		liveID: types.LiveID("live-lineage-10005"),
+		opts:   MustNewOptions(),
+		logger: livelogger.New(1024, nil),
+	}
+	initWrapped := NewWrappedLive(context.Background(), base, nil)
+	defer initWrapped.Close()
+	handedOff := NewWrappedLiveFrom(context.Background(), base, nil, initWrapped)
+	defer handedOff.Close()
+	readded := NewWrappedLive(context.Background(), base, nil)
+	defer readded.Close()
+
+	assert.True(t, IsHandedOffFrom(initWrapped, initWrapped))
+	assert.True(t, IsHandedOffFrom(handedOff, initWrapped))
+	assert.False(t, IsHandedOffFrom(readded, initWrapped))
+	assert.False(t, IsHandedOffFrom(initWrapped, handedOff))
+}

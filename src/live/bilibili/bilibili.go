@@ -202,8 +202,64 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 		return nil, err
 	}
 
+	return l.parseStreamInfos(body, options)
+}
+
+// resolveStreamFormat 根据 B 站流协议名与格式名推导规范化的流格式。
+// 返回空字符串表示无法识别或不支持的格式（如 bilipc 等非标准协议流）。
+func resolveStreamFormat(protocolName, formatName string) string {
+	if protocolName == "http_hls" || formatName == "fmp4" {
+		return "hls"
+	}
+	if formatName == "flv" {
+		return "flv"
+	}
+	return ""
+}
+
+// isSupportedStreamURL 判断流地址是否为受支持的 http/https 协议且包含有效主机名。
+// 用于过滤 bilipc:// 等非标准协议，避免传入下载器后立即失败并残留 0 字节文件。
+func isSupportedStreamURL(u *url.URL) bool {
+	if u == nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseSupportedStreamURLs 拼装并解析 url_info 列表，仅保留受支持的 http/https 流地址。
+// 返回合法流地址列表以及被过滤/跳过的无效条目数量。
+func parseSupportedStreamURLs(baseURL string, urlInfos []gjson.Result) (urls []*url.URL, filteredCount int) {
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		return nil, len(urlInfos)
+	}
+	urls = make([]*url.URL, 0, len(urlInfos))
+	for _, urlInfo := range urlInfos {
+		host := strings.TrimSpace(urlInfo.Get("host").String())
+		extra := urlInfo.Get("extra").String()
+		if host == "" {
+			filteredCount++
+			continue
+		}
+		u, err := url.Parse(host + baseURL + extra)
+		if err != nil || !isSupportedStreamURL(u) {
+			filteredCount++
+			continue
+		}
+		urls = append(urls, u)
+	}
+	return urls, filteredCount
+}
+
+func (l *Live) parseStreamInfos(body []byte, options *live.Options) (infos []*live.StreamUrlInfo, err error) {
 	// 获取所有可用流
 	infos = make([]*live.StreamUrlInfo, 0)
+	skippedUnsupported := 0
 
 	// 解析所有stream、format、codec组合
 	gjson.GetBytes(body, "data.playurl_info.playurl.stream").ForEach(func(_, streamValue gjson.Result) bool {
@@ -224,12 +280,11 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 					return true // 继续下一个codec
 				}
 
-				// 确定格式类型
-				format := ""
-				if protocolName == "http_hls" || formatName == "fmp4" {
-					format = "hls"
-				} else if formatName == "flv" {
-					format = "flv"
+				// 确定格式类型，跳过无法识别格式的流（format 为空，通常为 bilipc 等非标准协议流）
+				format := resolveStreamFormat(protocolName, formatName)
+				if format == "" {
+					skippedUnsupported += len(urlInfos)
+					return true // 继续下一个codec
 				}
 
 				// 解析编码
@@ -241,24 +296,10 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 					codec = "h265"
 				}
 
-				// 构建URLs
-				urlStrings := make([]string, 0, len(urlInfos))
-				for _, urlInfo := range urlInfos {
-					host := urlInfo.Get("host").String()
-					extra := urlInfo.Get("extra").String()
-					if host != "" && baseURL != "" {
-						fullURL := host + baseURL + extra
-						urlStrings = append(urlStrings, fullURL)
-					}
-				}
-
-				if len(urlStrings) == 0 {
-					return true
-				}
-
-				// 生成URL
-				urls, err := utils.GenUrls(urlStrings...)
-				if err != nil {
+				// 构建并过滤受支持的 http/https URLs
+				urls, filtered := parseSupportedStreamURLs(baseURL, urlInfos)
+				skippedUnsupported += filtered
+				if len(urls) == 0 {
 					return true
 				}
 
@@ -300,36 +341,67 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 		return true // 继续下一个stream
 	})
 
-	// 如果没有获取到任何流，使用旧的单流逻辑作为fallback
-	if len(infos) == 0 {
-		l.GetLogger().Warn("主解析逻辑未获取到任何流，使用 fallback 逻辑")
-		urlStrings := make([]string, 0, 4)
-		addr := ""
-
+	// 如果没有获取到任何流，但响应中确实存在 stream 节点，尝试单流逻辑作为 fallback（例如响应缺失 accept_qn）。
+	// fallback 同样校验格式与 http/https 协议，防止已过滤的 bilipc 等非标准流重新漏出。
+	if len(infos) == 0 && gjson.GetBytes(body, "data.playurl_info.playurl.stream.#").Int() > 0 {
+		if logger := l.GetLogger(); logger != nil {
+			logger.Warn("主解析逻辑未获取到任何流，使用 fallback 逻辑")
+		}
 		if options.Quality == 0 && gjson.GetBytes(body, "data.playurl_info.playurl.stream.1.format.1.codec.#").Int() > 1 {
-			addr = "data.playurl_info.playurl.stream.1.format.1.codec.1" // hevc m3u8
-			l.GetLogger().Debug("fallback: 选择 HEVC M3U8 流")
-		} else {
-			addr = "data.playurl_info.playurl.stream.0.format.0.codec.0" // avc flv
-			l.GetLogger().Debug("fallback: 选择 AVC FLV 流")
+			if logger := l.GetLogger(); logger != nil {
+				logger.Debug("fallback: 尝试 HEVC M3U8 流")
+			}
+			infos = l.extractFallbackStreamInfos(
+				body,
+				"data.playurl_info.playurl.stream.1",
+				"data.playurl_info.playurl.stream.1.format.1",
+				"data.playurl_info.playurl.stream.1.format.1.codec.1",
+				options,
+			)
 		}
-
-		baseURL := gjson.GetBytes(body, addr+".base_url").String()
-		gjson.GetBytes(body, addr+".url_info").ForEach(func(_, value gjson.Result) bool {
-			hosts := gjson.Get(value.String(), "host").String()
-			queries := gjson.Get(value.String(), "extra").String()
-			urlStrings = append(urlStrings, hosts+baseURL+queries)
-			return true
-		})
-
-		urls, err := utils.GenUrls(urlStrings...)
-		if err != nil {
-			return nil, err
+		if len(infos) == 0 {
+			if logger := l.GetLogger(); logger != nil {
+				logger.Debug("fallback: 尝试 AVC FLV 流")
+			}
+			infos = l.extractFallbackStreamInfos(
+				body,
+				"data.playurl_info.playurl.stream.0",
+				"data.playurl_info.playurl.stream.0.format.0",
+				"data.playurl_info.playurl.stream.0.format.0.codec.0",
+				options,
+			)
 		}
-		infos = utils.GenUrlInfos(urls, l.getHeadersForDownloader(options))
 	}
 
-	return
+	if len(infos) == 0 {
+		if skippedUnsupported > 0 {
+			return nil, fmt.Errorf("未找到受支持的哔哩哔哩 HTTP/HTTPS 直播流（已过滤 %d 个不支持格式或协议的候选）", skippedUnsupported)
+		}
+		return nil, fmt.Errorf("未获取到可用的哔哩哔哩直播流")
+	}
+
+	return infos, nil
+}
+
+// extractFallbackStreamInfos 从指定节点提取受支持的单流 fallback 列表。
+func (l *Live) extractFallbackStreamInfos(body []byte, streamPath, formatPath, codecPath string, options *live.Options) []*live.StreamUrlInfo {
+	protocolName := gjson.GetBytes(body, streamPath+".protocol_name").String()
+	formatName := gjson.GetBytes(body, formatPath+".format_name").String()
+	fallbackFormat := resolveStreamFormat(protocolName, formatName)
+	if fallbackFormat == "" {
+		return nil
+	}
+	baseURL := gjson.GetBytes(body, codecPath+".base_url").String()
+	urlInfos := gjson.GetBytes(body, codecPath+".url_info").Array()
+	urls, _ := parseSupportedStreamURLs(baseURL, urlInfos)
+	if len(urls) == 0 {
+		return nil
+	}
+	infos := utils.GenUrlInfos(urls, l.getHeadersForDownloader(options))
+	for _, info := range infos {
+		info.Format = fallbackFormat
+	}
+	return infos
 }
 
 // getQualityName 根据清晰度代码返回清晰度名称

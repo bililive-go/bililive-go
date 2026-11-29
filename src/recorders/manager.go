@@ -84,12 +84,14 @@ var (
 )
 
 type manager struct {
-	lock         sync.RWMutex
-	savers       map[types.LiveID]Recorder
-	statusTicker *time.Ticker
-	statusStopCh chan struct{}
-	statusWg     sync.WaitGroup // 用于等待广播 goroutine 退出
-	notifyWg     sync.WaitGroup // 跟踪异步通知 goroutine（sendAccumulatedSummary），关闭时等待
+	lock              sync.RWMutex
+	savers            map[types.LiveID]Recorder
+	statusTicker      *time.Ticker
+	statusStopCh      chan struct{}
+	statusStopOnce    sync.Once
+	statusWg          sync.WaitGroup // 用于等待广播 goroutine 退出
+	notifyWg          sync.WaitGroup // 跟踪异步通知 goroutine（sendAccumulatedSummary），关闭时等待
+	blocksMainProcess bool
 	// restartingCount 追踪正在执行 CloseForRestart 的旧 recorder 数量。
 	// RestartRecorder 在释放锁后才执行 oldRecorder.CloseForRestart()，
 	// 此期间 map 中只有新 recorder，但旧 recorder 仍在收尾运行。
@@ -97,6 +99,21 @@ type manager struct {
 	// 会误判为"无活跃录制"导致优雅更新被提前触发。
 	// 通过 restartingCount 将收尾中的旧 recorder 也计入活跃数量。
 	restartingCount atomic.Int32
+}
+
+func shouldBlockMainProcess(cfg *configs.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if cfg.RPC.Enable {
+		return true
+	}
+	for _, room := range cfg.LiveRooms {
+		if room.IsListening {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
@@ -144,9 +161,14 @@ func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
 
 func (m *manager) Start(ctx context.Context) error {
 	inst := instance.GetInstance(ctx)
-	if cfg := configs.GetCurrentConfig(); (cfg != nil && cfg.RPC.Enable) || inst.Lives.Len() > 0 {
+	m.lock.Lock()
+	// manager 在直播间初始化前启动，因此先依据配置判断是否存在监听任务，
+	// 不能使用此时仍为空的 Lives。若后续所有监听房间均初始化失败，会由启动流程主动关闭释放。
+	if shouldBlockMainProcess(configs.GetCurrentConfig()) && !m.blocksMainProcess {
+		m.blocksMainProcess = true
 		inst.WaitGroup.Add(1)
 	}
+	m.lock.Unlock()
 	m.registryListener(ctx, inst.EventDispatcher.(events.Dispatcher))
 
 	// 启动定期广播录制器状态的 goroutine
@@ -156,15 +178,17 @@ func (m *manager) Start(ctx context.Context) error {
 }
 
 func (m *manager) Close(ctx context.Context) {
-	// 停止状态广播器
-	if m.statusTicker != nil {
-		m.statusTicker.Stop()
-	}
-	if m.statusStopCh != nil {
-		close(m.statusStopCh)
-		// 等待广播 goroutine 退出
-		m.statusWg.Wait()
-	}
+	// 停止状态广播器（使用 sync.Once 保证重复关闭安全）
+	m.statusStopOnce.Do(func() {
+		if m.statusTicker != nil {
+			m.statusTicker.Stop()
+		}
+		if m.statusStopCh != nil {
+			close(m.statusStopCh)
+			// 等待广播 goroutine 退出
+			m.statusWg.Wait()
+		}
+	})
 
 	m.lock.Lock()
 	defer m.lock.Unlock()
@@ -172,8 +196,10 @@ func (m *manager) Close(ctx context.Context) {
 		recorder.Close()
 		delete(m.savers, id)
 	}
-	inst := instance.GetInstance(ctx)
-	inst.WaitGroup.Done()
+	if m.blocksMainProcess {
+		m.blocksMainProcess = false
+		instance.GetInstance(ctx).WaitGroup.Done()
+	}
 }
 
 // WaitForNotifications 等待所有异步通知 goroutine 完成
