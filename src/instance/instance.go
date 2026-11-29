@@ -5,14 +5,15 @@ import (
 	"sync"
 
 	"github.com/bililive-go/bililive-go/src/interfaces"
-	"github.com/bluele/gcache"
+	"github.com/bililive-go/bililive-go/src/live"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 )
 
 type Instance struct {
 	Ctx              context.Context // 应用级 context，不随 HTTP 请求结束而取消
 	WaitGroup        sync.WaitGroup
 	Lives            LiveMap
-	Cache            gcache.Cache
+	Cache            simplecache.Cache[live.Live, *live.Info]
 	Server           interfaces.Module
 	EventDispatcher  interfaces.Module
 	ListenerManager  interfaces.Module
