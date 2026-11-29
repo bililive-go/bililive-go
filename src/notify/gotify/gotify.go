@@ -27,6 +27,12 @@ type GotifyMessage struct {
 	Priority int    `json:"priority"`
 }
 
+// ValidateServerURL 校验 Gotify 服务器地址格式（仅允许 http/https 且必须包含主机名）
+func ValidateServerURL(serverURL string) error {
+	_, err := buildMessageURL(serverURL)
+	return err
+}
+
 // buildMessageURL 校验并构造 Gotify /message 请求地址
 func buildMessageURL(serverURL string) (string, error) {
 	trimmed := strings.TrimSpace(serverURL)

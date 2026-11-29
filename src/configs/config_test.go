@@ -453,6 +453,24 @@ notify:
 	assert.Equal(t, "", cfg.Notify.Gotify.ServerURL)
 	assert.Equal(t, "", cfg.Notify.Gotify.Token)
 	assert.Equal(t, 5, cfg.Notify.Gotify.Priority)
+
+	// 配置文件包含 gotify 段但省略 priority 字段时，也应保持默认值 5
+	partialGotifyYaml := `
+rpc:
+  enable: true
+  bind: :8080
+interval: 30
+out_put_path: ./
+notify:
+  gotify:
+    enable: true
+    serverURL: "https://gotify.example.com"
+    token: "app-token"
+`
+	partialCfg, err := NewConfigWithBytes([]byte(partialGotifyYaml))
+	assert.NoError(t, err)
+	assert.True(t, partialCfg.Notify.Gotify.Enable)
+	assert.Equal(t, 5, partialCfg.Notify.Gotify.Priority)
 }
 
 func TestGotifyConfig_DefaultValuesAndJSON(t *testing.T) {

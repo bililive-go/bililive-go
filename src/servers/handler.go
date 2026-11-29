@@ -35,6 +35,7 @@ import (
 	soop "github.com/bililive-go/bililive-go/src/live/sooplive"
 	"github.com/bililive-go/bililive-go/src/livestate"
 	applog "github.com/bililive-go/bililive-go/src/log"
+	"github.com/bililive-go/bililive-go/src/notify/gotify"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	"github.com/bililive-go/bililive-go/src/pkg/memstats"
 	"github.com/bililive-go/bililive-go/src/pkg/metadata"
@@ -1782,6 +1783,9 @@ func (m *mockLiveForPreview) UpdateLiveOptionsbyConfig(ctx context.Context, room
 }
 func (m *mockLiveForPreview) GetLogger() *livelogger.LiveLogger { return nil }
 
+// errInvalidConfigParam 标识配置更新接口中的客户端参数校验错误（应返回 400）
+var errInvalidConfigParam = errors.New("invalid config parameter")
+
 // updateConfig 更新配置（支持部分更新）
 func updateConfig(writer http.ResponseWriter, r *http.Request) {
 	b, err := io.ReadAll(r.Body)
@@ -1812,8 +1816,12 @@ func updateConfig(writer http.ResponseWriter, r *http.Request) {
 	}, 3, 10*time.Millisecond)
 
 	if err != nil {
-		writeJsonWithStatusCode(writer, http.StatusInternalServerError, commonResp{
-			ErrNo:  http.StatusInternalServerError,
+		statusCode := http.StatusInternalServerError
+		if errors.Is(err, errInvalidConfigParam) {
+			statusCode = http.StatusBadRequest
+		}
+		writeJsonWithStatusCode(writer, statusCode, commonResp{
+			ErrNo:  statusCode,
 			ErrMsg: "更新配置失败: " + err.Error(),
 		})
 		return
@@ -2130,15 +2138,32 @@ func applyConfigUpdates(c *configs.Config, updates map[string]interface{}) error
 				c.Notify.Gotify.Enable = enable
 			}
 			if serverURL, ok := gotifyCfg["serverURL"].(string); ok {
-				c.Notify.Gotify.ServerURL = serverURL
+				c.Notify.Gotify.ServerURL = strings.TrimSpace(serverURL)
 			}
 			if token, ok := gotifyCfg["token"].(string); ok {
-				c.Notify.Gotify.Token = token
+				c.Notify.Gotify.Token = strings.TrimSpace(token)
 			}
-			if priority, ok := gotifyCfg["priority"].(float64); ok {
+			if rawPriority, exists := gotifyCfg["priority"]; exists && rawPriority != nil {
+				priority, ok := rawPriority.(float64)
+				if !ok {
+					return fmt.Errorf("%w: Gotify 消息优先级必须为 0-10 之间的整数", errInvalidConfigParam)
+				}
 				p := int(priority)
-				if float64(p) == priority && p >= 0 && p <= 10 {
-					c.Notify.Gotify.Priority = p
+				if float64(p) != priority || p < 0 || p > 10 {
+					return fmt.Errorf("%w: Gotify 消息优先级必须为 0-10 之间的整数", errInvalidConfigParam)
+				}
+				c.Notify.Gotify.Priority = p
+			}
+			if c.Notify.Gotify.Enable {
+				if err := gotify.ValidateServerURL(c.Notify.Gotify.ServerURL); err != nil {
+					return fmt.Errorf("%w: Gotify 服务器地址无效: %v", errInvalidConfigParam, err)
+				}
+				if c.Notify.Gotify.Token == "" {
+					return fmt.Errorf("%w: 启用 Gotify 通知时，应用 Token 不能为空", errInvalidConfigParam)
+				}
+			} else if c.Notify.Gotify.ServerURL != "" {
+				if err := gotify.ValidateServerURL(c.Notify.Gotify.ServerURL); err != nil {
+					return fmt.Errorf("%w: Gotify 服务器地址无效: %v", errInvalidConfigParam, err)
 				}
 			}
 		}
