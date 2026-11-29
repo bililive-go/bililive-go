@@ -16,7 +16,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"text/template"
 	"time"
 
@@ -2754,18 +2753,8 @@ func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[st
 	return nil
 }
 
-type roomLiveOptionsLockEntry struct {
-	mu   sync.Mutex
-	refs int
-}
-
-// roomLiveOptionsLocks 只串行化同一房间的运行态应用。WrappedLive 的更新可能等待平台
-// 限流并执行网络请求；不同房间不能因此共用一把全局锁而互相阻塞。
-var roomLiveOptionsLocks = struct {
-	sync.Mutex
-	entries map[string]*roomLiveOptionsLockEntry
-}{entries: make(map[string]*roomLiveOptionsLockEntry)}
-
+// roomLiveOptionsLockKeys 构造房间互斥锁的别名键集合。不同房间不共用一把全局锁，
+// 而同一房间的添加、删除、配置热更新与别名冲突清理通过 instance.LockRoomKeys 串行化。
 func roomLiveOptionsLockKeys(room *configs.LiveRoom, originalURL string) []string {
 	keys := make([]string, 0, 4)
 	seen := make(map[string]struct{}, 4)
@@ -2793,40 +2782,7 @@ func roomLiveOptionsLockKeys(room *configs.LiveRoom, originalURL string) []strin
 }
 
 func lockRoomLiveOptions(room *configs.LiveRoom, originalURL string) func() {
-	keys := roomLiveOptionsLockKeys(room, originalURL)
-	roomLiveOptionsLocks.Lock()
-	var entry *roomLiveOptionsLockEntry
-	for _, key := range keys {
-		if current := roomLiveOptionsLocks.entries[key]; current != nil {
-			entry = current
-			break
-		}
-	}
-	if entry == nil {
-		entry = &roomLiveOptionsLockEntry{}
-	}
-	for _, key := range keys {
-		if current := roomLiveOptionsLocks.entries[key]; current == nil || current == entry {
-			roomLiveOptionsLocks.entries[key] = entry
-		}
-	}
-	entry.refs++
-	roomLiveOptionsLocks.Unlock()
-
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
-		roomLiveOptionsLocks.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			for key, current := range roomLiveOptionsLocks.entries {
-				if current == entry {
-					delete(roomLiveOptionsLocks.entries, key)
-				}
-			}
-		}
-		roomLiveOptionsLocks.Unlock()
-	}
+	return instance.LockRoomKeys(roomLiveOptionsLockKeys(room, originalURL)...)
 }
 
 func latestRoomForLiveOptions(room *configs.LiveRoom, originalURL string) (configs.LiveRoom, bool) {

@@ -187,8 +187,8 @@ var (
 func main() {
 	// 程序退出时刷新 Sentry 事件队列
 	defer bilisentryPkg.Flush(2 * time.Second)
-	// 捕获主 goroutine 的 panic
-	defer bilisentryPkg.Recover()
+	// 捕获主 goroutine 的 panic（主入口退出保留 fatal 级别上报）
+	defer bilisentryPkg.RecoverMain()
 
 	// 如果提供了 --sync-built-in-tools-to-path，则进行同步（下载容器内置工具并清理其他版本/其他工具）后退出
 	if flag.SyncBuiltInToolsToPath != nil && *flag.SyncBuiltInToolsToPath != "" {

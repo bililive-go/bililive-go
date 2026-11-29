@@ -68,6 +68,9 @@ func TestBeforeSendHookMarksRecoveredPanicHandled(t *testing.T) {
 	unhandled := false
 	event := &sentrysdk.Event{
 		Level: sentrysdk.LevelFatal,
+		Tags: map[string]string{
+			panicScopeTag: panicScopeBackground,
+		},
 		Exception: []sentrysdk.Exception{{
 			Mechanism: &sentrysdk.Mechanism{Type: "generic", Handled: &unhandled},
 		}},
@@ -75,13 +78,44 @@ func TestBeforeSendHookMarksRecoveredPanicHandled(t *testing.T) {
 
 	result := beforeSendHook(event, &sentrysdk.EventHint{RecoveredException: "panic"})
 	if result.Level != sentrysdk.LevelError {
-		t.Errorf("已恢复 panic 应标记为 error，实际 %q", result.Level)
+		t.Errorf("后台 goroutine 已恢复 panic 应标记为 error，实际 %q", result.Level)
 	}
 	if result.Tags["panic_handled"] != "true" {
 		t.Errorf("缺少 panic_handled tag: %#v", result.Tags)
 	}
 	if result.Exception[0].Mechanism.Handled == nil || !*result.Exception[0].Mechanism.Handled {
-		t.Error("已恢复 panic 的 mechanism 应标记为 handled")
+		t.Error("后台 goroutine 已恢复 panic 的 mechanism 应标记为 handled")
+	}
+}
+
+func TestBeforeSendHookPreservesFatalForMainOrUnmarkedPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tags map[string]string
+	}{
+		{name: "main goroutine panic", tags: map[string]string{panicScopeTag: panicScopeMain}},
+		{name: "unmarked panic", tags: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unhandled := false
+			event := &sentrysdk.Event{
+				Level: sentrysdk.LevelFatal,
+				Tags:  tc.tags,
+				Exception: []sentrysdk.Exception{{
+					Mechanism: &sentrysdk.Mechanism{Type: "generic", Handled: &unhandled},
+				}},
+			}
+			result := beforeSendHook(event, &sentrysdk.EventHint{RecoveredException: "fatal panic"})
+			if result.Level != sentrysdk.LevelFatal {
+				t.Errorf("主入口或未标记 panic 应保留 fatal，实际 %q", result.Level)
+			}
+			if result.Tags["panic_handled"] != "" {
+				t.Errorf("不应设置 panic_handled tag: %#v", result.Tags)
+			}
+			if result.Exception[0].Mechanism.Handled == nil || *result.Exception[0].Mechanism.Handled {
+				t.Error("主入口或未标记 panic 不应标记为 handled")
+			}
+		})
 	}
 }
 

@@ -97,7 +97,15 @@ func Flush(timeout time.Duration) {
 	sentry.Flush(timeout)
 }
 
-// RecoverWithContext 用于 goroutine 的 panic 恢复
+const (
+	// panicScopeTag 标识 panic 恢复来源，仅对后台 goroutine 包装器恢复的事件降级为 handled/error，
+	// 保留主 goroutine 崩溃退出的 fatal/unhandled 级别。
+	panicScopeTag        = "panic_scope"
+	panicScopeBackground = "background"
+	panicScopeMain       = "main"
+)
+
+// RecoverWithContext 用于后台 goroutine 的 panic 恢复（带 context 版本）
 // 应在 goroutine 开始时使用 defer 调用
 // 注意：必须先调用 recover()，再检查 Sentry 状态，否则 panic 不会被捕获
 func RecoverWithContext(ctx context.Context) {
@@ -114,14 +122,17 @@ func RecoverWithContext(ctx context.Context) {
 			hub = sentry.CurrentHub()
 		}
 		if hub != nil {
-			hub.RecoverWithContext(ctx, err)
+			hub.WithScope(func(scope *sentry.Scope) {
+				scope.SetTag(panicScopeTag, panicScopeBackground)
+				hub.RecoverWithContext(ctx, err)
+			})
 		}
 	}
 	// 不重新 panic；本地日志已经保留脱敏后的错误信息。
 }
 
-// Recover 用于 goroutine 的 panic 恢复（无 context 版本）
-// 应在 goroutine 开始时使用 defer 调用
+// Recover 用于后台 goroutine 的 panic 恢复（无 context 版本）
+// 应在后台 goroutine 开始时使用 defer 调用；恢复后进程仍继续服务，事件按 error/handled 上报。
 // 注意：必须先调用 recover()，再检查 Sentry 状态，否则 panic 不会被捕获
 func Recover() {
 	err := recover()
@@ -134,10 +145,34 @@ func Recover() {
 	if IsInitialized() {
 		hub := sentry.CurrentHub()
 		if hub != nil {
-			hub.Recover(err)
+			hub.WithScope(func(scope *sentry.Scope) {
+				scope.SetTag(panicScopeTag, panicScopeBackground)
+				hub.Recover(err)
+			})
 		}
 	}
 	// 不重新 panic；本地日志已经保留脱敏后的错误信息。
+}
+
+// RecoverMain 用于主 goroutine（main 入口）的 panic 恢复。
+// 从 main 的 defer 返回后进程即退出，因此保留 Sentry 的 fatal/unhandled 严重级别，
+// 仅记录脱敏后的本地日志并上报崩溃事件。
+func RecoverMain() {
+	err := recover()
+	if err == nil {
+		return
+	}
+	logRecoveredPanic(err)
+
+	if IsInitialized() {
+		hub := sentry.CurrentHub()
+		if hub != nil {
+			hub.WithScope(func(scope *sentry.Scope) {
+				scope.SetTag(panicScopeTag, panicScopeMain)
+				hub.Recover(err)
+			})
+		}
+	}
 }
 
 func logRecoveredPanic(value interface{}) {
@@ -247,9 +282,10 @@ func beforeSendHook(event *sentry.Event, hint *sentry.EventHint) *sentry.Event {
 		event.Request = sanitizeRequest(event.Request)
 	}
 
-	// sentry-go 默认把 Recover 捕获的 panic 标记为 fatal/unhandled，但这些包装器
-	// 已经阻止 panic 逃出 goroutine，应按已处理错误上报，避免误报整个进程崩溃。
-	if hint != nil && hint.RecoveredException != nil {
+	// sentry-go 默认把 Recover 捕获的 panic 标记为 fatal/unhandled。
+	// 仅当明确来自后台 goroutine 恢复包装器（panic_scope=background）时，进程仍继续提供服务，
+	// 降级为 error/handled；主 goroutine 退出（panic_scope=main）或未标记的异常保持 fatal/unhandled。
+	if hint != nil && hint.RecoveredException != nil && event.Tags[panicScopeTag] == panicScopeBackground {
 		event.Level = sentry.LevelError
 		if event.Tags == nil {
 			event.Tags = make(map[string]string)

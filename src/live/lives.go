@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bililive-go/bililive-go/src/configs"
@@ -379,6 +380,7 @@ type WrappedLive struct {
 	schedulerOnce       sync.Once     // 确保调度器只启动一次
 	schedulerStarted    bool          // 调度器是否已启动
 	closeOnce           sync.Once     // 确保 Close 并发幂等，防止重复关闭 schedulerStop panic
+	closed              atomic.Bool   // 标记该包装器是否已关闭，避免对已关闭对象启动新监听
 	schedulerStop       chan struct{} // 停止调度器的信号
 	schedulerCtx        context.Context
 	schedulerCancel     context.CancelFunc
@@ -553,6 +555,7 @@ func (w *WrappedLive) UpdateCachedAvailableStreams(streams []*AvailableStreamInf
 // Close 停止请求调度器，释放相关资源（并发幂等）
 func (w *WrappedLive) Close() {
 	w.closeOnce.Do(func() {
+		w.closed.Store(true)
 		if w.schedulerCancel != nil {
 			w.schedulerCancel()
 		}
@@ -560,6 +563,11 @@ func (w *WrappedLive) Close() {
 			close(w.schedulerStop)
 		}
 	})
+}
+
+// IsClosed 返回该 WrappedLive 是否已经关闭。
+func (w *WrappedLive) IsClosed() bool {
+	return w.closed.Load()
 }
 
 // GetRoomID 返回底层 Live 已解析的数字房间号（如有）。

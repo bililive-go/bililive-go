@@ -53,7 +53,7 @@ func TestManagerAddAndRemoveListener(t *testing.T) {
 	}
 	defer func() { newListener = backup }()
 	l := livemock.NewMockLive(ctrl)
-	l.EXPECT().GetLiveId().Return(types.LiveID("test")).Times(2)
+	l.EXPECT().GetLiveId().Return(types.LiveID("test")).AnyTimes()
 	assert.NoError(t, m.AddListener(context.Background(), l))
 	assert.Equal(t, ErrListenerExist, m.AddListener(context.Background(), l))
 	ln, err := m.GetListener(context.Background(), "test")
@@ -253,6 +253,58 @@ func TestInitializingFinishedKeepsLiveWhenNewListenerStartFails(t *testing.T) {
 	assert.False(t, m.HasListener(ctx, oldID))
 	assert.False(t, m.HasListener(ctx, newID))
 	got.Close()
+}
+
+// TestAddListenerSwitchesToHandedOffLiveAndRejectsClosedStaleLive 验证：
+// 1. 并发 start 持有旧 initializingLive 时，若 LiveMap 已交接为新 WrappedLive，AddListener 自动切换到新对象；
+// 2. 若旧 initializingLive 已关闭且 LiveMap 中已无对应交接对象（已删除），拒绝启动僵尸 listener。
+func TestAddListenerSwitchesToHandedOffLiveAndRejectsClosedStaleLive(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	initBase := livemock.NewMockLive(ctrl)
+	initBase.EXPECT().GetLiveId().Return(types.LiveID("stale-init")).AnyTimes()
+	initBase.EXPECT().GetRawUrl().Return("https://example.com/stale").AnyTimes()
+
+	realBase := livemock.NewMockLive(ctrl)
+	realBase.EXPECT().GetLiveId().Return(types.LiveID("handed-real")).AnyTimes()
+	realBase.EXPECT().GetRawUrl().Return("https://example.com/stale").AnyTimes()
+
+	cache := simplecache.New[live.Live, *live.Info]()
+	initWrapped := live.NewWrappedLive(context.Background(), initBase, cache)
+	handedOffWrapped := live.NewWrappedLiveFrom(context.Background(), realBase, cache, initWrapped)
+	defer handedOffWrapped.Close()
+	// 模拟初始化回调已完成交接并关闭旧对象
+	initWrapped.Close()
+
+	inst := &instance.Instance{Cache: cache}
+	inst.Lives.Set("handed-real", handedOffWrapped)
+	ctx := context.WithValue(context.Background(), instance.Key, inst)
+	m := NewManager(ctx).(*manager)
+
+	var listenedLive live.Live
+	lnMock := NewMockListener(ctrl)
+	lnMock.EXPECT().Start().Return(nil)
+	lnMock.EXPECT().Close()
+	backup := newListener
+	newListener = func(_ context.Context, l live.Live) Listener {
+		listenedLive = l
+		return lnMock
+	}
+	t.Cleanup(func() { newListener = backup })
+
+	// 场景 1：传入已关闭的旧 initializingLive，自动切换到交接后的 handedOffWrapped
+	require.NoError(t, m.AddListener(ctx, initWrapped))
+	assert.Same(t, handedOffWrapped, listenedLive, "应自动切换到交接后的新 Live 启动监听")
+	assert.True(t, m.HasListener(ctx, "handed-real"))
+	assert.False(t, m.HasListener(ctx, "stale-init"))
+	require.NoError(t, m.RemoveListener(ctx, "handed-real"))
+
+	// 场景 2：房间已从 LiveMap 删除且旧对象已关闭，拒绝启动僵尸 listener
+	inst.Lives.Delete("handed-real")
+	err := m.AddListener(ctx, initWrapped)
+	assert.ErrorIs(t, err, ErrInitializingResultExpired, "已关闭且无交接对象的旧 Live 不得启动监听")
+	assert.False(t, m.HasListener(ctx, "stale-init"))
 }
 
 func TestReplaceListenerRejectsExpiredInitializingResult(t *testing.T) {

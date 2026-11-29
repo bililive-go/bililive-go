@@ -109,13 +109,22 @@ func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
 			logger.WithField("conflict_live_id", newLiveID).Warn("别名直播间初始化解析到已存在的 LiveID，移除重复房间")
 			live.EvictLiveCache(inst.Cache, wrappedLive)
 			wrappedLive.Close()
+			// 与 addLiveImpl / removeLiveImpl 共用同 URL 房间锁，防止冲突清理与并发重新添加同 URL 交错，
+			// 避免误删并发重新添加的新房间配置。
+			unlock := instance.LockRoomKeys("url:"+rawURL, "id:"+string(oldLiveID))
+			// 拿锁后二次确认 oldLiveID 仍指向本次 initializingLive，若已被并发删除/重加则不动配置。
+			stillCurrent := false
+			if current, ok := inst.Lives.Get(oldLiveID); ok && current == initializingLive {
+				stillCurrent = true
+			}
 			m.discardInitializingLive(ctx, inst, oldLiveID, initializingLive)
-			// 仅当占用 newLiveID 的已有房间与当前别名 URL 不同时移除当前重复别名配置，避免误删主房间。
-			if existingLive == nil || existingLive.GetRawUrl() != rawURL {
+			// 仅当本次 initializingLive 仍有效且占用 newLiveID 的已有房间与当前别名 URL 不同时才移除重复别名配置。
+			if stillCurrent && (existingLive == nil || existingLive.GetRawUrl() != rawURL) {
 				if _, err := configs.RemoveLiveRoomByUrl(rawURL); err != nil {
 					logger.WithError(err).Debug("移除重复别名房间配置失败")
 				}
 			}
+			unlock()
 			return
 		}
 
@@ -230,6 +239,30 @@ func (m *manager) Close(ctx context.Context) {
 func (m *manager) AddListener(ctx context.Context, l live.Live) error {
 	m.lock.Lock()
 	defer m.lock.Unlock()
+
+	// 若调用方（如并发的 parseLiveAction("start")）持有的是刚完成初始化交接并已关闭的旧对象，
+	// 在同步范围内检查 LiveMap 并自动切换到交接后的最新对象；若旧对象已关闭且无交接对象则拒绝启动，
+	// 避免给调度器已取消的旧对象挂载永久卡死的 listener。
+	if inst := instance.GetInstance(ctx); inst != nil {
+		if current, ok := inst.Lives.Get(l.GetLiveId()); ok && live.IsHandedOffFrom(current, l) {
+			l = current
+		} else if !ok || current != l {
+			var handedOff live.Live
+			inst.Lives.Range(func(_ types.LiveID, candidate live.Live) bool {
+				if live.IsHandedOffFrom(candidate, l) {
+					handedOff = candidate
+					return false
+				}
+				return true
+			})
+			if handedOff != nil {
+				l = handedOff
+			}
+		}
+	}
+	if closedChecker, ok := l.(interface{ IsClosed() bool }); ok && closedChecker.IsClosed() {
+		return ErrInitializingResultExpired
+	}
 
 	liveID := l.GetLiveId()
 	if _, ok := m.savers[liveID]; ok {
