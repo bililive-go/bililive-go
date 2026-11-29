@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,6 +47,7 @@ func (b *builder) Build(cfg map[string]string, logger *livelogger.LiveLogger) (p
 		timeoutInUs: cfg["timeout_in_us"],
 		audioOnly:   audioOnly,
 		useFlvProxy: useFlvProxy,
+		reconnect:   cfg["ffmpeg_reconnect"] == "true",
 		logger:      logger,
 	}, nil
 }
@@ -59,6 +61,7 @@ type Parser struct {
 	timeoutInUs string
 	audioOnly   bool
 	useFlvProxy bool // 是否使用 FLV 代理分段
+	reconnect   bool // 是否为 FFmpeg 直连的 http/https 输入启用 -reconnect（FLV 流的重连由探测代理负责，不走这里）
 
 	statusReq  chan struct{}
 	statusResp chan map[string]interface{}
@@ -227,32 +230,16 @@ func (p *Parser) ParseLiveStream(ctx context.Context, streamUrlInfo *live.Stream
 		}
 	}
 
-	args := []string{
-		"-nostats",
-		"-progress", "-",
-		"-y",
-	}
-
-	// 为了测试方便，本地地址不需要限速
-	// 使用代理时，FFmpeg 连接的是本地地址，不需要限速
-	if url.Hostname() != "localhost" && !useProxy {
-		args = append(args, "-re")
-	}
-
-	// 使用代理时，不需要设置 User-Agent 和 Referer（代理会处理）
-	if useProxy {
-		args = append(args,
-			"-rw_timeout", p.timeoutInUs,
-			"-i", inputURL,
-		)
-	} else {
-		args = append(args,
-			"-user_agent", ffUserAgent,
-			"-referer", referer,
-			"-rw_timeout", p.timeoutInUs,
-			"-i", inputURL,
-		)
-	}
+	args := buildInputArgs(inputArgs{
+		timeoutInUs: p.timeoutInUs,
+		inputURL:    inputURL,
+		headers:     headers,
+		userAgent:   ffUserAgent,
+		referer:     referer,
+		useProxy:    useProxy,
+		rateLimit:   url.Hostname() != "localhost" && !useProxy,
+		reconnect:   p.reconnect,
+	})
 
 	// 只录音频模式：添加 -vn 参数忽略视频流
 	if p.audioOnly {
@@ -262,26 +249,7 @@ func (p *Parser) ParseLiveStream(ctx context.Context, streamUrlInfo *live.Stream
 
 	args = append(args, "-c", "copy")
 
-	// 不使用代理时，添加额外的请求头
-	if !useProxy {
-		for k, v := range headers {
-			if k == "User-Agent" || k == "Referer" {
-				continue
-			}
-			args = append(args, "-headers", k+": "+v)
-		}
-	}
-
-	cfg := configs.GetCurrentConfig()
-	var maxFileSize int64
-	if cfg != nil {
-		maxFileSize = cfg.VideoSplitStrategies.MaxFileSize.Bytes()
-	}
-	if maxFileSize < 0 {
-		p.logger.Infof("Invalid MaxFileSize: %d", maxFileSize)
-	} else if maxFileSize > 0 {
-		args = append(args, "-fs", strconv.FormatInt(maxFileSize, 10))
-	}
+	args = append(args, p.videoSplitArgs(live)...)
 
 	args = append(args, file)
 
@@ -334,6 +302,110 @@ func (p *Parser) ParseLiveStream(ctx context.Context, streamUrlInfo *live.Stream
 		return err
 	}
 	return nil
+}
+
+// inputArgs 是 ParseLiveStream 组装"输入侧"参数（-i 及其之前的所有选项）所需的输入
+type inputArgs struct {
+	timeoutInUs string
+	inputURL    string
+	headers     map[string]string
+	userAgent   string
+	referer     string
+	useProxy    bool
+	rateLimit   bool
+	reconnect   bool // 是否为 http/https 输入启用 -reconnect 系列参数
+}
+
+// buildInputArgs 组装 FFmpeg 的输入侧参数。
+//
+// 关键约束：所有请求头相关选项必须出现在 -i 之前。FFmpeg 中位于输入文件之后的选项属于
+// "输出文件"，放在 -i 之后会被静默丢弃（实测：服务端只收到 -user_agent/-referer，收不到 Cookie），
+// 这会让斗鱼登录 cookie 等"带登录态取流"的能力形同不存在。
+func buildInputArgs(a inputArgs) []string {
+	args := []string{
+		"-nostats",
+		"-progress", "-",
+		"-y",
+	}
+
+	// 为了测试方便，本地地址不需要限速
+	// 使用代理时，FFmpeg 连接的是本地地址，不需要限速
+	if a.rateLimit {
+		args = append(args, "-re")
+	}
+
+	// 使用代理时，不需要设置 User-Agent 和 Referer（代理会处理）
+	if a.useProxy {
+		return append(args,
+			"-rw_timeout", a.timeoutInUs,
+			"-i", a.inputURL,
+		)
+	}
+	args = append(args,
+		"-user_agent", a.userAgent,
+		"-referer", a.referer,
+	)
+	if extraHeaders := buildExtraHeaders(a.headers); extraHeaders != "" {
+		args = append(args, "-headers", extraHeaders)
+	}
+	args = append(args, buildReconnectArgs(a.reconnect, a.inputURL)...)
+	return append(args,
+		"-rw_timeout", a.timeoutInUs,
+		"-i", a.inputURL,
+	)
+}
+
+// buildReconnectArgs 返回 http/https 输入的重连参数。
+//
+// 只用于 FFmpeg 直连上游的非 FLV 流。FLV 流的断线重连由探测代理完成（streamprobe.ReconnectConfig），
+// 录制器不会为它开启这里的开关：FFmpeg 8.x 的 FLV 解复用器在重连后遇到新的 FLV 文件头会把时间戳
+// 算坏，随后封装报错退出，结果仍然是另起一个文件。
+//
+// -reconnect 是 http 协议的私有选项，用于 rtmp/rtsp 等协议会报 "Option reconnect not found"，
+// 因此必须按 scheme 判断。-reconnect_streamed 对不可 seek 的直播流是必需的。
+// 刻意不加 -reconnect_at_eof：直播结束后会不断重连已关闭的流。
+func buildReconnectArgs(enabled bool, inputURL string) []string {
+	if !enabled {
+		return nil
+	}
+	u, err := url.Parse(inputURL)
+	if err != nil {
+		return nil
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil
+	}
+	return []string{
+		"-reconnect", "1",
+		"-reconnect_streamed", "1",
+		"-reconnect_delay_max", "5",
+	}
+}
+
+// buildExtraHeaders 把除 User-Agent/Referer 外的请求头合并成 ffmpeg `-headers` 需要的单个字符串
+// （各头之间用 \r\n 分隔，与浏览器/HTTP 报文一致）。
+// 必须合并而不是逐个传 `-headers`：ffmpeg 的 -headers 是"整体赋值"型选项，传两次就只剩最后一个，
+// 实测同时传 Cookie 与自定义头时 Cookie 会被覆盖掉。按 key 排序保证参数序列稳定、可测。
+func buildExtraHeaders(headers map[string]string) string {
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		if k == "User-Agent" || k == "Referer" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if headers[k] == "" {
+			continue
+		}
+		parts = append(parts, k+": "+headers[k])
+	}
+	return strings.Join(parts, "\r\n")
 }
 
 // isFlvStream 判断 URL 是否指向 FLV 流
@@ -430,4 +502,21 @@ func (p *Parser) HasFlvProxy() bool {
 	p.flvProxyMu.Lock()
 	defer p.flvProxyMu.Unlock()
 	return p.flvProxy != nil
+}
+
+func (p *Parser) videoSplitArgs(room live.Live) []string {
+	cfg := configs.GetCurrentConfig()
+	var maxFileSize int64
+	if cfg != nil {
+		maxFileSize = cfg.GetEffectiveConfigForRoom(room.GetRawUrl()).VideoSplitStrategies.MaxFileSize.Bytes()
+	}
+	if maxFileSize < 0 {
+		if p.logger != nil {
+			p.logger.Infof("Invalid MaxFileSize: %d", maxFileSize)
+		}
+	} else if maxFileSize > 0 {
+		return []string{"-fs", strconv.FormatInt(maxFileSize, 10)}
+	}
+
+	return nil
 }

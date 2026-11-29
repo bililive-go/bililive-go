@@ -12,7 +12,6 @@ import (
 	"github.com/bililive-go/bililive-go/src/instance"
 	"github.com/bililive-go/bililive-go/src/interfaces"
 	"github.com/bililive-go/bililive-go/src/listeners"
-	"github.com/bililive-go/bililive-go/src/live"
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
 	"github.com/bililive-go/bililive-go/src/recorders"
 )
@@ -61,11 +60,10 @@ func (c collector) Collect(ch chan<- prometheus.Metric) {
 		wg.Add(1)
 		bilisentry.Go(func() {
 			defer wg.Done()
-			obj, err := c.inst.Cache.Get(l)
-			if err != nil {
+			info, err := c.inst.Cache.Get(l)
+			if err != nil || info == nil {
 				return
 			}
-			info := obj.(*live.Info)
 			listening := c.inst.ListenerManager.(listeners.Manager).HasListener(context.Background(), id)
 			ch <- prometheus.MustNewConstMetric(
 				liveStatus, prometheus.GaugeValue, bool2float64(info.Status),

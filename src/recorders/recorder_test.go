@@ -8,7 +8,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bluele/gcache"
 	"github.com/sirupsen/logrus"
 	gomock "go.uber.org/mock/gomock"
 
@@ -19,9 +18,34 @@ import (
 	"github.com/bililive-go/bililive-go/src/notify"
 	"github.com/bililive-go/bililive-go/src/pipeline"
 	"github.com/bililive-go/bililive-go/src/pkg/events"
+	eventsmock "github.com/bililive-go/bililive-go/src/pkg/events/mock"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
+	"github.com/bililive-go/bililive-go/src/pkg/parser/bililive_recorder"
+	"github.com/bililive-go/bililive-go/src/pkg/parser/ffmpeg"
+	parsermock "github.com/bililive-go/bililive-go/src/pkg/parser/mock"
+	"github.com/bililive-go/bililive-go/src/pkg/parser/native/flv"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/types"
 )
+
+func TestSetAndCloseParserRejectsParserCreatedAfterRecorderClosed(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	p := parsermock.NewMockParser(ctrl)
+	p.EXPECT().Stop().Return(nil)
+
+	r := &recorder{
+		stop:       make(chan struct{}),
+		parserLock: new(sync.RWMutex),
+	}
+	close(r.stop)
+
+	if r.setAndCloseParser(p) {
+		t.Fatal("recorder 已关闭后创建的 parser 不应被安装")
+	}
+	if installed := r.getParser(); installed != nil {
+		t.Fatalf("recorder 已关闭后仍保留 parser: %T", installed)
+	}
+}
 
 func TestTryRecordStopsWithoutPanicWhenFilenameRenderFails(t *testing.T) {
 	previousConfig := configs.GetCurrentConfig()
@@ -41,16 +65,18 @@ func TestTryRecordStopsWithoutPanicWhenFilenameRenderFails(t *testing.T) {
 	l.EXPECT().GetStreamInfos().Return([]*live.StreamUrlInfo{{Url: streamURL}}, nil)
 	l.EXPECT().GetLogger().Return(logger)
 
-	cache := gcache.New(1).LRU().Build()
-	if err := cache.Set(l, &live.Info{Live: l}); err != nil {
-		t.Fatalf("写入直播信息缓存失败: %v", err)
-	}
-	r := &recorder{Live: l, cache: cache}
+	// 渲染失败时 recorder 应请求 manager 仅回收自身，而不是错误派发 LiveEnd。
+	ed := eventsmock.NewMockDispatcher(ctrl)
+	ed.EXPECT().DispatchEvent(events.NewEvent(RecorderStopRequested, l))
+
+	cache := simplecache.New[live.Live, *live.Info]()
+	cache.Set(l, &live.Info{Live: l})
+	r := &recorder{Live: l, cache: cache, ed: ed}
 
 	r.tryRecord(context.Background())
 
 	logs := logger.GetLogs()
-	if !strings.Contains(logs, "failed to render filename, recording aborted") {
+	if !strings.Contains(logs, "failed to render filename, stopping recorder") {
 		t.Fatalf("未记录文件名渲染失败日志: %s", logs)
 	}
 	if !strings.Contains(logs, "render failed") {
@@ -62,6 +88,7 @@ func TestTryRecordStopsBeforeCreatingInvalidOutputPath(t *testing.T) {
 	previousConfig := configs.GetCurrentConfig()
 	previousValidator := validateOutputFilePath
 	previousMkdir := mkdir
+	previousBililiveAvailable := isBililiveRecorderAvailable
 	cfg := configs.NewConfig()
 	cfg.OutputTmpl = `recording.flv`
 	cfg.Feature.DownloaderType = configs.DownloaderBililiveRecorder
@@ -77,10 +104,14 @@ func TestTryRecordStopsBeforeCreatingInvalidOutputPath(t *testing.T) {
 		mkdirCalled = true
 		return nil
 	}
+	isBililiveRecorderAvailable = func() bool {
+		return true
+	}
 	t.Cleanup(func() {
 		configs.SetCurrentConfig(previousConfig)
 		validateOutputFilePath = previousValidator
 		mkdir = previousMkdir
+		isBililiveRecorderAvailable = previousBililiveAvailable
 	})
 
 	ctrl := gomock.NewController(t)
@@ -92,10 +123,8 @@ func TestTryRecordStopsBeforeCreatingInvalidOutputPath(t *testing.T) {
 	l.EXPECT().GetStreamInfos().Return([]*live.StreamUrlInfo{{Url: streamURL}}, nil).Times(2)
 	l.EXPECT().GetLogger().Return(logger).AnyTimes()
 
-	cache := gcache.New(1).LRU().Build()
-	if err := cache.Set(l, &live.Info{Live: l, AudioOnly: true}); err != nil {
-		t.Fatalf("写入直播信息缓存失败: %v", err)
-	}
+	cache := simplecache.New[live.Live, *live.Info]()
+	cache.Set(l, &live.Info{Live: l, AudioOnly: true})
 	r := &recorder{Live: l, cache: cache, parserLock: new(sync.RWMutex)}
 
 	r.tryRecord(context.Background())
@@ -126,7 +155,193 @@ func TestTryRecordStopsBeforeCreatingInvalidOutputPath(t *testing.T) {
 	}
 }
 
-func TestReplaceOutputFileExtensionUsesFinalExtension(t *testing.T) {
+func TestTryRecordValidationMatchesEffectiveParserAndFixFlv(t *testing.T) {
+	tests := []struct {
+		name              string
+		downloaderType    configs.DownloaderType
+		bililiveAvailable bool
+		fixFlvAtFirst     bool
+		customCommandline string
+		streamURL         string
+		streamFormat      string
+		audioOnly         bool
+		wantSuffix        string
+	}{
+		{
+			name:              "录播姬生效且启用默认FLV修复时校验分段与修复双重后缀",
+			downloaderType:    configs.DownloaderBililiveRecorder,
+			bililiveAvailable: true,
+			fixFlvAtFirst:     true,
+			streamURL:         "https://example.com/stream.flv",
+			wantSuffix:        "recording_PART000.fix_p001.flv",
+		},
+		{
+			name:              "配置录播姬但工具不可用回退FFmpeg时不追加PART000但保留修复后缀",
+			downloaderType:    configs.DownloaderBililiveRecorder,
+			bililiveAvailable: false,
+			fixFlvAtFirst:     true,
+			streamURL:         "https://example.com/stream.flv",
+			wantSuffix:        "recording.fix_p001.flv",
+		},
+		{
+			name:              "配置录播姬但遇到HLS流回退FFmpeg时不追加PART000也不追加修复后缀",
+			downloaderType:    configs.DownloaderBililiveRecorder,
+			bililiveAvailable: true,
+			fixFlvAtFirst:     true,
+			streamURL:         "https://example.com/live.m3u8",
+			wantSuffix:        "recording.ts",
+		},
+		{
+			name:              "FFmpeg下载FLV且禁用FixFlvAtFirst时仅校验原始路径",
+			downloaderType:    configs.DownloaderFFmpeg,
+			bililiveAvailable: false,
+			fixFlvAtFirst:     false,
+			streamURL:         "https://example.com/stream.flv",
+			wantSuffix:        "recording.flv",
+		},
+		{
+			name:              "配置自定义后处理命令时不走Pipeline修复不追加fix_p001",
+			downloaderType:    configs.DownloaderFFmpeg,
+			bililiveAvailable: false,
+			fixFlvAtFirst:     true,
+			customCommandline: "echo {{ .FileName }}",
+			streamURL:         "https://example.com/stream.flv",
+			wantSuffix:        "recording.flv",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			previousConfig := configs.GetCurrentConfig()
+			previousValidator := validateOutputFilePath
+			previousMkdir := mkdir
+			previousBililiveAvailable := isBililiveRecorderAvailable
+
+			cfg := configs.NewConfig()
+			cfg.OutputTmpl = `recording.flv`
+			cfg.Feature.DownloaderType = tt.downloaderType
+			cfg.OnRecordFinished.FixFlvAtFirst = tt.fixFlvAtFirst
+			cfg.OnRecordFinished.CustomCommandline = tt.customCommandline
+			configs.SetCurrentConfig(cfg)
+
+			validatedPath := ""
+			mkdirCalled := false
+			validateOutputFilePath = func(path string) error {
+				validatedPath = path
+				return errors.New("模拟路径校验拦截")
+			}
+			mkdir = func(string) error {
+				mkdirCalled = true
+				return nil
+			}
+			isBililiveRecorderAvailable = func() bool {
+				return tt.bililiveAvailable
+			}
+			t.Cleanup(func() {
+				configs.SetCurrentConfig(previousConfig)
+				validateOutputFilePath = previousValidator
+				mkdir = previousMkdir
+				isBililiveRecorderAvailable = previousBililiveAvailable
+			})
+
+			ctrl := gomock.NewController(t)
+			l := livemock.NewMockLive(ctrl)
+			logger := livelogger.New(0, logrus.Fields{"test": t.Name()})
+			parsedURL, err := url.Parse(tt.streamURL)
+			if err != nil {
+				t.Fatalf("解析流地址失败: %v", err)
+			}
+
+			l.EXPECT().GetRawUrl().Return("https://example.com/room").AnyTimes()
+			l.EXPECT().GetStreamInfos().Return([]*live.StreamUrlInfo{{Url: parsedURL, Format: tt.streamFormat}}, nil)
+			l.EXPECT().GetLogger().Return(logger).AnyTimes()
+
+			cache := simplecache.New[live.Live, *live.Info]()
+			cache.Set(l, &live.Info{Live: l, AudioOnly: tt.audioOnly})
+			r := &recorder{Live: l, cache: cache, parserLock: new(sync.RWMutex)}
+
+			r.tryRecord(context.Background())
+
+			if mkdirCalled {
+				t.Fatal("路径校验失败后不应创建输出目录")
+			}
+			if !strings.HasSuffix(validatedPath, tt.wantSuffix) {
+				t.Fatalf("待校验路径期望以后缀 %q 结尾，实际为 %q", tt.wantSuffix, validatedPath)
+			}
+		})
+	}
+}
+
+func TestCandidateOutputFilePathForValidation(t *testing.T) {
+	tests := []struct {
+		name             string
+		fileName         string
+		effectiveParser  string
+		onRecordFinished configs.OnRecordFinished
+		want             string
+	}{
+		{
+			name:             "FFmpeg 默认开启 FixFlvAtFirst 预留 fix_p001 后缀",
+			fileName:         "recording.flv",
+			effectiveParser:  ffmpeg.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true},
+			want:             "recording.fix_p001.flv",
+		},
+		{
+			name:             "Native 关闭 FixFlvAtFirst 保持原始路径",
+			fileName:         "recording.flv",
+			effectiveParser:  flv.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: false},
+			want:             "recording.flv",
+		},
+		{
+			name:             "录播姬开启 FixFlvAtFirst 同时预留 PART000 与 fix_p001",
+			fileName:         "recording.flv",
+			effectiveParser:  bililive_recorder.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true},
+			want:             "recording_PART000.fix_p001.flv",
+		},
+		{
+			name:             "录播姬关闭 FixFlvAtFirst 仅预留 PART000",
+			fileName:         "recording.flv",
+			effectiveParser:  bililive_recorder.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: false},
+			want:             "recording_PART000.flv",
+		},
+		{
+			name:             "FFmpeg 处理 TS 不预留 fix_p001",
+			fileName:         "recording.ts",
+			effectiveParser:  ffmpeg.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true},
+			want:             "recording.ts",
+		},
+		{
+			name:             "FFmpeg 处理 AAC 不预留 fix_p001",
+			fileName:         "recording.aac",
+			effectiveParser:  ffmpeg.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true},
+			want:             "recording.aac",
+		},
+		{
+			name:             "配置自定义命令行时不预留 fix_p001",
+			fileName:         "recording.flv",
+			effectiveParser:  ffmpeg.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true, CustomCommandline: "echo ok"},
+			want:             "recording.flv",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := candidateOutputFilePathForValidation(tt.fileName, tt.effectiveParser, tt.onRecordFinished)
+			if got != tt.want {
+				t.Fatalf("候选校验路径期望 %q，实际为 %q", tt.want, got)
+			}
+		})
+	}
+}
+
+func TestReplaceFileExtUsesFinalExtension(t *testing.T) {
 	tests := []struct {
 		name      string
 		fileName  string
@@ -140,7 +355,7 @@ func TestReplaceOutputFileExtensionUsesFinalExtension(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := replaceOutputFileExtension(tt.fileName, tt.extension); got != tt.want {
+			if got := replaceFileExt(tt.fileName, tt.extension); got != tt.want {
 				t.Fatalf("替换扩展名结果期望 %q，实际为 %q", tt.want, got)
 			}
 		})
@@ -151,6 +366,13 @@ func TestBililiveRecorderPart0FileName(t *testing.T) {
 	got := bililiveRecorderPart0FileName("recording.flv")
 	if got != "recording_PART000.flv" {
 		t.Fatalf("首个分段文件名期望 recording_PART000.flv，实际为 %s", got)
+	}
+}
+
+func TestFixFlvOutputFileName(t *testing.T) {
+	got := fixFlvOutputFileName("recording.flv")
+	if got != "recording.fix_p001.flv" {
+		t.Fatalf("FLV 修复产物文件名期望 recording.fix_p001.flv，实际为 %s", got)
 	}
 }
 
@@ -182,7 +404,7 @@ func newTestRecorder(t *testing.T, liveId types.LiveID) *recorder {
 
 	// 创建带 instance 的 context（NewRecorder 需要 instance.Cache 和 EventDispatcher）
 	inst := &instance.Instance{
-		Cache: gcache.New(1).LRU().Build(),
+		Cache: simplecache.New[live.Live, *live.Info](),
 	}
 	ctx := context.WithValue(context.Background(), instance.Key, inst)
 	// NewDispatcher 会自动设置 inst.EventDispatcher
@@ -197,7 +419,7 @@ func newTestRecorder(t *testing.T, liveId types.LiveID) *recorder {
 
 func TestResolveState_NoRedirect(t *testing.T) {
 	state := &pipelineSharedState{
-		sourceNames: make(map[string]bool),
+		sourceNames:  make(map[string]bool),
 		pendingCount: 5,
 	}
 
