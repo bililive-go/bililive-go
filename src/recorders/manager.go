@@ -53,6 +53,8 @@ func SetBroadcastDanmakuFunc(fn BroadcastDanmakuFunc) {
 func NewManager(ctx context.Context) Manager {
 	rm := &manager{
 		savers:       make(map[types.LiveID]Recorder),
+		closing:      make(map[types.LiveID]chan struct{}),
+		sources:      make(map[types.LiveID]any),
 		statusStopCh: make(chan struct{}),
 	}
 	instance.GetInstance(ctx).RecorderManager = rm
@@ -84,8 +86,14 @@ var (
 )
 
 type manager struct {
-	lock              sync.RWMutex
-	savers            map[types.LiveID]Recorder
+	lock    sync.RWMutex
+	savers  map[types.LiveID]Recorder
+	closing map[types.LiveID]chan struct{}
+	// sources 记录创建各录制器的 listener 实例，用于拒绝旧 listener 的迟到事件。
+	sources map[types.LiveID]any
+	// waitingAdds 记录正在等待关闭屏障的重新添加操作。
+	// 与 closing 一起计入活跃录制数，避免优雅更新在交接间隙被触发。
+	waitingAdds       int
 	statusTicker      *time.Ticker
 	statusStopCh      chan struct{}
 	statusStopOnce    sync.Once
@@ -116,6 +124,58 @@ func shouldBlockMainProcess(cfg *configs.Config) bool {
 	return false
 }
 
+type recorderRemovalOptions struct {
+	event               *events.Event
+	allowClosedListener bool
+	waitForClosing      bool
+}
+
+type recorderRestartOptions struct {
+	expectedRecorder Recorder
+	expectedSource   any
+}
+
+func isClosedSource(source any) bool {
+	if source == nil {
+		return false
+	}
+	closer, ok := source.(interface{ IsClosed() bool })
+	return ok && closer.IsClosed()
+}
+
+func eventFromClosedListener(event *events.Event) bool {
+	return events.SourceClosed(event)
+}
+
+func (m *manager) bindRecorderSource(liveID types.LiveID, event *events.Event) {
+	if event == nil || event.Source == nil || eventFromClosedListener(event) {
+		return
+	}
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	if eventFromClosedListener(event) {
+		return
+	}
+	m.bindRecorderSourceLocked(liveID, event.Source)
+}
+
+// bindRecorderSourceLocked 在已有 recorder 尚未绑定来源（如先直录后开启监控）
+// 或已绑定来源已经关闭时，补绑定当前活跃的 listener 实例。调用者必须已持有 m.lock。
+func (m *manager) bindRecorderSourceLocked(liveID types.LiveID, source any) {
+	if source == nil || isClosedSource(source) {
+		return
+	}
+	if _, ok := m.savers[liveID]; !ok {
+		return
+	}
+	if m.sources == nil {
+		m.sources = make(map[types.LiveID]any)
+	}
+	if existing := m.sources[liveID]; existing == nil || isClosedSource(existing) {
+		m.sources[liveID] = source
+	}
+}
+
 func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
 	ed.AddEventListener(listeners.LiveStart, events.NewEventListener(func(event *events.Event) {
 		live := event.Object.(live.Live)
@@ -123,40 +183,58 @@ func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
 		// 如果房间配置为仅提醒模式，跳过自动录制
 		if cfg := configs.GetCurrentConfig(); cfg != nil {
 			if room, err := cfg.GetLiveRoomByUrl(live.GetRawUrl()); err == nil && room.NotifyOnly {
+				// 若此前已对未监控的仅提醒房间启动直接录制，补绑当前活跃 listener 来源，
+				// 确保后续 RoomNameChanged 能正常触发分段重启。
+				m.bindRecorderSource(live.GetLiveId(), event)
 				live.GetLogger().Info("Room is notify-only, skipping auto-recording")
 				return
 			}
 		}
 
-		if err := m.AddRecorder(ctx, live); err != nil {
+		if err := m.addRecorder(ctx, live, event); err != nil && !errors.Is(err, ErrRecorderExist) {
 			live.GetLogger().Errorf("failed to add recorder, err: %v", err)
 		}
 	}))
 
 	ed.AddEventListener(listeners.RoomNameChanged, events.NewEventListener(func(event *events.Event) {
 		live := event.Object.(live.Live)
+		if eventFromClosedListener(event) {
+			return
+		}
 		if !m.HasRecorder(ctx, live.GetLiveId()) {
 			return
 		}
-		if err := m.RestartRecorder(ctx, live); err != nil {
+		if err := m.restartRecorder(ctx, live, recorderRestartOptions{expectedSource: event.Source}); err != nil {
 			live.GetLogger().Errorf("failed to cronRestart recorder, err: %v", err)
 		}
 	}))
 
-	removeEvtListener := events.NewEventListener(func(event *events.Event) {
+	ed.AddEventListener(listeners.LiveEnd, events.NewEventListener(func(event *events.Event) {
 		live := event.Object.(live.Live)
-		if !m.HasRecorder(ctx, live.GetLiveId()) {
-			return
-		}
-		if err := m.RemoveRecorder(ctx, live.GetLiveId()); err != nil && !errors.Is(err, ErrRecorderNotExist) {
+		if err := m.removeRecorder(ctx, live.GetLiveId(), recorderRemovalOptions{event: event}); err != nil {
 			live.GetLogger().Errorf("failed to remove recorder, err: %v", err)
 		}
-	})
-	ed.AddEventListener(listeners.LiveEnd, removeEvtListener)
-	ed.AddEventListener(listeners.ListenStop, removeEvtListener)
+	}))
+
+	ed.AddEventListener(listeners.ListenStop, events.NewEventListener(func(event *events.Event) {
+		live := event.Object.(live.Live)
+		if err := m.removeRecorder(ctx, live.GetLiveId(), recorderRemovalOptions{
+			event:               event,
+			allowClosedListener: true,
+			waitForClosing:      true,
+		}); err != nil {
+			live.GetLogger().Errorf("failed to remove recorder, err: %v", err)
+		}
+	}))
+
 	// RecorderStopRequested 仅表示 recorder 自身遇到不可重试错误，需要被回收；
 	// 它不具有 LiveEnd 的全局直播状态语义，避免错误结束仍在进行的直播会话。
-	ed.AddEventListener(RecorderStopRequested, removeEvtListener)
+	ed.AddEventListener(RecorderStopRequested, events.NewEventListener(func(event *events.Event) {
+		live := event.Object.(live.Live)
+		if err := m.removeRecorder(ctx, live.GetLiveId(), recorderRemovalOptions{event: event}); err != nil {
+			live.GetLogger().Errorf("failed to remove recorder, err: %v", err)
+		}
+	}))
 }
 
 func (m *manager) Start(ctx context.Context) error {
@@ -195,6 +273,11 @@ func (m *manager) Close(ctx context.Context) {
 	for id, recorder := range m.savers {
 		savers = append(savers, recorder)
 		delete(m.savers, id)
+		delete(m.sources, id)
+	}
+	closingChs := make([]chan struct{}, 0, len(m.closing))
+	for _, done := range m.closing {
+		closingChs = append(closingChs, done)
 	}
 	shouldDone := m.blocksMainProcess
 	m.blocksMainProcess = false
@@ -202,17 +285,19 @@ func (m *manager) Close(ctx context.Context) {
 	for _, rec := range savers {
 		rec.Close()
 	}
-	// 限时等待已启动且已停止的录制器完成收尾（例如将主动停止挽救的 FLV 持久化入队），
+	// 限时等待已启动且已停止的录制器，以及已由 ListenStop/LiveEnd 触发进入 m.closing 的录制器
+	// 全部完成收尾（例如将强制热更新/主动停止挽救的 FLV 持久化入队），
 	// 避免应用关闭流程紧接着调用 PipelineManager.Close() 关闭数据库导致入队竞态失败。
-	waitRecordersDone(savers, 5*time.Second)
+	waitRecordersAndBarriersDone(savers, closingChs, 8*time.Second)
 	if shouldDone {
 		instance.GetInstance(ctx).WaitGroup.Done()
 	}
 }
 
-// waitRecordersDone 在指定超时上限内等待所有已启动且已停止的录制器退出 run()。
-func waitRecordersDone(savers []Recorder, timeout time.Duration) {
-	if len(savers) == 0 {
+// waitRecordersAndBarriersDone 在指定超时上限内等待所有已启动且已停止的录制器退出 run()，
+// 并等待已进入 m.closing 关闭屏障的录制器完成 CloseAndWait 收尾。
+func waitRecordersAndBarriersDone(savers []Recorder, closingChs []chan struct{}, timeout time.Duration) {
+	if len(savers) == 0 && len(closingChs) == 0 {
 		return
 	}
 	timer := time.NewTimer(timeout)
@@ -228,6 +313,16 @@ func waitRecordersDone(savers []Recorder, timeout time.Duration) {
 			return
 		}
 	}
+	for _, done := range closingChs {
+		if done == nil {
+			continue
+		}
+		select {
+		case <-done:
+		case <-timer.C:
+			return
+		}
+	}
 }
 
 // WaitForNotifications 等待所有异步通知 goroutine 完成
@@ -237,14 +332,70 @@ func (m *manager) WaitForNotifications() {
 }
 
 func (m *manager) AddRecorder(ctx context.Context, live live.Live) error {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-	return m.addRecorderLocked(ctx, live)
+	// 直接录制（包括 NotifyOnly 房间）仍可能存在 listener。记录当前 listener
+	// 后，房间改名事件可以重启该 recorder，同时旧 listener 的迟到事件仍会
+	// 被 restartRecorder 的来源身份校验拒绝。
+	var event *events.Event
+	if inst := instance.GetInstance(ctx); inst != nil && inst.ListenerManager != nil {
+		if listenerManager, ok := inst.ListenerManager.(listeners.Manager); ok {
+			if source, err := listenerManager.GetListener(ctx, live.GetLiveId()); err == nil {
+				event = events.NewEventWithSource(listeners.LiveStart, live, source)
+			}
+		}
+	}
+	return m.addRecorder(ctx, live, event)
+}
+
+func (m *manager) addRecorder(ctx context.Context, live live.Live, event *events.Event) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	liveID := live.GetLiveId()
+	var source any
+	if event != nil {
+		source = event.Source
+	}
+	waitingForClosing := false
+	for {
+		m.lock.Lock()
+		if waitingForClosing {
+			m.waitingAdds--
+		}
+		if err := ctx.Err(); err != nil {
+			m.lock.Unlock()
+			return err
+		}
+		if eventFromClosedListener(event) {
+			m.lock.Unlock()
+			return nil
+		}
+		if done, ok := m.closing[liveID]; ok {
+			m.waitingAdds++
+			waitingForClosing = true
+			m.lock.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				m.lock.Lock()
+				m.waitingAdds--
+				m.lock.Unlock()
+				return ctx.Err()
+			}
+		}
+		err := m.addRecorderLocked(ctx, live, source)
+		m.lock.Unlock()
+		return err
+	}
 }
 
 // addRecorderLocked 是 AddRecorder 的内部实现，调用者必须已持有 m.lock
-func (m *manager) addRecorderLocked(ctx context.Context, live live.Live) error {
-	if _, ok := m.savers[live.GetLiveId()]; ok {
+func (m *manager) addRecorderLocked(ctx context.Context, live live.Live, source any) error {
+	liveID := live.GetLiveId()
+	if _, ok := m.savers[liveID]; ok {
+		// 先直接录制、后启动监控的场景下，已有 recorder 的来源为空；
+		// 收到新 listener 的活跃 LiveStart 时在此补绑定来源，避免后续改名事件被丢弃。
+		m.bindRecorderSourceLocked(liveID, source)
 		return ErrRecorderExist
 	}
 	rec, err := newRecorder(ctx, live)
@@ -255,13 +406,18 @@ func (m *manager) addRecorderLocked(ctx context.Context, live live.Live) error {
 	if recTyped, ok := rec.(*recorder); ok {
 		recTyped.notifyWg = &m.notifyWg
 	}
-	m.savers[live.GetLiveId()] = rec
+	m.savers[liveID] = rec
+	if m.sources == nil {
+		m.sources = make(map[types.LiveID]any)
+	}
+	m.sources[liveID] = source
 
 	if err := rec.Start(ctx); err != nil {
 		// Start 失败时从 map 删除并异步 Close 新 recorder，防止泄漏/僵尸实例
 		// 使用异步 Close 避免在持锁时执行耗时操作（如等待 ffmpeg 进程退出），
 		// 防止长时间阻塞其他 manager 操作
-		delete(m.savers, live.GetLiveId())
+		delete(m.savers, liveID)
+		delete(m.sources, liveID)
 		bilisentry.Go(rec.Close)
 		return err
 	}
@@ -296,17 +452,18 @@ func (m *manager) cronRestart(ctx context.Context, live live.Live, expected Reco
 		})
 		return
 	}
-	if err := m.restartRecorder(ctx, live, expected); err != nil {
+	if err := m.restartRecorder(ctx, live, recorderRestartOptions{expectedRecorder: expected}); err != nil {
 		return
 	}
 }
 
 func (m *manager) RestartRecorder(ctx context.Context, live live.Live) error {
-	return m.restartRecorder(ctx, live, nil)
+	return m.restartRecorder(ctx, live, recorderRestartOptions{})
 }
 
-// expected 非空时，只重启启动该定时任务的录制器；比较和替换必须在同一把锁内。
-func (m *manager) restartRecorder(ctx context.Context, live live.Live, expected Recorder) error {
+// restartRecorder 在锁内重验预期 recorder 实例与触发事件的 listener 身份，
+// 防止旧定时任务或旧 listener 的迟到事件重启已被替换的新 recorder。
+func (m *manager) restartRecorder(ctx context.Context, live live.Live, opts recorderRestartOptions) error {
 	// 1. 在锁内完成 map 操作：取出旧 recorder，创建并放入新 recorder
 	// 这样外部观察者（如 LiveEnd 事件处理器）始终能看到录制器存在，不会出现中间状态
 	m.lock.Lock()
@@ -314,20 +471,33 @@ func (m *manager) restartRecorder(ctx context.Context, live live.Live, expected 
 		m.lock.Unlock()
 		return ctx.Err()
 	}
-	oldRecorder, ok := m.savers[live.GetLiveId()]
+	liveID := live.GetLiveId()
+	oldRecorder, ok := m.savers[liveID]
 	if !ok {
 		m.lock.Unlock()
 		return ErrRecorderNotExist
 	}
-	if expected != nil && oldRecorder != expected {
+	if opts.expectedRecorder != nil && oldRecorder != opts.expectedRecorder {
 		m.lock.Unlock()
 		return nil
 	}
+	if opts.expectedSource != nil && m.sources[liveID] != opts.expectedSource {
+		m.lock.Unlock()
+		return nil
+	}
+	oldSource := m.sources[liveID]
 	// 从 map 中移除旧 recorder 并立即添加新 recorder，保持锁贯穿整个替换操作
-	delete(m.savers, live.GetLiveId())
-	if err := m.addRecorderLocked(ctx, live); err != nil {
+	delete(m.savers, liveID)
+	delete(m.sources, liveID)
+	if err := m.addRecorderLocked(ctx, live, oldSource); err != nil {
 		// 添加新 recorder 失败，恢复旧 recorder 避免僵尸状态
-		m.savers[live.GetLiveId()] = oldRecorder
+		m.savers[liveID] = oldRecorder
+		if oldSource != nil || m.sources != nil {
+			if m.sources == nil {
+				m.sources = make(map[types.LiveID]any)
+			}
+			m.sources[liveID] = oldSource
+		}
 		m.lock.Unlock()
 		return err
 	}
@@ -383,19 +553,66 @@ func (m *manager) restartRecorder(ctx context.Context, live live.Live, expected 
 }
 
 func (m *manager) RemoveRecorder(ctx context.Context, liveId types.LiveID) error {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-	return m.removeRecorderLocked(ctx, liveId)
+	return m.removeRecorder(ctx, liveId, recorderRemovalOptions{})
 }
 
-// removeRecorderLocked 是 RemoveRecorder 的内部实现，调用者必须已持有 m.lock
-func (m *manager) removeRecorderLocked(ctx context.Context, liveId types.LiveID) error {
-	recorder, ok := m.savers[liveId]
-	if !ok {
+func (m *manager) removeRecorder(ctx context.Context, liveId types.LiveID, opts recorderRemovalOptions) error {
+	m.lock.Lock()
+	if !opts.allowClosedListener && eventFromClosedListener(opts.event) {
+		m.lock.Unlock()
+		return nil
+	}
+	if done, ok := m.closing[liveId]; ok {
+		m.lock.Unlock()
+		if opts.waitForClosing {
+			select {
+			case <-done:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if opts.event != nil {
+			return nil
+		}
 		return ErrRecorderNotExist
 	}
-	recorder.Close()
+
+	recorder, ok := m.savers[liveId]
+	if !ok {
+		m.lock.Unlock()
+		if opts.event != nil {
+			return nil
+		}
+		return ErrRecorderNotExist
+	}
+	if opts.event != nil {
+		if source, ok := opts.event.Source.(Recorder); ok && source != recorder {
+			m.lock.Unlock()
+			return nil
+		}
+	}
+	if m.closing == nil {
+		m.closing = make(map[types.LiveID]chan struct{})
+	}
+	done := make(chan struct{})
+	m.closing[liveId] = done
 	delete(m.savers, liveId)
+	delete(m.sources, liveId)
+	m.lock.Unlock()
+
+	var finishOnce sync.Once
+	finishClosing := func() {
+		finishOnce.Do(func() {
+			m.lock.Lock()
+			delete(m.closing, liveId)
+			close(done)
+			m.lock.Unlock()
+		})
+	}
+	defer finishClosing()
+	recorder.CloseAndWait()
+	finishClosing()
 
 	// 录制结束后，检查是否有等待中的优雅更新
 	if onRecordingEndFunc != nil {
@@ -487,9 +704,10 @@ func (m *manager) GetRecorderStatus(ctx context.Context, liveId types.LiveID) (m
 }
 
 // GetActiveRecordingsCount 获取当前活跃的录制数量
-// 包含 map 中的录制器和正在执行 CloseForRestart 收尾的旧录制器
+// 包含 map 中的录制器、正在关闭的录制器、等待关闭屏障的重新添加操作，
+// 以及执行 CloseForRestart 收尾的旧录制器。
 func (m *manager) GetActiveRecordingsCount() int {
 	m.lock.RLock()
 	defer m.lock.RUnlock()
-	return len(m.savers) + int(m.restartingCount.Load())
+	return len(m.savers) + len(m.closing) + m.waitingAdds + int(m.restartingCount.Load())
 }

@@ -56,12 +56,12 @@ type salvageStubDanmakuRecorder struct {
 	mu         sync.Mutex
 }
 
-func (d *salvageStubDanmakuRecorder) Start(context.Context) error                       { return nil }
-func (d *salvageStubDanmakuRecorder) Stop()                                             { d.mu.Lock(); d.stopped = true; d.mu.Unlock() }
-func (d *salvageStubDanmakuRecorder) OutputFile() string                                { return d.outputFile }
-func (d *salvageStubDanmakuRecorder) GetCount() int                                     { return 1 }
-func (d *salvageStubDanmakuRecorder) IsRunning() bool                                   { return false }
-func (d *salvageStubDanmakuRecorder) GetStatus() map[string]interface{}                 { return nil }
+func (d *salvageStubDanmakuRecorder) Start(context.Context) error                           { return nil }
+func (d *salvageStubDanmakuRecorder) Stop()                                                 { d.mu.Lock(); d.stopped = true; d.mu.Unlock() }
+func (d *salvageStubDanmakuRecorder) OutputFile() string                                    { return d.outputFile }
+func (d *salvageStubDanmakuRecorder) GetCount() int                                         { return 1 }
+func (d *salvageStubDanmakuRecorder) IsRunning() bool                                       { return false }
+func (d *salvageStubDanmakuRecorder) GetStatus() map[string]interface{}                     { return nil }
 func (d *salvageStubDanmakuRecorder) SetBroadcastCallback(danmaku.DanmakuBroadcastCallback) {}
 
 func newSalvageTestEnv(t *testing.T, ctx context.Context, rawURL string, streamFormat string) (*recorder, *instance.Instance, *livelogger.LiveLogger, context.Context) {
@@ -104,6 +104,29 @@ func swapNewParser(t *testing.T, p parser.Parser) {
 		return p, nil
 	}
 	t.Cleanup(func() { newParser = orig })
+}
+
+func waitForFileContent(t *testing.T, path string, want string, timeout time.Duration) (string, error) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var lastContent string
+	var lastErr error
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(path)
+		if err == nil {
+			lastContent = string(data)
+			if lastContent == want {
+				return lastContent, nil
+			}
+		} else {
+			lastErr = err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if lastContent != "" {
+		return lastContent, nil
+	}
+	return "", lastErr
 }
 
 func createFakeExecutable(t *testing.T, dir, name string) string {
@@ -354,6 +377,114 @@ func TestTryRecordSalvage_CanceledContextPersistsPendingTaskOnShutdown(t *testin
 	}
 }
 
+func TestTryRecordSalvage_CloseWaitsForInFlightClosingBarrierOnShutdown(t *testing.T) {
+	restore := swapTestConfig(t)
+	defer restore()
+
+	outDir := t.TempDir()
+	cfg := configs.GetCurrentConfig()
+	cfg.OutPutPath = outDir
+	cfg.OutputTmpl = "closing-barrier-shutdown.flv"
+	cfg.Feature.DownloaderType = configs.DownloaderNative
+	cfg.OnRecordFinished.FixFlvAtFirst = true
+	cfg.OnRecordFinished.ConvertToMp4 = true
+
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+
+	dbPath := filepath.Join(t.TempDir(), "pipeline.db")
+	store, err := pipeline.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore 失败: %v", err)
+	}
+
+	r, inst, logger, ctx := newSalvageTestEnv(t, rootCtx, "https://example.com/room-closing-barrier", "flv")
+	pm := pipeline.NewManager(ctx, store, &pipeline.ManagerConfig{MaxConcurrent: 1, PollInterval: time.Hour}, nil)
+	inst.PipelineManager = pm
+
+	rm := NewManager(ctx).(*manager)
+	parseStarted := make(chan struct{})
+	stopCalled := make(chan struct{})
+	swapNewParser(t, &stubSalvageParser{
+		parseFn: func(_ context.Context, _ *live.StreamUrlInfo, _ live.Live, file string) error {
+			if err := os.WriteFile(file, []byte("FLV_CLOSING_BARRIER"), 0644); err != nil {
+				return err
+			}
+			close(parseStarted)
+			<-stopCalled
+			// 模拟 FFmpeg 收到 q 后短延迟再退出
+			time.Sleep(80 * time.Millisecond)
+			return errors.New("signal: killed")
+		},
+		stopFn: func() error {
+			select {
+			case <-stopCalled:
+			default:
+				close(stopCalled)
+			}
+			return nil
+		},
+	})
+
+	rm.lock.Lock()
+	rm.savers[r.Live.GetLiveId()] = r
+	rm.lock.Unlock()
+	if err := r.Start(ctx); err != nil {
+		t.Fatalf("Start 失败: %v", err)
+	}
+
+	select {
+	case <-parseStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待录制启动超时")
+	}
+
+	// 复现真实强制热更新关闭序列：
+	// ListenerManager.Close() 先派发异步 ListenStop 将 recorder 从 m.savers 移入 m.closing，
+	// 随后紧接着调用 RecorderManager.Close() 与 PipelineManager.Close()。
+	rootCancel()
+	removeDone := make(chan struct{})
+	go func() {
+		defer close(removeDone)
+		_ = rm.removeRecorder(ctx, r.Live.GetLiveId(), recorderRemovalOptions{
+			allowClosedListener: true,
+		})
+	}()
+
+	// 等待 removeRecorder 把 recorder 移入 m.closing
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rm.lock.RLock()
+		_, inClosing := rm.closing[r.Live.GetLiveId()]
+		rm.lock.RUnlock()
+		if inClosing {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	rm.Close(ctx)
+	pm.Close(ctx)
+	<-removeDone
+
+	reopened, err := pipeline.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("重新打开 SQLiteStore 失败: %v", err)
+	}
+	defer reopened.Close()
+
+	tasks, err := reopened.ListTasks(context.Background(), pipeline.TaskFilter{})
+	if err != nil {
+		t.Fatalf("ListTasks 失败: %v", err)
+	}
+	if len(tasks) != 1 {
+		t.Fatalf("m.closing 收尾中的录制器应在关闭前持久化 1 个挽救任务，实际 %d；日志:\n%s", len(tasks), logger.GetLogs())
+	}
+	if tasks[0].Status != pipeline.PipelineStatusPending {
+		t.Fatalf("任务状态应为 pending，实际 %s", tasks[0].Status)
+	}
+}
+
 func TestTryRecordSalvage_NoNonEmptyOutputSkipsPostProcessing(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -542,13 +673,13 @@ func TestTryRecordSalvage_LegacyCustomCommandFfmpegNotInterruptedByClosedStop(t 
 
 		r.tryRecord(ctx)
 
-		content, err := os.ReadFile(markerFile)
+		want := roomFFmpeg + "|" + filepath.Join(outDir, "legacy.flv")
+		content, err := waitForFileContent(t, markerFile, want, 2*time.Second)
 		if err != nil {
 			t.Fatalf("legacy custom_commandline 未执行（日志: %s）: %v", logger.GetLogs(), err)
 		}
-		want := roomFFmpeg + "|" + filepath.Join(outDir, "legacy.flv")
-		if string(content) != want {
-			t.Fatalf("custom_commandline 渲染结果不符，期望 %q，实际 %q", want, string(content))
+		if content != want {
+			t.Fatalf("custom_commandline 渲染结果不符，期望 %q，实际 %q", want, content)
 		}
 	})
 
@@ -597,12 +728,12 @@ func TestTryRecordSalvage_LegacyCustomCommandFfmpegNotInterruptedByClosedStop(t 
 
 		r.tryRecord(ctx)
 
-		content, err := os.ReadFile(markerFile)
+		content, err := waitForFileContent(t, markerFile, readyFFmpeg, 2*time.Second)
 		if err != nil {
 			t.Fatalf("等待异步 FFmpeg 就绪后 legacy custom_commandline 未执行（日志: %s）: %v", logger.GetLogs(), err)
 		}
-		if string(content) != readyFFmpeg {
-			t.Fatalf("渲染的 .Ffmpeg 路径不符，期望 %q，实际 %q", readyFFmpeg, string(content))
+		if content != readyFFmpeg {
+			t.Fatalf("渲染的 .Ffmpeg 路径不符，期望 %q，实际 %q", readyFFmpeg, content)
 		}
 	})
 

@@ -20,6 +20,7 @@ func NewManager(ctx context.Context) Manager {
 	lm := &manager{
 		savers:     make(map[types.LiveID]Listener),
 		saverLives: make(map[types.LiveID]live.Live),
+		closing:    make(map[types.LiveID]chan struct{}),
 	}
 	instance.GetInstance(ctx).ListenerManager = lm
 	return lm
@@ -42,6 +43,8 @@ type manager struct {
 	lock              sync.RWMutex
 	savers            map[types.LiveID]Listener
 	saverLives        map[types.LiveID]live.Live
+	closing           map[types.LiveID]chan struct{}
+	closed            bool
 	blocksMainProcess bool
 }
 
@@ -248,6 +251,7 @@ func (m *manager) Start(ctx context.Context) error {
 func (m *manager) Close(ctx context.Context) {
 	m.lock.Lock()
 	defer m.lock.Unlock()
+	m.closed = true
 	for id, listener := range m.savers {
 		listener.Close()
 		delete(m.savers, id)
@@ -260,37 +264,289 @@ func (m *manager) Close(ctx context.Context) {
 }
 
 func (m *manager) AddListener(ctx context.Context, l live.Live) error {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-
-	// 若存在 Instance，必须在 LiveMap 中命中当前对象或其初始化交接后的新对象：
-	// - 若调用方（如并发的 parseLiveAction("start")）持有旧初始化对象，自动切换到交接后的最新对象；
-	// - 若对象已从 LiveMap 摘除（即使并发 removeLiveImpl 尚未走到 defer Close），立即拒绝启动，
-	//   避免给即将/已经关闭的对象挂载永久卡死的僵尸 listener。
-	if inst := instance.GetInstance(ctx); inst != nil {
-		if current, ok := inst.Lives.Get(l.GetLiveId()); ok && live.IsHandedOffFrom(current, l) {
-			l = current
-		} else {
-			var handedOff live.Live
-			inst.Lives.Range(func(_ types.LiveID, candidate live.Live) bool {
-				if live.IsHandedOffFrom(candidate, l) {
-					handedOff = candidate
-					return false
-				}
-				return true
-			})
-			if handedOff == nil {
-				return ErrInitializingResultExpired
-			}
-			l = handedOff
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if closedChecker, ok := l.(interface{ IsClosed() bool }); ok && closedChecker.IsClosed() {
+	for {
+		m.lock.Lock()
+		if err := ctx.Err(); err != nil {
+			m.lock.Unlock()
+			return err
+		}
+		if m.closed {
+			m.lock.Unlock()
+			return context.Canceled
+		}
+
+		// 若存在 Instance，必须在 LiveMap 中命中当前对象或其初始化交接后的新对象：
+		// - 若调用方（如并发的 parseLiveAction("start")）持有旧初始化对象，自动切换到交接后的最新对象；
+		// - 若对象已从 LiveMap 摘除（即使并发 removeLiveImpl 尚未走到 defer Close），立即拒绝启动，
+		//   避免给即将/已经关闭的对象挂载永久卡死的僵尸 listener。
+		targetLive := l
+		if inst := instance.GetInstance(ctx); inst != nil {
+			if current, ok := inst.Lives.Get(targetLive.GetLiveId()); ok && live.IsHandedOffFrom(current, targetLive) {
+				targetLive = current
+			} else {
+				var handedOff live.Live
+				inst.Lives.Range(func(_ types.LiveID, candidate live.Live) bool {
+					if live.IsHandedOffFrom(candidate, targetLive) {
+						handedOff = candidate
+						return false
+					}
+					return true
+				})
+				if handedOff == nil {
+					m.lock.Unlock()
+					return ErrInitializingResultExpired
+				}
+				targetLive = handedOff
+			}
+		}
+		if closedChecker, ok := targetLive.(interface{ IsClosed() bool }); ok && closedChecker.IsClosed() {
+			m.lock.Unlock()
+			return ErrInitializingResultExpired
+		}
+
+		liveID := targetLive.GetLiveId()
+		if done, ok := m.closing[liveID]; ok {
+			m.lock.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if _, ok := m.savers[liveID]; ok {
+			m.lock.Unlock()
+			return ErrListenerExist
+		}
+		if m.savers == nil {
+			m.savers = make(map[types.LiveID]Listener)
+		}
+		if m.saverLives == nil {
+			m.saverLives = make(map[types.LiveID]live.Live)
+		}
+		listener := newListener(ctx, targetLive)
+		m.savers[liveID] = listener
+		m.saverLives[liveID] = targetLive
+		err := listener.Start()
+		if err != nil {
+			delete(m.savers, liveID)
+			delete(m.saverLives, liveID)
+		}
+		m.lock.Unlock()
+		return err
+	}
+}
+
+func (m *manager) RemoveListener(ctx context.Context, liveId types.LiveID) error {
+	m.lock.Lock()
+	listener, ok := m.savers[liveId]
+	if !ok {
+		m.lock.Unlock()
+		return ErrListenerNotExist
+	}
+	if m.closing == nil {
+		m.closing = make(map[types.LiveID]chan struct{})
+	}
+	done := make(chan struct{})
+	m.closing[liveId] = done
+	delete(m.savers, liveId)
+	delete(m.saverLives, liveId)
+	m.lock.Unlock()
+
+	// 同步清理在全局锁外执行，避免阻塞其他房间，也允许事件处理器回调 manager。
+	// 同一房间的 AddListener 会等待 done，再发布新的 LiveStart。
+	defer func() {
+		m.lock.Lock()
+		delete(m.closing, liveId)
+		close(done)
+		m.lock.Unlock()
+	}()
+	listener.CloseSync()
+	return nil
+}
+
+// RemoveListenerIfMatch 仅当 liveId 对应 listener 的所属 Live 满足 match 条件（或未登记所属对象）时才移除。
+// 若该 liveId 当前属于另一个不匹配的 Live（例如删除后重新添加的新房间），则保持不动并返回 nil。
+func (m *manager) RemoveListenerIfMatch(ctx context.Context, liveId types.LiveID, match func(live.Live) bool) error {
+	m.lock.Lock()
+	listener, ok := m.savers[liveId]
+	if !ok {
+		m.lock.Unlock()
+		return ErrListenerNotExist
+	}
+	if owner, hasOwner := m.saverLives[liveId]; hasOwner && match != nil && !match(owner) {
+		m.lock.Unlock()
+		return nil
+	}
+	if m.closing == nil {
+		m.closing = make(map[types.LiveID]chan struct{})
+	}
+	done := make(chan struct{})
+	m.closing[liveId] = done
+	delete(m.savers, liveId)
+	delete(m.saverLives, liveId)
+	m.lock.Unlock()
+
+	defer func() {
+		m.lock.Lock()
+		if m.closing[liveId] == done {
+			delete(m.closing, liveId)
+		}
+		close(done)
+		m.lock.Unlock()
+	}()
+	listener.CloseSync()
+	return nil
+}
+
+func (m *manager) replaceListener(ctx context.Context, oldLive live.Live, newLive live.Live, info *live.Info) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if newLive == nil {
 		return ErrInitializingResultExpired
 	}
+	newLiveId := newLive.GetLiveId()
+	if inst := instance.GetInstance(ctx); inst != nil {
+		if current, ok := inst.Lives.Get(newLiveId); !ok || current != newLive {
+			return ErrInitializingResultExpired
+		}
+	}
+	if oldLive == nil {
+		return ErrListenerNotExist
+	}
+	oldLiveId := oldLive.GetLiveId()
 
-	liveID := l.GetLiveId()
-	if _, ok := m.savers[liveID]; ok {
+	var (
+		oldListener  Listener
+		done         chan struct{}
+		reserveNewID bool
+		keepExisting bool
+	)
+	for {
+		m.lock.Lock()
+		if err := ctx.Err(); err != nil {
+			m.lock.Unlock()
+			return err
+		}
+		if m.closed {
+			m.lock.Unlock()
+			return context.Canceled
+		}
+		if inst := instance.GetInstance(ctx); inst != nil {
+			if current, ok := inst.Lives.Get(newLiveId); !ok || current != newLive {
+				m.lock.Unlock()
+				return ErrInitializingResultExpired
+			}
+		}
+		var ok bool
+		oldListener, ok = m.savers[oldLiveId]
+		if !ok {
+			m.lock.Unlock()
+			return ErrListenerNotExist
+		}
+		if owner, hasOwner := m.saverLives[oldLiveId]; hasOwner && owner != nil {
+			if owner == newLive {
+				// 初始化前后 LiveID 不变且原房间未监听时，用户可能在 LiveMap 替换为 newLive
+				// 与 replaceListener 之间的窗口内启动了 newLive 的监听；该状态有效，直接保留。
+				m.lock.Unlock()
+				return nil
+			}
+			if owner != oldLive {
+				m.lock.Unlock()
+				return ErrInitializingResultExpired
+			}
+		}
+		if newLiveId != oldLiveId {
+			// 若目标 liveID 正在关闭，等待其关闭屏障解除后再重新校验旧 listener 状态。
+			if waitCh, closing := m.closing[newLiveId]; closing {
+				m.lock.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			// 在摘除并关闭旧 listener 前检查目标 liveID 是否已存在，
+			// 避免旧 listener 已关闭后才因目标被占返回 ErrListenerExist。
+			if _, exists := m.savers[newLiveId]; exists {
+				if newOwner := m.saverLives[newLiveId]; newOwner == newLive {
+					// newLive 已被并发启动监听，只需在锁外同步关闭残留的旧 listener 并保留新 listener。
+					keepExisting = true
+				} else {
+					m.lock.Unlock()
+					return ErrListenerExist
+				}
+			}
+		}
+		if m.closing == nil {
+			m.closing = make(map[types.LiveID]chan struct{})
+		}
+		done = make(chan struct{})
+		m.closing[oldLiveId] = done
+		delete(m.savers, oldLiveId)
+		delete(m.saverLives, oldLiveId)
+		if newLiveId != oldLiveId && !keepExisting {
+			m.closing[newLiveId] = done
+			reserveNewID = true
+		}
+		m.lock.Unlock()
+		break
+	}
+
+	// 必须在全局锁外调用 CloseSync，防止同步 ListenStop 处理器阻塞其他房间
+	// 或反向调用 ListenerManager（如 GetListener/HasListener）导致死锁。
+	released := false
+	releaseBarriersLocked := func() {
+		if released {
+			return
+		}
+		released = true
+		if m.closing[oldLiveId] == done {
+			delete(m.closing, oldLiveId)
+		}
+		if reserveNewID && m.closing[newLiveId] == done {
+			delete(m.closing, newLiveId)
+		}
+		close(done)
+	}
+	defer func() {
+		if !released {
+			m.lock.Lock()
+			releaseBarriersLocked()
+			m.lock.Unlock()
+		}
+	}()
+
+	// 必须等旧 ListenStop 的录制器清理完成后，才能让新 listener 发布 LiveStart。
+	oldListener.CloseSync()
+
+	if keepExisting {
+		return nil
+	}
+
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		releaseBarriersLocked()
+		return err
+	}
+	if m.closed {
+		releaseBarriersLocked()
+		return context.Canceled
+	}
+	if inst := instance.GetInstance(ctx); inst != nil {
+		if current, ok := inst.Lives.Get(newLiveId); !ok || current != newLive {
+			releaseBarriersLocked()
+			return ErrInitializingResultExpired
+		}
+	}
+	if _, exists := m.savers[newLiveId]; exists {
+		releaseBarriersLocked()
 		return ErrListenerExist
 	}
 	if m.savers == nil {
@@ -299,100 +555,18 @@ func (m *manager) AddListener(ctx context.Context, l live.Live) error {
 	if m.saverLives == nil {
 		m.saverLives = make(map[types.LiveID]live.Live)
 	}
-	listener := newListener(ctx, l)
-	m.savers[liveID] = listener
-	m.saverLives[liveID] = l
-	return listener.Start()
-}
-
-func (m *manager) RemoveListener(ctx context.Context, liveId types.LiveID) error {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-	listener, ok := m.savers[liveId]
-	if !ok {
-		return ErrListenerNotExist
-	}
-	listener.Close()
-	delete(m.savers, liveId)
-	delete(m.saverLives, liveId)
-	return nil
-}
-
-// RemoveListenerIfMatch 仅当 liveId 对应 listener 的所属 Live 满足 match 条件（或未登记所属对象）时才移除。
-// 若该 liveId 当前属于另一个不匹配的 Live（例如删除后重新添加的新房间），则保持不动并返回 nil。
-func (m *manager) RemoveListenerIfMatch(ctx context.Context, liveId types.LiveID, match func(live.Live) bool) error {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-	listener, ok := m.savers[liveId]
-	if !ok {
-		return ErrListenerNotExist
-	}
-	if owner, hasOwner := m.saverLives[liveId]; hasOwner && match != nil && !match(owner) {
-		return nil
-	}
-	listener.Close()
-	delete(m.savers, liveId)
-	delete(m.saverLives, liveId)
-	return nil
-}
-
-func (m *manager) replaceListener(ctx context.Context, oldLive live.Live, newLive live.Live, info *live.Info) error {
-	m.lock.Lock()
-	defer m.lock.Unlock()
-	newLiveID := newLive.GetLiveId()
-	current, ok := instance.GetInstance(ctx).Lives.Get(newLiveID)
-	if !ok || current != newLive {
-		return ErrInitializingResultExpired
-	}
-	oldLiveId := oldLive.GetLiveId()
-	oldListener, ok := m.savers[oldLiveId]
-	if !ok {
-		return ErrListenerNotExist
-	}
-	if owner, hasOwner := m.saverLives[oldLiveId]; hasOwner && owner != nil {
-		if owner == newLive {
-			// 初始化前后 LiveID 不变且原房间未监听时，用户可能在 LiveMap 替换为 newLive
-			// 与 replaceListener 之间的窗口内启动了 newLive 的监听；该状态有效，直接保留。
-			return nil
-		}
-		if owner != oldLive {
-			return ErrInitializingResultExpired
-		}
-	}
-	if oldLiveId != newLiveID {
-		if _, exists := m.savers[newLiveID]; exists {
-			if newOwner := m.saverLives[newLiveID]; newOwner == newLive {
-				// newLive 已被并发启动监听，只需同步关闭残留的旧 listener 并保留新 listener。
-				oldListener.CloseSync()
-				delete(m.savers, oldLiveId)
-				delete(m.saverLives, oldLiveId)
-				return nil
-			}
-			return ErrListenerExist
-		}
-	}
-	if m.saverLives == nil {
-		m.saverLives = make(map[types.LiveID]live.Live)
-	}
-	// 必须等旧 ListenStop 的录制器清理完成后，才能让新 listener 发布 LiveStart。
-	oldListener.CloseSync()
 	newListener := newListener(ctx, newLive)
-	if oldLiveId == newLiveID {
-		m.savers[oldLiveId] = newListener
-		m.saverLives[oldLiveId] = newLive
-	} else {
-		delete(m.savers, oldLiveId)
-		delete(m.saverLives, oldLiveId)
-		m.savers[newLiveID] = newListener
-		m.saverLives[newLiveID] = newLive
-	}
-	if err := newListener.StartWithInfo(info); err != nil {
+	m.savers[newLiveId] = newListener
+	m.saverLives[newLiveId] = newLive
+	err := newListener.StartWithInfo(info)
+	if err != nil {
 		newListener.Close()
-		delete(m.savers, newLiveID)
-		delete(m.saverLives, newLiveID)
-		return err
+		delete(m.savers, newLiveId)
+		delete(m.saverLives, newLiveId)
 	}
-	return nil
+	// 先安装新 listener 再解除占位屏障，确保等待中的并发 AddListener 醒来后看到新实例。
+	releaseBarriersLocked()
+	return err
 }
 
 func (m *manager) GetListener(ctx context.Context, liveId types.LiveID) (Listener, error) {

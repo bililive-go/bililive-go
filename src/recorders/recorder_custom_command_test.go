@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -302,18 +303,35 @@ func TestTryRecord_CustomCommandlineRunsForSplitFilesOnParserError(t *testing.T)
 	require.NoError(t, err)
 	r := rec.(*recorder)
 
-	var executed []string
+	var (
+		executedMu sync.Mutex
+		executed   []string
+	)
 	r.execCommand = func(name string, args []string, stdout, stderr io.Writer) error {
 		require.Len(t, args, 2)
+		executedMu.Lock()
 		executed = append(executed, args[1])
+		executedMu.Unlock()
 		return nil
 	}
 
 	r.tryRecord(ctx)
 
-	require.Len(t, executed, 2)
-	assert.Contains(t, executed[0], part0)
-	assert.Contains(t, executed[1], part1)
+	require.Eventually(t, func() bool {
+		executedMu.Lock()
+		n := len(executed)
+		executedMu.Unlock()
+		_, err0 := os.Stat(part0)
+		_, err1 := os.Stat(part1)
+		return n == 2 && os.IsNotExist(err0) && os.IsNotExist(err1)
+	}, 2*time.Second, 10*time.Millisecond)
+
+	executedMu.Lock()
+	gotExecuted := append([]string(nil), executed...)
+	executedMu.Unlock()
+	require.Len(t, gotExecuted, 2)
+	assert.Contains(t, gotExecuted[0], part0)
+	assert.Contains(t, gotExecuted[1], part1)
 
 	_, err = os.Stat(part0)
 	assert.ErrorIs(t, err, os.ErrNotExist)
@@ -538,17 +556,33 @@ func TestTryRecord_ParserErrorProcessesPreexistingFileIfUpdated(t *testing.T) {
 	require.NoError(t, err)
 	r := rec.(*recorder)
 
-	var executed []string
+	var (
+		executedMu sync.Mutex
+		executed   []string
+	)
 	r.execCommand = func(name string, args []string, stdout, stderr io.Writer) error {
 		require.Len(t, args, 2)
+		executedMu.Lock()
 		executed = append(executed, args[1])
+		executedMu.Unlock()
 		return nil
 	}
 
 	r.tryRecord(ctx)
 
-	require.Len(t, executed, 1)
-	assert.Contains(t, executed[0], targetFile)
+	require.Eventually(t, func() bool {
+		executedMu.Lock()
+		n := len(executed)
+		executedMu.Unlock()
+		_, statErr := os.Stat(targetFile)
+		return n == 1 && os.IsNotExist(statErr)
+	}, 2*time.Second, 10*time.Millisecond)
+
+	executedMu.Lock()
+	gotExecuted := append([]string(nil), executed...)
+	executedMu.Unlock()
+	require.Len(t, gotExecuted, 1)
+	assert.Contains(t, gotExecuted[0], targetFile)
 	_, err = os.Stat(targetFile)
 	assert.ErrorIs(t, err, os.ErrNotExist)
 }

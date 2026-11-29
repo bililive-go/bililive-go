@@ -9,8 +9,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	gomock "go.uber.org/mock/gomock"
 
 	"github.com/bililive-go/bililive-go/src/configs"
@@ -31,6 +34,492 @@ import (
 	"github.com/bililive-go/bililive-go/src/recorders/danmaku"
 	"github.com/bililive-go/bililive-go/src/types"
 )
+
+func TestRecorderCloseAndWaitWaitsForRunExit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	liveMock := livemock.NewMockLive(ctrl)
+	ed := eventsmock.NewMockDispatcher(ctrl)
+	liveMock.EXPECT().GetLogger().Return(livelogger.New(0, nil))
+	ed.EXPECT().DispatchEvent(events.NewEvent(RecorderStop, liveMock))
+
+	r := &recorder{
+		Live:       liveMock,
+		ed:         ed,
+		state:      running,
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+		parserLock: new(sync.RWMutex),
+	}
+	closeReturned := make(chan struct{})
+	go func() {
+		r.CloseAndWait()
+		close(closeReturned)
+	}()
+
+	<-r.stop
+	select {
+	case <-closeReturned:
+		t.Fatal("run 退出前 CloseAndWait 不应返回")
+	default:
+	}
+
+	close(r.done)
+	<-closeReturned
+}
+
+type blockingStreamParser struct {
+	started    chan struct{}
+	stopCalled chan struct{}
+	release    chan struct{}
+	stopOnce   sync.Once
+}
+
+func (p *blockingStreamParser) ParseLiveStream(_ context.Context, _ *live.StreamUrlInfo, _ live.Live, file string) error {
+	if err := os.WriteFile(file, []byte("mock-stream-data"), 0o644); err != nil {
+		return err
+	}
+	close(p.started)
+	<-p.release
+	return nil
+}
+
+func (p *blockingStreamParser) Stop() error {
+	p.stopOnce.Do(func() { close(p.stopCalled) })
+	return nil
+}
+
+func TestRecorderCloseAndWaitDoesNotWaitForCustomCommandline(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	cfg := configs.NewConfig()
+	cfg.OutPutPath = t.TempDir()
+	cfg.OutputTmpl = `{{ .RoomName }}.flv`
+	cfg.Feature.DownloaderType = configs.DownloaderNative
+	cfg.OnRecordFinished.CustomCommandline = `echo {{ .FileName }}`
+	configs.SetCurrentConfig(cfg)
+	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
+
+	ctrl := gomock.NewController(t)
+	l := livemock.NewMockLive(ctrl)
+	logger := livelogger.New(0, logrus.Fields{"test": t.Name()})
+	streamURL := &url.URL{Scheme: "https", Host: "example.com", Path: "/stream.flv"}
+
+	l.EXPECT().GetRawUrl().Return("https://example.com/room").AnyTimes()
+	l.EXPECT().GetPlatformCNName().Return("测试平台").AnyTimes()
+	l.EXPECT().GetStreamInfos().Return([]*live.StreamUrlInfo{{Url: streamURL, Format: "flv"}}, nil).AnyTimes()
+	l.EXPECT().GetLogger().Return(logger).AnyTimes()
+	l.EXPECT().GetOptions().Return(&live.Options{}).AnyTimes()
+
+	cache := simplecache.New[live.Live, *live.Info]()
+	cache.Set(l, &live.Info{Live: l, HostName: "主播", RoomName: "测试房间"})
+
+	ed := eventsmock.NewMockDispatcher(ctrl)
+	ed.EXPECT().DispatchEvent(gomock.Any()).AnyTimes()
+
+	inst := &instance.Instance{
+		Cache:           cache,
+		EventDispatcher: ed,
+	}
+	appCtx, appCancel := context.WithCancel(context.WithValue(context.Background(), instance.Key, inst))
+	defer appCancel()
+
+	p := &blockingStreamParser{
+		started:    make(chan struct{}),
+		stopCalled: make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	backupNewParser := newParser
+	newParser = func(*url.URL, configs.DownloaderType, map[string]string, *livelogger.LiveLogger) (parser.Parser, error) {
+		return p, nil
+	}
+	t.Cleanup(func() { newParser = backupNewParser })
+
+	cmdStarted := make(chan struct{})
+	releaseCmd := make(chan struct{})
+	cmdFinished := make(chan struct{})
+	backupRunCustomCommand := runCustomCommand
+	runCustomCommand = func(cmdCtx context.Context, _ string, _ []string) error {
+		close(cmdStarted)
+		defer close(cmdFinished)
+		select {
+		case <-releaseCmd:
+			return nil
+		case <-cmdCtx.Done():
+			return cmdCtx.Err()
+		}
+	}
+	t.Cleanup(func() { runCustomCommand = backupRunCustomCommand })
+
+	rec, err := NewRecorder(appCtx, l)
+	require.NoError(t, err)
+	require.NoError(t, rec.Start(appCtx))
+
+	// 等待 parser 开始拉流。
+	select {
+	case <-p.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("parser 未及时启动")
+	}
+
+	closeReturned := make(chan struct{})
+	go func() {
+		rec.CloseAndWait()
+		close(closeReturned)
+	}()
+
+	// 确认 parser.Stop() 已触发，且 parser 退出前 CloseAndWait 不会提前返回。
+	select {
+	case <-p.stopCalled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("CloseAndWait 未调用 parser.Stop()")
+	}
+	select {
+	case <-closeReturned:
+		t.Fatal("parser 退出前 CloseAndWait 不应返回")
+	default:
+	}
+
+	// 放行 parser 退出；随后 custom_commandline 会启动并故意保持阻塞。
+	close(p.release)
+	select {
+	case <-cmdStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("custom_commandline 未启动")
+	}
+
+	// 即使 custom_commandline 持续阻塞，CloseAndWait 也必须立即返回，不卡死关闭屏障。
+	select {
+	case <-closeReturned:
+	case <-time.After(3 * time.Second):
+		close(releaseCmd)
+		t.Fatal("CloseAndWait 被阻塞中的 custom_commandline 卡住")
+	}
+
+	// 放行后台 custom_commandline，确保 goroutine 正常收尾无泄漏。
+	close(releaseCmd)
+	select {
+	case <-cmdFinished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("后台 custom_commandline 未按预期结束")
+	}
+}
+
+func TestRecorderAsyncCustomCommandlineAllocatesUniqueFileNameForNextRecording(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	outDir := t.TempDir()
+	cfg := configs.NewConfig()
+	cfg.OutPutPath = outDir
+	cfg.OutputTmpl = `{{ .RoomName }}.flv`
+	cfg.Feature.DownloaderType = configs.DownloaderNative
+	cfg.OnRecordFinished.CustomCommandline = `echo {{ .FileName }}`
+	cfg.OnRecordFinished.DeleteFlvAfterConvert = true
+	configs.SetCurrentConfig(cfg)
+	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
+
+	ctrl := gomock.NewController(t)
+	l := livemock.NewMockLive(ctrl)
+	logger := livelogger.New(0, logrus.Fields{"test": t.Name()})
+	streamURL := &url.URL{Scheme: "https", Host: "example.com", Path: "/stream.flv"}
+
+	l.EXPECT().GetRawUrl().Return("https://example.com/room").AnyTimes()
+	l.EXPECT().GetPlatformCNName().Return("测试平台").AnyTimes()
+	l.EXPECT().GetStreamInfos().Return([]*live.StreamUrlInfo{{Url: streamURL, Format: "flv"}}, nil).AnyTimes()
+	l.EXPECT().GetLogger().Return(logger).AnyTimes()
+	l.EXPECT().GetOptions().Return(&live.Options{}).AnyTimes()
+
+	cache := simplecache.New[live.Live, *live.Info]()
+	cache.Set(l, &live.Info{Live: l, HostName: "主播", RoomName: "固定模板房间"})
+
+	ed := eventsmock.NewMockDispatcher(ctrl)
+	ed.EXPECT().DispatchEvent(gomock.Any()).AnyTimes()
+
+	inst := &instance.Instance{
+		Cache:           cache,
+		EventDispatcher: ed,
+	}
+	appCtx, appCancel := context.WithCancel(context.WithValue(context.Background(), instance.Key, inst))
+	defer appCancel()
+	inst.Ctx = appCtx
+
+	var (
+		recordedFilesMu sync.Mutex
+		recordedFiles   []string
+		p1              = &blockingStreamParser{started: make(chan struct{}), stopCalled: make(chan struct{}), release: make(chan struct{})}
+		p2              = &blockingStreamParser{started: make(chan struct{}), stopCalled: make(chan struct{}), release: make(chan struct{})}
+		parserCount     int
+	)
+	backupNewParser := newParser
+	newParser = func(*url.URL, configs.DownloaderType, map[string]string, *livelogger.LiveLogger) (parser.Parser, error) {
+		parserCount++
+		if parserCount == 1 {
+			return &recordingPathCaptureParser{inner: p1, onFile: func(f string) {
+				recordedFilesMu.Lock()
+				recordedFiles = append(recordedFiles, f)
+				recordedFilesMu.Unlock()
+			}}, nil
+		}
+		return &recordingPathCaptureParser{inner: p2, onFile: func(f string) {
+			recordedFilesMu.Lock()
+			recordedFiles = append(recordedFiles, f)
+			recordedFilesMu.Unlock()
+		}}, nil
+	}
+	t.Cleanup(func() { newParser = backupNewParser })
+
+	cmd1Started := make(chan struct{})
+	releaseCmd1 := make(chan struct{})
+	cmd1Finished := make(chan struct{})
+	cmd2Finished := make(chan struct{})
+	var cmdCount int
+	var cmdMu sync.Mutex
+	backupRunCustomCommand := runCustomCommand
+	runCustomCommand = func(cmdCtx context.Context, _ string, _ []string) error {
+		cmdMu.Lock()
+		cmdCount++
+		idx := cmdCount
+		cmdMu.Unlock()
+		if idx == 1 {
+			close(cmd1Started)
+			defer close(cmd1Finished)
+			select {
+			case <-releaseCmd1:
+				return nil
+			case <-cmdCtx.Done():
+				return cmdCtx.Err()
+			}
+		}
+		defer close(cmd2Finished)
+		return nil
+	}
+	t.Cleanup(func() { runCustomCommand = backupRunCustomCommand })
+
+	// 1. 第 1 轮录制：使用模拟短生命周期的请求 context，验证异步命令仍继承应用级 inst.Ctx。
+	reqCtx1, reqCancel1 := context.WithCancel(appCtx)
+	rec1, err := NewRecorder(reqCtx1, l)
+	require.NoError(t, err)
+	require.NoError(t, rec1.Start(reqCtx1))
+	<-p1.started
+
+	close1Done := make(chan struct{})
+	go func() {
+		rec1.CloseAndWait()
+		close(close1Done)
+	}()
+	<-p1.stopCalled
+	close(p1.release)
+	<-cmd1Started
+	<-close1Done
+	reqCancel1() // 模拟 HTTP 请求结束，不应影响后台 custom_commandline
+
+	// 2. 在第 1 轮后台 custom_commandline 尚未结束时立即启动第 2 轮录制。
+	rec2, err := NewRecorder(appCtx, l)
+	require.NoError(t, err)
+	require.NoError(t, rec2.Start(appCtx))
+	<-p2.started
+
+	recordedFilesMu.Lock()
+	require.Len(t, recordedFiles, 2)
+	firstFile, secondFile := recordedFiles[0], recordedFiles[1]
+	recordedFilesMu.Unlock()
+	assert.NotEqual(t, firstFile, secondFile, "旧后处理占用期间，新一轮录制必须获得独占输出路径")
+	assert.True(t, strings.HasSuffix(secondFile, "_1.flv"))
+
+	// 3. 放行第 1 轮后台命令并触发 DeleteFlvAfterConvert：只能删除第 1 轮文件，第 2 轮文件必须完好无损。
+	close(releaseCmd1)
+	<-cmd1Finished
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(firstFile)
+		return os.IsNotExist(statErr)
+	}, 3*time.Second, 10*time.Millisecond, "第 1 轮源文件应在后处理成功后被删除")
+	fi, err := os.Stat(secondFile)
+	require.NoError(t, err, "第 1 轮后处理绝不能误删第 2 轮正在录制的独占文件")
+	assert.Greater(t, fi.Size(), int64(0))
+
+	// 4. 清理第 2 轮录制与后台任务。
+	close2Done := make(chan struct{})
+	go func() {
+		rec2.CloseAndWait()
+		close(close2Done)
+	}()
+	<-p2.stopCalled
+	close(p2.release)
+	<-close2Done
+	<-cmd2Finished
+}
+
+type recordingPathCaptureParser struct {
+	inner  *blockingStreamParser
+	onFile func(string)
+}
+
+func (p *recordingPathCaptureParser) ParseLiveStream(ctx context.Context, info *live.StreamUrlInfo, l live.Live, file string) error {
+	p.onFile(file)
+	return p.inner.ParseLiveStream(ctx, info, l, file)
+}
+
+func (p *recordingPathCaptureParser) Stop() error {
+	return p.inner.Stop()
+}
+
+func TestRecorderCloseDuringBeginAndPendingStatesDoesNotDeadlock(t *testing.T) {
+	t.Run("begin状态调用CloseAndWait直接返回", func(t *testing.T) {
+		r := &recorder{
+			state:      begin,
+			stop:       make(chan struct{}),
+			done:       make(chan struct{}),
+			parserLock: new(sync.RWMutex),
+		}
+		r.CloseAndWait()
+		select {
+		case <-r.stop:
+		default:
+			t.Fatal("begin 态关闭后应关闭 r.stop")
+		}
+		select {
+		case <-r.done:
+		default:
+			t.Fatal("begin 态关闭后应关闭 r.done")
+		}
+	})
+
+	t.Run("pending状态调用CloseAndWait能触发停止并正常退出", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		liveMock := livemock.NewMockLive(ctrl)
+		ed := eventsmock.NewMockDispatcher(ctrl)
+		liveMock.EXPECT().GetLogger().Return(livelogger.New(0, nil))
+		ed.EXPECT().DispatchEvent(events.NewEvent(RecorderStop, liveMock))
+
+		r := &recorder{
+			Live:       liveMock,
+			ed:         ed,
+			state:      pending,
+			stop:       make(chan struct{}),
+			done:       make(chan struct{}),
+			parserLock: new(sync.RWMutex),
+		}
+		closeDone := make(chan struct{})
+		go func() {
+			r.CloseAndWait()
+			close(closeDone)
+		}()
+
+		select {
+		case <-r.stop:
+		case <-time.After(time.Second):
+			t.Fatal("pending 态下 Close() 被忽略，未关闭 r.stop")
+		}
+		close(r.done)
+		select {
+		case <-closeDone:
+		case <-time.After(time.Second):
+			t.Fatal("pending 态下 CloseAndWait 未在 done 关闭后返回")
+		}
+	})
+}
+
+func TestRecorderCloseAndWaitTimesOutWhenRunStuck(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	liveMock := livemock.NewMockLive(ctrl)
+	ed := eventsmock.NewMockDispatcher(ctrl)
+	liveMock.EXPECT().GetLogger().Return(livelogger.New(0, nil)).AnyTimes()
+	ed.EXPECT().DispatchEvent(events.NewEvent(RecorderStop, liveMock))
+
+	backupTimeout := closeAndWaitTimeout
+	closeAndWaitTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { closeAndWaitTimeout = backupTimeout })
+
+	r := &recorder{
+		Live:       liveMock,
+		ed:         ed,
+		state:      running,
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}), // 故意不关闭，模拟底层进程异常卡死
+		parserLock: new(sync.RWMutex),
+	}
+	returned := make(chan struct{})
+	go func() {
+		r.CloseAndWait()
+		close(returned)
+	}()
+
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("run 卡死时 CloseAndWait 未按兜底超时返回")
+	}
+}
+
+func TestRecorderCloseForRestartWaitsPastCloseAndWaitTimeout(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	liveMock := livemock.NewMockLive(ctrl)
+	ed := eventsmock.NewMockDispatcher(ctrl)
+	liveMock.EXPECT().GetLogger().Return(livelogger.New(0, nil)).AnyTimes()
+	ed.EXPECT().DispatchEvent(events.NewEvent(RecorderStop, liveMock))
+
+	backupTimeout := closeAndWaitTimeout
+	closeAndWaitTimeout = 15 * time.Millisecond
+	t.Cleanup(func() { closeAndWaitTimeout = backupTimeout })
+
+	r := &recorder{
+		Live:       liveMock,
+		ed:         ed,
+		state:      running,
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+		parserLock: new(sync.RWMutex),
+		pipelineState: &pipelineSharedState{
+			sourceNames: make(map[string]bool),
+		},
+	}
+
+	resultCh := make(chan []notify.RecordingFileDetail, 1)
+	go func() {
+		resultCh <- r.CloseForRestart()
+	}()
+
+	<-r.stop
+	// 超过 closeAndWaitTimeout 后，只要 r.done 尚未关闭，CloseForRestart 仍不能提前返回。
+	select {
+	case <-resultCh:
+		t.Fatal("r.done 未关闭前 CloseForRestart 不应受 CloseAndWait 超时影响而提前返回")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// 模拟旧 run() 较晚完成最后一个文件累积后退出。
+	r.recordedFilesMu.Lock()
+	r.recordedFiles = append(r.recordedFiles, notify.RecordingFileDetail{Name: "late-segment.flv", Size: 1024})
+	r.recordedFilesMu.Unlock()
+	close(r.done)
+
+	select {
+	case files := <-resultCh:
+		require.Len(t, files, 1)
+		assert.Equal(t, "late-segment.flv", files[0].Name)
+	case <-time.After(time.Second):
+		t.Fatal("r.done 关闭后 CloseForRestart 未及时返回")
+	}
+}
+
+type parserInstalledAfterClose struct {
+	stopped bool
+}
+
+func (p *parserInstalledAfterClose) ParseLiveStream(context.Context, *live.StreamUrlInfo, live.Live, string) error {
+	return nil
+}
+
+func (p *parserInstalledAfterClose) Stop() error {
+	p.stopped = true
+	return nil
+}
+
+func TestRecorderRejectsParserInstalledAfterClose(t *testing.T) {
+	r := &recorder{state: stopped, parserLock: new(sync.RWMutex)}
+	p := &parserInstalledAfterClose{}
+
+	assert.False(t, r.setAndCloseParser(p))
+	assert.True(t, p.stopped, "关闭后的新 parser 应立即停止")
+	assert.Nil(t, r.getParser())
+}
 
 func TestSetAndCloseParserRejectsParserCreatedAfterRecorderClosed(t *testing.T) {
 	ctrl := gomock.NewController(t)
@@ -71,11 +560,10 @@ func TestTryRecordStopsWithoutPanicWhenFilenameRenderFails(t *testing.T) {
 
 	// 渲染失败时 recorder 应请求 manager 仅回收自身，而不是错误派发 LiveEnd。
 	ed := eventsmock.NewMockDispatcher(ctrl)
-	ed.EXPECT().DispatchEvent(events.NewEvent(RecorderStopRequested, l))
-
 	cache := simplecache.New[live.Live, *live.Info]()
 	cache.Set(l, &live.Info{Live: l})
 	r := &recorder{Live: l, cache: cache, ed: ed}
+	ed.EXPECT().DispatchEvent(events.NewEventWithSource(RecorderStopRequested, l, r))
 
 	r.tryRecord(context.Background())
 
@@ -776,12 +1264,12 @@ type stubDanmakuRecorder struct {
 	stopped    bool
 }
 
-func (s *stubDanmakuRecorder) Start(context.Context) error                        { return nil }
-func (s *stubDanmakuRecorder) Stop()                                              { s.stopped = true }
-func (s *stubDanmakuRecorder) OutputFile() string                                 { return s.outputFile }
-func (s *stubDanmakuRecorder) GetCount() int                                      { return 0 }
-func (s *stubDanmakuRecorder) IsRunning() bool                                    { return !s.stopped }
-func (s *stubDanmakuRecorder) GetStatus() map[string]interface{}                  { return nil }
+func (s *stubDanmakuRecorder) Start(context.Context) error                           { return nil }
+func (s *stubDanmakuRecorder) Stop()                                                 { s.stopped = true }
+func (s *stubDanmakuRecorder) OutputFile() string                                    { return s.outputFile }
+func (s *stubDanmakuRecorder) GetCount() int                                         { return 0 }
+func (s *stubDanmakuRecorder) IsRunning() bool                                       { return !s.stopped }
+func (s *stubDanmakuRecorder) GetStatus() map[string]interface{}                     { return nil }
 func (s *stubDanmakuRecorder) SetBroadcastCallback(danmaku.DanmakuBroadcastCallback) {}
 
 func setupTryRecordCleanupTest(

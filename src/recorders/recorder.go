@@ -144,13 +144,99 @@ var (
 	validateOutputFilePath = utils.ValidateOutputFilePath
 
 	isBililiveRecorderAvailable = bililive_recorder.IsAvailable
+
+	runCustomCommand = func(ctx context.Context, bash string, args []string) error {
+		cmd := exec.CommandContext(ctx, bash, args...)
+		// 跟随全局 Debug 开关输出
+		cmd.Stdout = utils.NewDebugControlledWriter(os.Stdout)
+		cmd.Stderr = utils.NewDebugControlledWriter(os.Stderr)
+		return cmd.Run()
+	}
+
+	// closeAndWaitTimeout 是 CloseAndWait 等待 run() 退出的兜底超时。
+	// 正常情况下 parser.Stop() 会快速终止录制（FFmpeg 最长 3s 后强杀），
+	// 该兜底上限用于防止异常挂死的底层进程永久锁死关闭屏障、同房间重启与优雅更新。
+	closeAndWaitTimeout = 30 * time.Second
+
+	customCmdInFlightMu    sync.Mutex
+	customCmdInFlightPaths = make(map[string]int)
 )
 
-func defaultExecCommand(name string, args []string, stdout, stderr io.Writer) error {
-	cmd := exec.Command(name, args...)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	return cmd.Run()
+func normalizePostProcessPath(path string) string {
+	cleaned := filepath.Clean(path)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = filepath.Clean(abs)
+	}
+	if runtime.GOOS == "windows" {
+		cleaned = strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+// acquireCustomCmdPath 在关闭屏障解除前登记正在由后台 custom_commandline 处理的文件路径，
+// 返回幂等的释放函数。
+func acquireCustomCmdPath(path string) func() {
+	key := normalizePostProcessPath(path)
+	customCmdInFlightMu.Lock()
+	customCmdInFlightPaths[key]++
+	customCmdInFlightMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			customCmdInFlightMu.Lock()
+			if customCmdInFlightPaths[key] <= 1 {
+				delete(customCmdInFlightPaths, key)
+			} else {
+				customCmdInFlightPaths[key]--
+			}
+			customCmdInFlightMu.Unlock()
+		})
+	}
+}
+
+// resolveAvailableOutputFileName 检查目标输出路径是否正被异步 custom_commandline 占用。
+// 若未被占用则原样返回；若正被后台后处理占用，则为新一轮录制分配带数字后缀的独占路径，
+// 防止新 parser 覆盖旧文件或旧命令执行 DeleteFlvAfterConvert 时误删新录制文件。
+func resolveAvailableOutputFileName(fileName string) string {
+	customCmdInFlightMu.Lock()
+	defer customCmdInFlightMu.Unlock()
+
+	key := normalizePostProcessPath(fileName)
+	if customCmdInFlightPaths[key] == 0 {
+		return fileName
+	}
+
+	ext := filepath.Ext(fileName)
+	base := strings.TrimSuffix(fileName, ext)
+	for i := 1; ; i++ {
+		candidate := fmt.Sprintf("%s_%d%s", base, i, ext)
+		candKey := normalizePostProcessPath(candidate)
+		if customCmdInFlightPaths[candKey] > 0 {
+			continue
+		}
+		if _, err := os.Stat(candidate); err == nil {
+			continue
+		}
+		return candidate
+	}
+}
+
+func cloneLiveInfoForPostProcess(info *live.Info) *live.Info {
+	if info == nil {
+		return nil
+	}
+	cloned := *info
+	if len(info.AvailableStreams) > 0 {
+		cloned.AvailableStreams = make([]*live.AvailableStreamInfo, len(info.AvailableStreams))
+		for i, s := range info.AvailableStreams {
+			if s != nil {
+				sCopy := *s
+				cloned.AvailableStreams[i] = &sCopy
+			}
+		}
+	}
+	return &cloned
 }
 
 // videoExtensions 用于匹配弹幕文件对应的视频文件
@@ -248,19 +334,98 @@ func findBililiveRecorderOutputFiles(expectedFileName string) []string {
 	return validFiles
 }
 
-// removeEmptyRecordingOutputs 清理 0 字节的录制输出文件（含录播姬的空分段文件）。
-func removeEmptyRecordingOutputs(fileName string, downloaderType configs.DownloaderType) {
-	removeEmptyFile(fileName)
-	if downloaderType == configs.DownloaderBililiveRecorder {
-		for _, partFile := range findBililiveRecorderOutputFiles(fileName) {
-			removeEmptyFile(partFile)
-		}
-	}
+// outputFileModTimeSkew 容忍操作系统粗粒度文件时钟（如 Linux coarse timer / Windows 文件时间 tick）
+// 导致的新建文件 ModTime 略早于 Go 高精度 time.Now() 的微小偏差，仅用于未采集基线快照时的回退校验。
+const outputFileModTimeSkew = 50 * time.Millisecond
+
+// outputFileSnapshot 记录本轮录制开始前磁盘上已存在文件的大小与修改时间，
+// 用于在复用输出文件名时区分残留旧文件与本次录制新写入或更新的文件。
+type outputFileSnapshot struct {
+	size    int64
+	modTime time.Time
 }
 
 type fileFingerprint struct {
 	size    int64
 	modTime time.Time
+}
+
+type currentOutputFile struct {
+	expectedPath string
+	actualPath   string
+	size         int64
+	exists       bool
+	hasData      bool
+}
+
+func statOutputFile(path string) (int64, time.Time, bool) {
+	fileInfo, err := os.Stat(path)
+	if err != nil || fileInfo.IsDir() {
+		return 0, time.Time{}, false
+	}
+	return fileInfo.Size(), fileInfo.ModTime(), true
+}
+
+// snapshotExistingOutputFiles 采集本轮录制开始前已存在的输出文件快照。
+// 当使用 BililiveRecorder 时同时扫描已有的 _PARTxxx 文件；非录播姬路径仅检查期望路径，避免额外目录遍历。
+func snapshotExistingOutputFiles(expectedFileName string, includeBililiveParts bool) map[string]outputFileSnapshot {
+	baseline := make(map[string]outputFileSnapshot)
+	if size, modTime, ok := statOutputFile(expectedFileName); ok {
+		baseline[expectedFileName] = outputFileSnapshot{size: size, modTime: modTime}
+	}
+	if includeBililiveParts {
+		for _, partPath := range findBililiveRecorderOutputFiles(expectedFileName) {
+			if size, modTime, ok := statOutputFile(partPath); ok {
+				baseline[partPath] = outputFileSnapshot{size: size, modTime: modTime}
+			}
+		}
+	}
+	return baseline
+}
+
+// isOutputFileFromCurrentSession 判断文件是否属于本次录制产生或更新的文件：
+//   - 若已采集本轮启动前基线快照（baseline != nil）：
+//     启动后新建的文件（不在基线中）直接视为本次文件，避免 1s/2s 精度文件系统截断与时钟回拨导致误过滤；
+//     启动前已存在的文件仅在大小或修改时间发生变化时才视为本次录制写入，防止旧残留文件被误判为正在录制。
+//   - 若未采集基线（baseline == nil，如直接构造结构体测试时）：
+//     回退到基于 minModTime（含微小粗时钟容差）的修改时间校验。
+func isOutputFileFromCurrentSession(path string, size int64, modTime time.Time, minModTime time.Time, baseline map[string]outputFileSnapshot) bool {
+	if baseline != nil {
+		prev, existedBefore := baseline[path]
+		if !existedBefore {
+			return true
+		}
+		return size != prev.size || !modTime.Equal(prev.modTime)
+	}
+	if minModTime.IsZero() {
+		return true
+	}
+	return !modTime.Before(minModTime.Add(-outputFileModTimeSkew))
+}
+
+func inspectBililiveRecorderOutputFiles(expectedFileName string, minModTime time.Time, baseline map[string]outputFileSnapshot) (latestPath string, latestSize int64, exists bool, hasData bool) {
+	partFiles := findBililiveRecorderOutputFiles(expectedFileName)
+	for i := len(partFiles) - 1; i >= 0; i-- {
+		size, modTime, ok := statOutputFile(partFiles[i])
+		if !ok {
+			continue
+		}
+		if !isOutputFileFromCurrentSession(partFiles[i], size, modTime, minModTime, baseline) {
+			continue
+		}
+		if !exists {
+			latestPath = partFiles[i]
+			latestSize = size
+			exists = true
+		}
+		if size > 0 {
+			hasData = true
+		}
+		if exists && hasData {
+			break
+		}
+	}
+	return
 }
 
 func appendFileNameSuffix(fileName, suffix string) string {
@@ -360,17 +525,6 @@ func validateOutputFilePaths(paths []string) error {
 	return nil
 }
 
-// outputFileModTimeSkew 容忍操作系统粗粒度文件时钟（如 Linux coarse timer / Windows 文件时间 tick）
-// 导致的新建文件 ModTime 略早于 Go 高精度 time.Now() 的微小偏差，仅用于未采集基线快照时的回退校验。
-const outputFileModTimeSkew = 50 * time.Millisecond
-
-// outputFileSnapshot 记录本轮录制开始前磁盘上已存在文件的大小与修改时间，
-// 用于在复用输出文件名时区分残留旧文件与本次录制新写入或更新的文件。
-type outputFileSnapshot struct {
-	size    int64
-	modTime time.Time
-}
-
 // snapshotExistingOutputs 在 ParseLiveStream 开始前记录目标基础文件及既有录播姬分段文件快照，
 // 用于在解析返回错误时区分“本次尝试新建/修改的输出”与“复用路径残留的历史旧文件”。
 func snapshotExistingOutputs(fileName string, downloaderType configs.DownloaderType) map[string]fileFingerprint {
@@ -463,7 +617,10 @@ func (r *recorder) runCustomCommandline(cfg *configs.Config, info *live.Info, cm
 		r.getLogger().WithError(errCmdTmpl).Error("custom commandline parse failure")
 		return
 	}
+	r.runCustomCommandlineWithContext(context.Background(), customTmpl, info, ffmpegPath, outputFiles, deleteSource)
+}
 
+func (r *recorder) runCustomCommandlineWithContext(ctx context.Context, customTmpl *template.Template, info *live.Info, ffmpegPath string, outputFiles []string, deleteSource bool) {
 	var bash string
 	var argsPrefix []string
 	if runtime.GOOS == "windows" {
@@ -472,11 +629,6 @@ func (r *recorder) runCustomCommandline(cfg *configs.Config, info *live.Info, cm
 	} else {
 		bash = "sh"
 		argsPrefix = []string{"-c"}
-	}
-
-	execCmd := r.execCommand
-	if execCmd == nil {
-		execCmd = defaultExecCommand
 	}
 
 	stdout := utils.NewDebugControlledWriter(os.Stdout)
@@ -498,7 +650,13 @@ func (r *recorder) runCustomCommandline(cfg *configs.Config, info *live.Info, cm
 		renderedCmd := buf.String()
 		args := append(append([]string{}, argsPrefix...), renderedCmd)
 		r.getLogger().Debugf("start executing custom_commandline for %s: %s", filepath.Base(outputFile), renderedCmd)
-		if execErr := execCmd(bash, args, stdout, stderr); execErr != nil {
+		var execErr error
+		if r.execCommand != nil {
+			execErr = r.execCommand(bash, args, stdout, stderr)
+		} else {
+			execErr = runCustomCommand(ctx, bash, args)
+		}
+		if execErr != nil {
 			r.getLogger().WithError(execErr).Debugf("custom commandline execute failure (%s %s)\n", bash, strings.Join(args, " "))
 			continue
 		}
@@ -511,82 +669,14 @@ func (r *recorder) runCustomCommandline(cfg *configs.Config, info *live.Info, cm
 	}
 }
 
-type currentOutputFile struct {
-	expectedPath string
-	actualPath   string
-	size         int64
-	exists       bool
-	hasData      bool
-}
-
-func statOutputFile(path string) (int64, time.Time, bool) {
-	fileInfo, err := os.Stat(path)
-	if err != nil || fileInfo.IsDir() {
-		return 0, time.Time{}, false
-	}
-	return fileInfo.Size(), fileInfo.ModTime(), true
-}
-
-// snapshotExistingOutputFiles 采集本轮录制开始前已存在的输出文件快照。
-// 当使用 BililiveRecorder 时同时扫描已有的 _PARTxxx 文件；非录播姬路径仅检查期望路径，避免额外目录遍历。
-func snapshotExistingOutputFiles(expectedFileName string, includeBililiveParts bool) map[string]outputFileSnapshot {
-	baseline := make(map[string]outputFileSnapshot)
-	if size, modTime, ok := statOutputFile(expectedFileName); ok {
-		baseline[expectedFileName] = outputFileSnapshot{size: size, modTime: modTime}
-	}
-	if includeBililiveParts {
-		for _, partPath := range findBililiveRecorderOutputFiles(expectedFileName) {
-			if size, modTime, ok := statOutputFile(partPath); ok {
-				baseline[partPath] = outputFileSnapshot{size: size, modTime: modTime}
-			}
+// removeEmptyRecordingOutputs 清理 0 字节的录制输出文件（含录播姬的空分段文件）。
+func removeEmptyRecordingOutputs(fileName string, downloaderType configs.DownloaderType) {
+	removeEmptyFile(fileName)
+	if downloaderType == configs.DownloaderBililiveRecorder {
+		for _, partFile := range findBililiveRecorderOutputFiles(fileName) {
+			removeEmptyFile(partFile)
 		}
 	}
-	return baseline
-}
-
-// isOutputFileFromCurrentSession 判断文件是否属于本次录制产生或更新的文件：
-//   - 若已采集本轮启动前基线快照（baseline != nil）：
-//     启动后新建的文件（不在基线中）直接视为本次文件，避免 1s/2s 精度文件系统截断与时钟回拨导致误过滤；
-//     启动前已存在的文件仅在大小或修改时间发生变化时才视为本次录制写入，防止旧残留文件被误判为正在录制。
-//   - 若未采集基线（baseline == nil，如直接构造结构体测试时）：
-//     回退到基于 minModTime（含微小粗时钟容差）的修改时间校验。
-func isOutputFileFromCurrentSession(path string, size int64, modTime time.Time, minModTime time.Time, baseline map[string]outputFileSnapshot) bool {
-	if baseline != nil {
-		prev, existedBefore := baseline[path]
-		if !existedBefore {
-			return true
-		}
-		return size != prev.size || !modTime.Equal(prev.modTime)
-	}
-	if minModTime.IsZero() {
-		return true
-	}
-	return !modTime.Before(minModTime.Add(-outputFileModTimeSkew))
-}
-
-func inspectBililiveRecorderOutputFiles(expectedFileName string, minModTime time.Time, baseline map[string]outputFileSnapshot) (latestPath string, latestSize int64, exists bool, hasData bool) {
-	partFiles := findBililiveRecorderOutputFiles(expectedFileName)
-	for i := len(partFiles) - 1; i >= 0; i-- {
-		size, modTime, ok := statOutputFile(partFiles[i])
-		if !ok {
-			continue
-		}
-		if !isOutputFileFromCurrentSession(partFiles[i], size, modTime, minModTime, baseline) {
-			continue
-		}
-		if !exists {
-			latestPath = partFiles[i]
-			latestSize = size
-			exists = true
-		}
-		if size > 0 {
-			hasData = true
-		}
-		if exists && hasData {
-			break
-		}
-	}
-	return
 }
 
 // resolveParserName 根据下载器类型返回实际使用的 parser 名称
@@ -645,6 +735,9 @@ type Recorder interface {
 	StartTime() time.Time
 	GetStatus() (map[string]interface{}, error)
 	Close()
+	// CloseAndWait 关闭 recorder，并等待录制循环（parser 停止、弹幕停止与文件累积）退出；
+	// 异步后处理（Pipeline 与 custom_commandline）在后台执行，不阻塞关闭屏障。
+	CloseAndWait()
 	// GetParserPID 获取当前 parser 进程的 PID
 	// 如果 parser 未启动或不支持 PID 获取，返回 0
 	GetParserPID() int
@@ -687,15 +780,15 @@ var (
 // 分段重启时新旧 recorder 通过 redirect 链共享同一份状态，
 // 确保旧任务的回调能正确递减新 recorder 的计数器
 type pipelineSharedState struct {
-	mu             sync.Mutex
-	pendingCount   int                          // 尚未完成的 Pipeline 任务数
-	enqueued       bool                         // 是否有 Pipeline 任务已入队
-	summarySent    bool                         // 摘要是否已发送（幂等保护）
-	runExited      bool                         // run() 是否已退出（defer 中置位，回调中检查）
-	details        []notify.RecordingFileDetail // 收集的文件详情
-	sourceNames    map[string]bool              // 被 Pipeline 消费的原始文件名（用于合并时排除已删除的源文件）
-	onAllTasksDone func()                       // 所有任务完成时的回调（分段重启时设置）
-	suppressSummary bool                        // 为 true 时，run() 退出不推送摘要（分段重启场景），用 mu 保护
+	mu              sync.Mutex
+	pendingCount    int                                 // 尚未完成的 Pipeline 任务数
+	enqueued        bool                                // 是否有 Pipeline 任务已入队
+	summarySent     bool                                // 摘要是否已发送（幂等保护）
+	runExited       bool                                // run() 是否已退出（defer 中置位，回调中检查）
+	details         []notify.RecordingFileDetail        // 收集的文件详情
+	sourceNames     map[string]bool                     // 被 Pipeline 消费的原始文件名（用于合并时排除已删除的源文件）
+	onAllTasksDone  func()                              // 所有任务完成时的回调（分段重启时设置）
+	suppressSummary bool                                // 为 true 时，run() 退出不推送摘要（分段重启场景），用 mu 保护
 	redirectedTo    atomic.Pointer[pipelineSharedState] // 分段重启时重定向到新 recorder 的共享状态
 }
 
@@ -802,15 +895,14 @@ func NewRecorder(ctx context.Context, live live.Live) (Recorder, error) {
 	inst := instance.GetInstance(ctx)
 
 	r := &recorder{
-		Live:        live,
-		cache:       inst.Cache,
-		startTime:   time.Now(),
-		ed:          inst.EventDispatcher.(events.Dispatcher),
-		state:       begin,
-		stop:        make(chan struct{}),
-		done:        make(chan struct{}),
-		parserLock:  new(sync.RWMutex),
-		execCommand: defaultExecCommand,
+		Live:       live,
+		cache:      inst.Cache,
+		startTime:  time.Now(),
+		ed:         inst.EventDispatcher.(events.Dispatcher),
+		state:      begin,
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+		parserLock: new(sync.RWMutex),
 		pipelineState: &pipelineSharedState{
 			sourceNames: make(map[string]bool),
 		},
@@ -847,6 +939,10 @@ func (r *recorder) resolveSummaryHostName() (string, bool) {
 }
 
 func (r *recorder) tryRecord(ctx context.Context) {
+	r.tryRecordWithPostProcessContext(ctx, ctx)
+}
+
+func (r *recorder) tryRecordWithPostProcessContext(ctx, postProcessCtx context.Context) {
 	// 每次重试前重置探测状态，避免上次录制的旧数据残留
 	// （例如上次探测成功但本次流分辨率已变化）
 	r.actualStreamInfo.Store(nil)
@@ -938,7 +1034,7 @@ func (r *recorder) tryRecord(ctx context.Context) {
 		// 日志刷屏，也不再被误计入活跃录制数；不要派发具有全局直播状态语义的
 		// LiveEnd，否则会错误地提前结束仍在进行的 live session。
 		r.getLogger().WithError(err).Error("failed to render filename, stopping recorder (check out_put_tmpl)")
-		r.ed.DispatchEvent(events.NewEvent(RecorderStopRequested, r.Live))
+		r.ed.DispatchEvent(events.NewEventWithSource(RecorderStopRequested, r.Live, r))
 		return
 	}
 	// 使用层级配置的 OutPutPath
@@ -967,6 +1063,9 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	if info.AudioOnly {
 		fileName = replaceFileExt(fileName, ".aac")
 	}
+
+	// 若同一输出路径正被旧轮次的异步 custom_commandline 处理，自动分配独占路径避免读写/删除冲突。
+	fileName = resolveAvailableOutputFileName(fileName)
 
 	// 使用层级配置的下载器类型，并基于实际生效的解析器和后处理配置校验输出路径兼容性
 	downloaderType := resolvedConfig.Feature.GetEffectiveDownloaderType()
@@ -1324,6 +1423,12 @@ func (r *recorder) tryRecord(ctx context.Context) {
 		// 累积录制文件信息（legacy 路径），待录制结束后统一推送摘要
 		r.accumulateRecordedFiles(outputFiles...)
 
+		customTmpl, errCmdTmpl := template.New("custom_commandline").Funcs(utils.GetFuncMap(cfg)).Parse(cmdStr)
+		if errCmdTmpl != nil {
+			r.getLogger().WithError(errCmdTmpl).Error("custom commandline parse failure")
+			return
+		}
+
 		ffmpegPath := ""
 		// legacy custom_commandline 只有在模板确实引用 .Ffmpeg 时才需要等待 / 查找
 		// FFmpeg；纯上传、通知等无关命令不应被首次启动的 FFmpeg 下载阻塞。
@@ -1360,7 +1465,33 @@ func (r *recorder) tryRecord(ctx context.Context) {
 				return
 			}
 		}
-		r.runCustomCommandline(cfg, info, cmdStr, ffmpegPath, outputFiles, resolvedConfig.OnRecordFinished.DeleteFlvAfterConvert)
+
+		// custom_commandline 为用户自定义外部命令，耗时无边界且可能永不退出；
+		// 先在同步阶段登记所有输出文件路径占用（确保早于关闭屏障解除，新一轮录制会自动分配独占路径），
+		// 再放到应用级 context 控制的后台协程执行，避免阻塞 CloseAndWait / CloseForRestart。
+		infoSnapshot := cloneLiveInfoForPostProcess(info)
+		deleteFlv := resolvedConfig.OnRecordFinished.DeleteFlvAfterConvert
+		filesToProcess := append([]string(nil), outputFiles...)
+		releaseFns := make([]func(), 0, len(filesToProcess))
+		for _, outputFile := range filesToProcess {
+			releaseFns = append(releaseFns, acquireCustomCmdPath(outputFile))
+		}
+		releaseAllPaths := func() {
+			for _, release := range releaseFns {
+				release()
+			}
+		}
+		cmdBaseCtx := postProcessCtx
+		if inst := instance.GetInstance(postProcessCtx); inst != nil && inst.Ctx != nil {
+			cmdBaseCtx = inst.Ctx
+		} else if r.isUserStopped() {
+			// 未挂载应用级 inst.Ctx 的单测/独立调用场景下，主动停止挽救不应被已取消的局部 ctx 中断。
+			cmdBaseCtx = context.WithoutCancel(postProcessCtx)
+		}
+		bilisentry.GoWithContext(cmdBaseCtx, func(cmdCtx context.Context) {
+			defer releaseAllPaths()
+			r.runCustomCommandlineWithContext(cmdCtx, customTmpl, infoSnapshot, ffmpegPath, filesToProcess, deleteFlv)
+		})
 	} else {
 		// 使用新的 Pipeline 系统处理后处理任务
 		inst := instance.GetInstance(ctx)
@@ -1464,7 +1595,7 @@ func (r *recorder) stopRetryForExplicitOffline(err error) bool {
 		return false
 	}
 	r.getLogger().WithError(err).Info("stream source explicitly reported offline, dispatching LiveEnd")
-	r.ed.DispatchEvent(events.NewEvent(listeners.LiveEnd, r.Live))
+	r.ed.DispatchEvent(events.NewEventWithSource(listeners.LiveEnd, r.Live, r))
 	return true
 }
 
@@ -1612,7 +1743,7 @@ func (r *recorder) run(ctx context.Context) {
 			// tryRecord 返回时 cancel 会停止所有异步操作（如 HLS 探测 goroutine）
 			tryCtx, tryCancel := context.WithCancel(ctx)
 			start := time.Now()
-			r.tryRecord(tryCtx)
+			r.tryRecordWithPostProcessContext(tryCtx, ctx)
 			tryCancel()
 
 			// 按本次尝试是否撑住过更新退避档位：
@@ -1757,8 +1888,8 @@ func (r *recorder) sendAccumulatedSummary() {
 			r.getLogger(),
 			hostName,
 			platform,
-			r.recordedFiles,     // originalFiles（allUploaded 时显示用）
-			merged,              // finalFiles（含未入队分段的文件）
+			r.recordedFiles, // originalFiles（allUploaded 时显示用）
+			merged,          // finalFiles（含未入队分段的文件）
 			outputPath,
 		)
 	} else {
@@ -2003,9 +2134,10 @@ func (r *recorder) getParser() parser.Parser {
 // setAndCloseParser 替换当前 parser，并返回新 parser 是否成功安装。
 //
 // recorder.Close 可能发生在 tryRecord 完成取流、创建 parser 之前。此时 Close
-// 看不到 parser，只能先关闭 r.stop；迟到的 parser 若仍被安装并启动，run 将永远
-// 无法退出，CloseForRestart 也会一直等待 r.done。parserLock 使安装与 Close 的
-// getParser 互斥，并在同一临界区检查 stop，确保关闭不会漏掉正在交接的 parser。
+// 看不到 parser，只能先标记 stopped 并关闭 r.stop；迟到的 parser 若仍被安装并启动，
+// run 将永远无法退出，CloseAndWait/CloseForRestart 也会一直等待 r.done。
+// parserLock 使安装与 Close 的 getParser 互斥，并在同一临界区检查关闭状态，
+// 确保关闭不会漏掉正在交接的 parser。
 func (r *recorder) setAndCloseParser(p parser.Parser) bool {
 	r.parserLock.Lock()
 	defer r.parserLock.Unlock()
@@ -2014,8 +2146,15 @@ func (r *recorder) setAndCloseParser(p parser.Parser) bool {
 			r.getLogger().WithError(err).Warn("failed to end recorder")
 		}
 	}
-	select {
-	case <-r.stop:
+	closed := atomic.LoadUint32(&r.state) == stopped
+	if !closed && r.stop != nil {
+		select {
+		case <-r.stop:
+			closed = true
+		default:
+		}
+	}
+	if closed {
 		if p != nil {
 			if err := p.Stop(); err != nil {
 				r.getLogger().WithError(err).Warn("failed to stop parser created after recorder closed")
@@ -2023,7 +2162,6 @@ func (r *recorder) setAndCloseParser(p parser.Parser) bool {
 		}
 		r.parser = nil
 		return false
-	default:
 	}
 	r.parser = p
 	return true
@@ -2148,10 +2286,34 @@ func (r *recorder) isUserStopped() bool {
 }
 
 func (r *recorder) Close() {
-	if !atomic.CompareAndSwapUint32(&r.state, running, stopped) {
-		return
+	for {
+		state := atomic.LoadUint32(&r.state)
+		if state == stopped {
+			return
+		}
+		if state == begin {
+			// 尚未启动过 run()，直接标记 stopped 并关闭 stop/done，
+			// 避免后续 Start() 再启动或 CloseAndWait() 无限等待。
+			if atomic.CompareAndSwapUint32(&r.state, begin, stopped) {
+				if r.stop != nil {
+					close(r.stop)
+				}
+				if r.done != nil {
+					close(r.done)
+				}
+				return
+			}
+			continue
+		}
+		// pending 与 running 状态均允许平滑切换到 stopped，
+		// 避免 Close() 落在 Start() 的 pending 窗口时被忽略。
+		if atomic.CompareAndSwapUint32(&r.state, state, stopped) {
+			break
+		}
 	}
-	close(r.stop)
+	if r.stop != nil {
+		close(r.stop)
+	}
 	if p := r.getParser(); p != nil {
 		if err := p.Stop(); err != nil {
 			r.getLogger().WithError(err).Warn("failed to end recorder")
@@ -2168,6 +2330,25 @@ func (r *recorder) Close() {
 	r.ed.DispatchEvent(events.NewEvent(RecorderStop, r.Live))
 }
 
+func (r *recorder) CloseAndWait() {
+	r.Close()
+	if r.done == nil {
+		return
+	}
+	timeout := closeAndWaitTimeout
+	if timeout <= 0 {
+		<-r.done
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-r.done:
+	case <-timer.C:
+		r.getLogger().Warnf("等待录制器退出超时（%s），继续解除关闭屏障以避免阻塞", timeout)
+	}
+}
+
 func (r *recorder) CloseForRestart() []notify.RecordingFileDetail {
 	// 先设置重启标记，使 run() 的 defer 跳过 sendAccumulatedSummary，
 	// 避免在 TransferPipelineState 之前发送不含 Pipeline 详情的摘要
@@ -2175,8 +2356,12 @@ func (r *recorder) CloseForRestart() []notify.RecordingFileDetail {
 	r.pipelineState.mu.Lock()
 	r.pipelineState.suppressSummary = true
 	r.pipelineState.mu.Unlock()
+	// CloseForRestart 在新 recorder 已接管且锁已释放后收尾，不占用 closing 屏障；
+	// 必须等待 run() 真正退出（<-r.done），避免受 CloseAndWait 兜底超时影响而漏转最后一个录制文件。
 	r.Close()
-	<-r.done // 等待 run() 完全退出，确保最后一个文件已累积
+	if r.done != nil {
+		<-r.done
+	}
 	r.recordedFilesMu.Lock()
 	defer r.recordedFilesMu.Unlock()
 	r.getLogger().Infof("分段重启：携带 %d 个累积文件传递给新 recorder", len(r.recordedFiles))
