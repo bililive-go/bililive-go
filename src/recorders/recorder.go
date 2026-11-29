@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -141,6 +142,13 @@ var (
 	isBililiveRecorderAvailable = bililive_recorder.IsAvailable
 )
 
+func defaultExecCommand(name string, args []string, stdout, stderr io.Writer) error {
+	cmd := exec.Command(name, args...)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	return cmd.Run()
+}
+
 // videoExtensions 用于匹配弹幕文件对应的视频文件
 var videoExtensions = []string{".flv", ".mkv", ".ts", ".mp4"}
 
@@ -234,6 +242,11 @@ func findBililiveRecorderOutputFiles(expectedFileName string) []string {
 	}
 
 	return validFiles
+}
+
+type fileFingerprint struct {
+	size    int64
+	modTime time.Time
 }
 
 func appendFileNameSuffix(fileName, suffix string) string {
@@ -342,6 +355,146 @@ const outputFileModTimeSkew = 50 * time.Millisecond
 type outputFileSnapshot struct {
 	size    int64
 	modTime time.Time
+}
+
+// snapshotExistingOutputs 在 ParseLiveStream 开始前记录目标基础文件及既有录播姬分段文件快照，
+// 用于在解析返回错误时区分“本次尝试新建/修改的输出”与“复用路径残留的历史旧文件”。
+func snapshotExistingOutputs(fileName string, downloaderType configs.DownloaderType) map[string]fileFingerprint {
+	snap := make(map[string]fileFingerprint)
+	record := func(path string) {
+		if stat, err := os.Stat(path); err == nil && !stat.IsDir() {
+			snap[path] = fileFingerprint{
+				size:    stat.Size(),
+				modTime: stat.ModTime(),
+			}
+		}
+	}
+	record(fileName)
+	if downloaderType == configs.DownloaderBililiveRecorder {
+		for _, f := range findBililiveRecorderOutputFiles(fileName) {
+			record(f)
+		}
+	}
+	return snap
+}
+
+func isOutputProducedByAttempt(path string, stat os.FileInfo, existingSnap map[string]fileFingerprint) bool {
+	if existingSnap == nil {
+		return true
+	}
+	prev, existed := existingSnap[path]
+	if !existed {
+		return true
+	}
+	return stat.Size() != prev.size || !stat.ModTime().Equal(prev.modTime)
+}
+
+// resolveRecordedOutputFiles 统一解析本次录制实际产出的非空输出文件列表。
+// 当使用录播姬下载器时，会检测 *_PARTXXX 分段文件，并在单分段且未启用 FixFlvAtFirst 时重命名为期望文件名。
+// 当 existingSnap 非 nil（解析失败路径）时，仅返回本次尝试新建或实际更新过的文件，避免误处理复用路径上的历史旧文件。
+func resolveRecordedOutputFiles(fileName string, downloaderType configs.DownloaderType, fixFlvAtFirst bool, logger *livelogger.LiveLogger, existingSnap map[string]fileFingerprint) []string {
+	var outputFiles []string
+	if downloaderType == configs.DownloaderBililiveRecorder {
+		partFiles := findBililiveRecorderOutputFiles(fileName)
+		var validPartFiles []string
+		for _, f := range partFiles {
+			if stat, err := os.Stat(f); err == nil && !stat.IsDir() && stat.Size() > 0 && isOutputProducedByAttempt(f, stat, existingSnap) {
+				validPartFiles = append(validPartFiles, f)
+			}
+		}
+		if len(validPartFiles) > 0 {
+			outputFiles = validPartFiles
+			if logger != nil {
+				logger.Infof("检测到录播姬分段文件: %d 个", len(validPartFiles))
+				for i, f := range validPartFiles {
+					logger.Debugf("  分段 %d: %s", i, f)
+				}
+			}
+
+			// 单文件重命名逻辑：
+			// 1. 仅存在一个分段文件（_PART000）且为非空有效文件
+			// 2. 未启用 FixFlvAtFirst（修复阶段会自行管理分段文件名）
+			// 3. 在错误路径下，若目标基础文件本身为历史旧文件，避免重命名覆盖旧文件
+			_, baseExistedBefore := existingSnap[fileName]
+			if len(partFiles) == 1 && len(validPartFiles) == 1 && !fixFlvAtFirst && !baseExistedBefore {
+				originalFileName := fileName
+				partFileName := validPartFiles[0]
+				if err := os.Rename(partFileName, originalFileName); err != nil {
+					if logger != nil {
+						logger.WithError(err).Warnf("无法将 %s 重命名为 %s，保留原文件名", partFileName, originalFileName)
+					}
+				} else {
+					if logger != nil {
+						logger.Infof("录播姬单文件重命名: %s -> %s", filepath.Base(partFileName), filepath.Base(originalFileName))
+					}
+					outputFiles = []string{originalFileName}
+				}
+			}
+		}
+	}
+
+	if len(outputFiles) == 0 {
+		if stat, err := os.Stat(fileName); err == nil && !stat.IsDir() && stat.Size() > 0 && isOutputProducedByAttempt(fileName, stat, existingSnap) {
+			outputFiles = []string{fileName}
+		}
+	}
+
+	return outputFiles
+}
+
+// runCustomCommandline 按输出文件逐个渲染并执行 legacy custom_commandline 后处理命令。
+func (r *recorder) runCustomCommandline(cfg *configs.Config, info *live.Info, cmdStr string, ffmpegPath string, outputFiles []string, deleteSource bool) {
+	customTmpl, errCmdTmpl := template.New("custom_commandline").Funcs(utils.GetFuncMap(cfg)).Parse(cmdStr)
+	if errCmdTmpl != nil {
+		r.getLogger().WithError(errCmdTmpl).Error("custom commandline parse failure")
+		return
+	}
+
+	var bash string
+	var argsPrefix []string
+	if runtime.GOOS == "windows" {
+		bash = "cmd"
+		argsPrefix = []string{"/C"}
+	} else {
+		bash = "sh"
+		argsPrefix = []string{"-c"}
+	}
+
+	execCmd := r.execCommand
+	if execCmd == nil {
+		execCmd = defaultExecCommand
+	}
+
+	stdout := utils.NewDebugControlledWriter(os.Stdout)
+	stderr := utils.NewDebugControlledWriter(os.Stderr)
+	for _, outputFile := range outputFiles {
+		buf := new(bytes.Buffer)
+		if execErr := customTmpl.Execute(buf, struct {
+			*live.Info
+			FileName string
+			Ffmpeg   string
+		}{
+			Info:     info,
+			FileName: outputFile,
+			Ffmpeg:   ffmpegPath,
+		}); execErr != nil {
+			r.getLogger().WithError(execErr).Errorf("failed to render custom commandline for %s", filepath.Base(outputFile))
+			continue
+		}
+		renderedCmd := buf.String()
+		args := append(append([]string{}, argsPrefix...), renderedCmd)
+		r.getLogger().Debugf("start executing custom_commandline for %s: %s", filepath.Base(outputFile), renderedCmd)
+		if execErr := execCmd(bash, args, stdout, stderr); execErr != nil {
+			r.getLogger().WithError(execErr).Debugf("custom commandline execute failure (%s %s)\n", bash, strings.Join(args, " "))
+			continue
+		}
+		if deleteSource {
+			if removeErr := os.Remove(outputFile); removeErr != nil && !os.IsNotExist(removeErr) {
+				r.getLogger().WithError(removeErr).Warnf("删除源文件失败: %s", outputFile)
+			}
+		}
+		r.getLogger().Debugf("end executing custom_commandline for %s: %s", filepath.Base(outputFile), renderedCmd)
+	}
 }
 
 type currentOutputFile struct {
@@ -625,20 +778,24 @@ type recorder struct {
 	consecutiveFastFailures int
 	everHeldStream          atomic.Bool
 	lastAttemptHeldStream   bool
+
+	// execCommand 执行自定义后处理命令的函数，默认使用 defaultExecCommand，便于单测按实例注入以避免全局数据竞争。
+	execCommand func(name string, args []string, stdout, stderr io.Writer) error
 }
 
 func NewRecorder(ctx context.Context, live live.Live) (Recorder, error) {
 	inst := instance.GetInstance(ctx)
 
 	r := &recorder{
-		Live:       live,
-		cache:      inst.Cache,
-		startTime:  time.Now(),
-		ed:         inst.EventDispatcher.(events.Dispatcher),
-		state:      begin,
-		stop:       make(chan struct{}),
-		done:       make(chan struct{}),
-		parserLock: new(sync.RWMutex),
+		Live:        live,
+		cache:       inst.Cache,
+		startTime:   time.Now(),
+		ed:          inst.EventDispatcher.(events.Dispatcher),
+		state:       begin,
+		stop:        make(chan struct{}),
+		done:        make(chan struct{}),
+		parserLock:  new(sync.RWMutex),
+		execCommand: defaultExecCommand,
 		pipelineState: &pipelineSharedState{
 			sourceNames: make(map[string]bool),
 		},
@@ -1063,6 +1220,9 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	r.setCurrentFilePath(fileName)
 	stopRecordingWatch := r.watchRecordingActive(ctx)
 
+	// 在开始拉流前记录已有同名/分段文件快照，避免解析失败时将复用路径上的历史旧文件误判为本次产出
+	existingOutputs := snapshotExistingOutputs(fileName, downloaderType)
+
 	r.getLogger().Debugln("Start ParseLiveStream(" + url.String() + ", " + fileName + ")")
 	err = r.parser.ParseLiveStream(ctx, streamInfo, r.Live, fileName)
 
@@ -1089,33 +1249,46 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	// 连续秒退则说明源此刻录不了，应该把下一次尝试推后。
 	r.lastAttemptHeldStream = time.Since(parseStartedAt) >= fastFailThreshold
 
-	if err != nil {
+	r.getLogger().Debugln("End ParseLiveStream(" + url.String() + ", " + fileName + ")")
+	var outputFiles []string
+	if err == nil {
+		// 仅在正常结束路径清理 0 字节文件，与原有行为及原生流错误回归测试契约保持一致
+		removeEmptyFile(fileName)
+		outputFiles = resolveRecordedOutputFiles(fileName, downloaderType, resolvedConfig.OnRecordFinished.FixFlvAtFirst, r.getLogger(), nil)
+	} else {
 		r.getLogger().WithError(err).Error("failed to parse live stream")
-		// 先清理 0 字节视频文件，再清理无对应视频文件的残留弹幕，
+		// 先清理 0 字节视频文件，再检测本次尝试产出的非空输出；
 		// 避免 0 字节视频文件被误判为“存在对应视频文件”从而阻碍孤立 .ass 清理。
 		removeEmptyFile(fileName)
-		// 视频流快速失败时（如 404），清理没有对应视频文件的残留弹幕
-		if elapsed := time.Since(parseStartedAt); elapsed < fastFailThreshold {
-			cleanupOrphanedDanmakuFiles(dmFile)
+		outputFiles = resolveRecordedOutputFiles(fileName, downloaderType, resolvedConfig.OnRecordFinished.FixFlvAtFirst, r.getLogger(), existingOutputs)
+		if len(outputFiles) == 0 {
+			// 视频流快速失败时（如 404），清理没有对应视频文件的残留弹幕
+			if elapsed := time.Since(parseStartedAt); elapsed < fastFailThreshold {
+				cleanupOrphanedDanmakuFiles(dmFile)
+			}
+			return
 		}
+		r.getLogger().Warnf("录制结束时发生错误，但检测到 %d 个输出文件，继续后处理", len(outputFiles))
+	}
+
+	// 无有效视频输出时直接跳过后处理，同时不再累积无关联视频的 .ass 弹幕文件
+	if len(outputFiles) == 0 {
+		r.getLogger().Warn("没有找到任何输出文件，跳过后处理")
 		return
 	}
 
-	// 录制成功，累积弹幕文件
+	// 录制产出有效视频文件时，累积弹幕文件
 	if dmFile != "" {
 		if fi, dmErr := os.Stat(dmFile); dmErr == nil && fi.Size() > 0 {
 			r.accumulateRecordedFiles(dmFile)
 		}
 	}
 
-	r.getLogger().Debugln("End ParseLiveStream(" + url.String() + ", " + fileName + ")")
-	removeEmptyFile(fileName)
-
 	// 使用层级配置的 OnRecordFinished
-	cmdStr := strings.Trim(resolvedConfig.OnRecordFinished.CustomCommandline, "")
+	cmdStr := strings.TrimSpace(resolvedConfig.OnRecordFinished.CustomCommandline)
 	if len(cmdStr) > 0 {
 		// 累积录制文件信息（legacy 路径），待录制结束后统一推送摘要
-		r.accumulateRecordedFiles(fileName)
+		r.accumulateRecordedFiles(outputFiles...)
 
 		ffmpegPath := ""
 		// legacy custom_commandline 只有在模板确实引用 .Ffmpeg 时才需要等待 / 查找
@@ -1136,94 +1309,10 @@ func (r *recorder) tryRecord(ctx context.Context) {
 				return
 			}
 		}
-		customTmpl, errCmdTmpl := template.New("custom_commandline").Funcs(utils.GetFuncMap(cfg)).Parse(cmdStr)
-		if errCmdTmpl != nil {
-			r.getLogger().WithError(errCmdTmpl).Error("custom commandline parse failure")
-			return
-		}
-
-		buf := new(bytes.Buffer)
-		if execErr := customTmpl.Execute(buf, struct {
-			*live.Info
-			FileName string
-			Ffmpeg   string
-		}{
-			Info:     info,
-			FileName: fileName,
-			Ffmpeg:   ffmpegPath,
-		}); execErr != nil {
-			r.getLogger().WithError(execErr).Errorln("failed to render custom commandline")
-			return
-		}
-		bash := ""
-		args := []string{}
-		switch runtime.GOOS {
-		case "linux":
-			bash = "sh"
-			args = []string{"-c"}
-		case "windows":
-			bash = "cmd"
-			args = []string{"/C"}
-		default:
-			r.getLogger().Warnln("Unsupport system ", runtime.GOOS)
-		}
-		args = append(args, buf.String())
-		r.getLogger().Debugf("start executing custom_commandline: %s", args[1])
-		cmd := exec.Command(bash, args...)
-		// 跟随全局 Debug 开关输出
-		cmd.Stdout = utils.NewDebugControlledWriter(os.Stdout)
-		cmd.Stderr = utils.NewDebugControlledWriter(os.Stderr)
-		if err = cmd.Run(); err != nil {
-			r.getLogger().WithError(err).Debugf("custom commandline execute failure (%s %s)\n", bash, strings.Join(args, " "))
-		} else if resolvedConfig.OnRecordFinished.DeleteFlvAfterConvert {
-			os.Remove(fileName)
-		}
-		r.getLogger().Debugf("end executing custom_commandline: %s", args[1])
+		r.runCustomCommandline(cfg, info, cmdStr, ffmpegPath, outputFiles, resolvedConfig.OnRecordFinished.DeleteFlvAfterConvert)
 	} else {
 		// 使用新的 Pipeline 系统处理后处理任务
 		inst := instance.GetInstance(ctx)
-
-		// 确定实际输出的文件列表
-		// 如果使用录播姬下载器，检查是否有分段文件
-		var outputFiles []string
-		if downloaderType == configs.DownloaderBililiveRecorder {
-			partFiles := findBililiveRecorderOutputFiles(fileName)
-			if len(partFiles) > 0 {
-				outputFiles = partFiles
-				r.getLogger().Infof("检测到录播姬分段文件: %d 个", len(partFiles))
-				for i, f := range partFiles {
-					r.getLogger().Debugf("  分段 %d: %s", i, f)
-				}
-
-				// 单文件重命名逻辑：
-				// 1. 只有一个分段文件（_PART000）
-				// 2. 未启用 FixFlvAtFirst（因为录播姬会在修复时自动分段，修复后的文件名已经是正确的）
-				if len(partFiles) == 1 && !resolvedConfig.OnRecordFinished.FixFlvAtFirst {
-					originalFileName := fileName // 原始期望的文件名，不带 _PART000
-					partFileName := partFiles[0] // 录播姬实际输出的文件名，带 _PART000
-
-					// 尝试重命名
-					if err := os.Rename(partFileName, originalFileName); err != nil {
-						r.getLogger().WithError(err).Warnf("无法将 %s 重命名为 %s，保留原文件名", partFileName, originalFileName)
-					} else {
-						r.getLogger().Infof("录播姬单文件重命名: %s -> %s", filepath.Base(partFileName), filepath.Base(originalFileName))
-						outputFiles = []string{originalFileName}
-					}
-				}
-			}
-		}
-		// 如果没有检测到分段文件，使用原始文件名
-		if len(outputFiles) == 0 {
-			// 检查原始文件是否存在
-			if _, err := os.Stat(fileName); err == nil {
-				outputFiles = []string{fileName}
-			}
-		}
-
-		if len(outputFiles) == 0 {
-			r.getLogger().Warn("没有找到任何输出文件，跳过后处理")
-			return
-		}
 
 		// 累积录制文件信息，待录制结束后统一推送摘要
 		r.accumulateRecordedFiles(outputFiles...)
