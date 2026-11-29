@@ -10,11 +10,9 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/utils"
 )
 
-// AI 指示文件路径
+// AI 指示文件同步目标（Antigravity / Codex 等已原生识别根目录 AGENTS.md，仅需同步仍依赖独立路径的助手）
 var agentFiles = []string{
 	".github/copilot-instructions.md",
-	".agent/rules/gemini-guide.md",
-	".gemini/GEMINI.md",
 }
 
 const sourceAgentFile = "AGENTS.md"

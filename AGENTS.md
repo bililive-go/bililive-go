@@ -2,10 +2,8 @@
 
 本文档为在此项目中工作的 AI 助手（如 GitHub Copilot、Gemini、Claude、Codex、Antigravity 等）提供指导。
 
-> **注意**：`AGENTS.md` 是 AI 指示的唯一源文件。任何 AI 指示变更都必须先修改 `AGENTS.md`，禁止直接修改下游同步文件。修改后请运行 `make sync-agents` 同步到其他位置：
+> **注意**：`AGENTS.md` 是 AI 指示的唯一源文件（Antigravity、Codex 等助手已原生识别根目录 `AGENTS.md`）。任何 AI 指示变更都必须先修改 `AGENTS.md`，禁止直接修改下游同步文件。修改后请运行 `make sync-agents` 同步到：
 > - `.github/copilot-instructions.md` (GitHub Copilot)
-> - `.agent/rules/gemini-guide.md` (Gemini CLI)
-> - `.gemini/GEMINI.md` (Antigravity)
 
 ## 语言要求
 
@@ -23,9 +21,7 @@
 
 ## 详细指南（Skills）
 
-注意区分两个目录：
-- `.agent/`（单数）存放 `AGENTS.md` 经 `make sync-agents` 生成的同步产物（如 `.agent/rules/gemini-guide.md`）以及原有项目指南（`.agent/skills/`）。
-- `.agents/skills/`（复数）是跨 AI 助手共享的仓库级 Skill 源目录；如需兼容 Claude Code，在 `.claude/skills/` 保留指向同一详细文档的轻量入口，避免重复维护操作说明。
+- `.agents/skills/` 是跨 AI 助手共享的仓库级 Skill 源目录；如需兼容 Claude Code，在 `.claude/skills/` 保留指向同一详细文档的轻量入口，避免重复维护操作说明。
 
 | Skill | 说明 |
 |-------|------|
@@ -34,6 +30,7 @@
 | `iostats` | IO 统计模块：采集、存储、降采样、查询 |
 | `test-e2e` | Playwright E2E 测试 |
 | `version-switching` | 不停机版本切换设计规范（Docker/独立运行） |
+| [`hot-update-verification`](.agents/skills/hot-update-verification/SKILL.md) | Linux 原生与 Docker 卷挂载双形态热更新全链路实战验收 |
 | [`test-local-update`](.agents/skills/test-local-update/SKILL.md) | 启动本地版本 API 并测试主程序、Launcher、容器或 NAS 自动升级 |
 
 ## 安全模型
