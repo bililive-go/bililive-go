@@ -1011,7 +1011,7 @@ class LiveList extends React.Component<Props, IState> {
                         room: {
                             roomName: item.room_name,
                             url: item.live_url,
-                            lastError: roomErrors.join('\n') || undefined
+                            lastError: roomErrors.join(' | ') || undefined
                         },
                         address: item.platform_cn_name,
                         tags,
