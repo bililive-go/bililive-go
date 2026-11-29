@@ -196,8 +196,8 @@ func parseConfig(args []string, repoRoot string) (serverConfig, error) {
 	flags.StringVar(&cfg.Changelog, "changelog", changelog, "更新日志")
 	flags.BoolVar(&cfg.Prerelease, "prerelease", false, "是否将模拟版本标记为预发布版本")
 	flags.BoolVar(&cfg.AlwaysUpdate, "always-update", false, "是否忽略 current 参数，只要满足预发布条件就返回有更新")
-	flags.StringVar(&cfg.SourceFile, "source", configured("BGO_UPDATE_SOURCE", ""), "要自动打包的源二进制文件路径")
-	flags.StringVar(&cfg.PackageFile, "package", configured("BGO_UPDATE_PACKAGE", ""), "直接提供的已有 zip/tar.gz 升级包路径")
+	flags.StringVar(&cfg.SourceFile, "source", "", "要自动打包的源二进制文件路径")
+	flags.StringVar(&cfg.PackageFile, "package", "", "直接提供的已有 zip/tar.gz 升级包路径")
 	if err := flags.Parse(args); err != nil {
 		return serverConfig{}, err
 	}
@@ -231,6 +231,12 @@ func parseConfig(args []string, repoRoot string) (serverConfig, error) {
 		}
 		cfg.AlwaysUpdate = alwaysUpdate
 	}
+	sourceFile, packageFile, err := resolvePackageSource(setFlags, cfg.SourceFile, cfg.PackageFile, fileValues)
+	if err != nil {
+		return serverConfig{}, err
+	}
+	cfg.SourceFile = sourceFile
+	cfg.PackageFile = packageFile
 
 	if cfg.Port < 1 || cfg.Port > 65535 {
 		return serverConfig{}, fmt.Errorf("端口必须在 1 到 65535 之间，收到 %d", cfg.Port)
@@ -241,14 +247,60 @@ func parseConfig(args []string, repoRoot string) (serverConfig, error) {
 	if strings.TrimSpace(cfg.PublicHost) == "" {
 		return serverConfig{}, fmt.Errorf("公开主机名/IP 不能为空")
 	}
-	if cfg.SourceFile != "" && cfg.PackageFile != "" {
-		return serverConfig{}, fmt.Errorf("source 与 package 不能同时设置")
-	}
 	if cfg.Changelog == "" {
 		cfg.Changelog = "这是本地测试的模拟更新"
 	}
 
 	return cfg, nil
+}
+
+// resolvePackageSource 按「命令行 > 环境变量 > 变量文件」逐层解析互斥的 source 与 package：
+// 同一层级同时设置两者报错；高优先级层级设置了其中一项时，自动覆盖低优先级层级的另一项。
+func resolvePackageSource(setFlags map[string]bool, cliSource, cliPackage string, fileValues map[string]string) (string, string, error) {
+	if setFlags["source"] || setFlags["package"] {
+		if cliSource != "" && cliPackage != "" {
+			return "", "", fmt.Errorf("source 与 package 不能同时设置")
+		}
+		if cliSource != "" {
+			return cliSource, "", nil
+		}
+		if cliPackage != "" {
+			return "", cliPackage, nil
+		}
+	}
+
+	envSource, hasEnvSource := os.LookupEnv("BGO_UPDATE_SOURCE")
+	envPackage, hasEnvPackage := os.LookupEnv("BGO_UPDATE_PACKAGE")
+	if setFlags["source"] {
+		envSource = ""
+		hasEnvSource = true
+	}
+	if setFlags["package"] {
+		envPackage = ""
+		hasEnvPackage = true
+	}
+	if envSource != "" && envPackage != "" {
+		return "", "", fmt.Errorf("source 与 package 不能同时设置")
+	}
+	if envSource != "" {
+		return envSource, "", nil
+	}
+	if envPackage != "" {
+		return "", envPackage, nil
+	}
+
+	fileSource := fileValues["BGO_UPDATE_SOURCE"]
+	filePackage := fileValues["BGO_UPDATE_PACKAGE"]
+	if hasEnvSource {
+		fileSource = ""
+	}
+	if hasEnvPackage {
+		filePackage = ""
+	}
+	if fileSource != "" && filePackage != "" {
+		return "", "", fmt.Errorf("source 与 package 不能同时设置")
+	}
+	return fileSource, filePackage, nil
 }
 
 func findEnvFileArg(args []string, repoRoot string) (path string, explicit bool) {

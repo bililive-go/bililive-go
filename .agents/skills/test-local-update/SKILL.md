@@ -219,7 +219,7 @@ go run ./test/update-mock-server -help
 - 路径相对仓库根目录，不相对当前 shell 目录。
 - `-source` 需要普通二进制文件；先运行 `make dev-incremental`。
 - `-package` 应指向已经生成的单个 zip 或 tar.gz 文件。
-- 不得同时配置 `BGO_UPDATE_SOURCE` 与 `BGO_UPDATE_PACKAGE`。复制示例后，请注释掉不用的一项。
+- 同一配置来源中不得同时配置 `BGO_UPDATE_SOURCE` 与 `BGO_UPDATE_PACKAGE`（复制示例后请注释掉不用的一项）；高优先级来源（如命令行 `-source` / `-package`）可覆盖低优先级来源中的另一项。
 
 ### 下载或解压失败
 

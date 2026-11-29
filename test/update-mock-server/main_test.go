@@ -114,6 +114,82 @@ func TestParseConfigCLIOverridesInvalidEnvAndFileValues(t *testing.T) {
 	}
 }
 
+func TestParseConfigSourceAndPackagePrecedence(t *testing.T) {
+	repoRoot := t.TempDir()
+	envFile := filepath.Join(repoRoot, "pkg.env")
+	if err := os.WriteFile(envFile, []byte("BGO_UPDATE_PACKAGE=dist/file.tar.gz\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 命令行 -source 应覆盖变量文件中的 BGO_UPDATE_PACKAGE，而不是报互斥冲突。
+	cfg, err := parseConfig([]string{"-env-file", envFile, "-source", "bin/bililive-dev"}, repoRoot)
+	if err != nil {
+		t.Fatalf("命令行 -source 覆盖变量文件 package 时不应报错: %v", err)
+	}
+	if cfg.SourceFile != "bin/bililive-dev" || cfg.PackageFile != "" {
+		t.Fatalf("命令行 -source 覆盖结果错误: source=%q package=%q", cfg.SourceFile, cfg.PackageFile)
+	}
+
+	// 环境变量 BGO_UPDATE_SOURCE 应覆盖变量文件中的 BGO_UPDATE_PACKAGE。
+	t.Setenv("BGO_UPDATE_SOURCE", "bin/env-dev")
+	cfg, err = parseConfig([]string{"-env-file", envFile}, repoRoot)
+	if err != nil {
+		t.Fatalf("环境变量 BGO_UPDATE_SOURCE 覆盖变量文件 package 时不应报错: %v", err)
+	}
+	if cfg.SourceFile != "bin/env-dev" || cfg.PackageFile != "" {
+		t.Fatalf("环境变量覆盖结果错误: source=%q package=%q", cfg.SourceFile, cfg.PackageFile)
+	}
+
+	// 命令行 -package 应覆盖环境变量中的 BGO_UPDATE_SOURCE。
+	cfg, err = parseConfig([]string{"-env-file", envFile, "-package", "dist/cli.zip"}, repoRoot)
+	if err != nil {
+		t.Fatalf("命令行 -package 覆盖环境变量 source 时不应报错: %v", err)
+	}
+	if cfg.SourceFile != "" || cfg.PackageFile != "dist/cli.zip" {
+		t.Fatalf("命令行 -package 覆盖结果错误: source=%q package=%q", cfg.SourceFile, cfg.PackageFile)
+	}
+
+	// 同一层级（命令行）同时指定 -source 与 -package 应报错。
+	if _, err := parseConfig([]string{"-env-file", envFile, "-source", "bin/a", "-package", "dist/b.zip"}, repoRoot); err == nil || !strings.Contains(err.Error(), "不能同时设置") {
+		t.Fatalf("命令行同时设置 source 与 package 应报错，实际为 %v", err)
+	}
+
+	// 同一层级（环境变量）同时指定 BGO_UPDATE_SOURCE 与 BGO_UPDATE_PACKAGE 且命令行未覆盖时应报错。
+	t.Setenv("BGO_UPDATE_PACKAGE", "dist/env.zip")
+	if _, err := parseConfig([]string{"-env-file", envFile}, repoRoot); err == nil || !strings.Contains(err.Error(), "不能同时设置") {
+		t.Fatalf("环境变量同时设置 source 与 package 应报错，实际为 %v", err)
+	}
+
+	// 命令行显式传入 -package="" 时应清空变量文件/环境变量中的 package，且保留未冲突的来源语义。
+	t.Setenv("BGO_UPDATE_SOURCE", "")
+	t.Setenv("BGO_UPDATE_PACKAGE", "dist/env.zip")
+	cfg, err = parseConfig([]string{"-env-file", envFile, "-package="}, repoRoot)
+	if err != nil {
+		t.Fatalf("命令行显式清空 package 不应报错: %v", err)
+	}
+	if cfg.SourceFile != "" || cfg.PackageFile != "" {
+		t.Fatalf("显式清空 package 后应回退默认自动打包，实际: source=%q package=%q", cfg.SourceFile, cfg.PackageFile)
+	}
+
+	// 同一层级（变量文件）同时设置两者且无更高优先级覆盖时应报错。
+	bothFile := filepath.Join(repoRoot, "both.env")
+	if err := os.WriteFile(bothFile, []byte("BGO_UPDATE_SOURCE=bin/a\nBGO_UPDATE_PACKAGE=dist/b.zip\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BGO_UPDATE_PACKAGE", "")
+	if _, err := parseConfig([]string{"-env-file", bothFile}, repoRoot); err != nil {
+		t.Fatalf("环境变量将两者显式置空时应覆盖变量文件冲突，实际为 %v", err)
+	}
+	// 使用无环境变量干扰的子测试验证变量文件同层冲突。
+	t.Run("变量文件同层冲突", func(t *testing.T) {
+		os.Unsetenv("BGO_UPDATE_SOURCE")
+		os.Unsetenv("BGO_UPDATE_PACKAGE")
+		if _, err := parseConfig([]string{"-env-file", bothFile}, repoRoot); err == nil || !strings.Contains(err.Error(), "不能同时设置") {
+			t.Fatalf("变量文件同时设置 source 与 package 应报错，实际为 %v", err)
+		}
+	})
+}
+
 func TestPrepareExistingPackageUsesRepoRelativePath(t *testing.T) {
 	repoRoot := t.TempDir()
 	relativePath := filepath.Join("dist", "升级包 #1?.tar.gz")
