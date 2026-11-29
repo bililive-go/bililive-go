@@ -213,6 +213,12 @@ func (m *manager) replaceListener(ctx context.Context, oldLive live.Live, newLiv
 					return ctx.Err()
 				}
 			}
+			// 在摘除并关闭旧 listener 前检查目标 liveID 是否已存在，
+			// 避免旧 listener 已关闭后才因目标被占返回 ErrListenerExist。
+			if _, exists := m.savers[newLiveId]; exists {
+				m.lock.Unlock()
+				return ErrListenerExist
+			}
 		}
 		if m.closing == nil {
 			m.closing = make(map[types.LiveID]chan struct{})
@@ -221,10 +227,8 @@ func (m *manager) replaceListener(ctx context.Context, oldLive live.Live, newLiv
 		m.closing[oldLiveId] = done
 		delete(m.savers, oldLiveId)
 		if newLiveId != oldLiveId {
-			if _, exists := m.savers[newLiveId]; !exists {
-				m.closing[newLiveId] = done
-				reserveNewID = true
-			}
+			m.closing[newLiveId] = done
+			reserveNewID = true
 		}
 		m.lock.Unlock()
 		break

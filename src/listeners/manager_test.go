@@ -363,3 +363,31 @@ func TestReplaceListenerSkipsInstallAfterManagerClosed(t *testing.T) {
 	assert.ErrorIs(t, <-replaceDone, context.Canceled)
 	assert.Empty(t, m.savers)
 }
+
+func TestReplaceListenerReturnsExistWithoutClosingOldWhenTargetOccupied(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	// oldListener 未设置 CloseSync 期望：目标 liveID 已被占用时不得提前关闭旧 listener。
+	oldListener := NewMockListener(ctrl)
+	existingTarget := NewMockListener(ctrl)
+
+	oldLive := livemock.NewMockLive(ctrl)
+	oldLive.EXPECT().GetLiveId().Return(types.LiveID("old"))
+	newLive := livemock.NewMockLive(ctrl)
+	newLive.EXPECT().GetLiveId().Return(types.LiveID("new"))
+
+	m := &manager{
+		savers: map[types.LiveID]Listener{
+			"old": oldListener,
+			"new": existingTarget,
+		},
+		closing: make(map[types.LiveID]chan struct{}),
+	}
+
+	err := m.replaceListener(context.Background(), oldLive, newLive, &live.Info{Status: true})
+	assert.ErrorIs(t, err, ErrListenerExist)
+	assert.Same(t, oldListener, m.savers["old"])
+	assert.Same(t, existingTarget, m.savers["new"])
+	assert.Empty(t, m.closing)
+}
