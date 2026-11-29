@@ -347,34 +347,29 @@ func (l *Live) parseStreamInfos(body []byte, options *live.Options) (infos []*li
 		if logger := l.GetLogger(); logger != nil {
 			logger.Warn("主解析逻辑未获取到任何流，使用 fallback 逻辑")
 		}
-		streamPath := "data.playurl_info.playurl.stream.0"
-		formatPath := streamPath + ".format.0"
-		codecPath := formatPath + ".codec.0"
-
 		if options.Quality == 0 && gjson.GetBytes(body, "data.playurl_info.playurl.stream.1.format.1.codec.#").Int() > 1 {
-			streamPath = "data.playurl_info.playurl.stream.1"
-			formatPath = streamPath + ".format.1"
-			codecPath = formatPath + ".codec.1" // hevc m3u8
 			if logger := l.GetLogger(); logger != nil {
-				logger.Debug("fallback: 选择 HEVC M3U8 流")
+				logger.Debug("fallback: 尝试 HEVC M3U8 流")
 			}
-		} else if logger := l.GetLogger(); logger != nil {
-			logger.Debug("fallback: 选择 AVC FLV 流")
+			infos = l.extractFallbackStreamInfos(
+				body,
+				"data.playurl_info.playurl.stream.1",
+				"data.playurl_info.playurl.stream.1.format.1",
+				"data.playurl_info.playurl.stream.1.format.1.codec.1",
+				options,
+			)
 		}
-
-		protocolName := gjson.GetBytes(body, streamPath+".protocol_name").String()
-		formatName := gjson.GetBytes(body, formatPath+".format_name").String()
-		fallbackFormat := resolveStreamFormat(protocolName, formatName)
-		if fallbackFormat != "" {
-			baseURL := gjson.GetBytes(body, codecPath+".base_url").String()
-			urlInfos := gjson.GetBytes(body, codecPath+".url_info").Array()
-			urls, _ := parseSupportedStreamURLs(baseURL, urlInfos)
-			if len(urls) > 0 {
-				infos = utils.GenUrlInfos(urls, l.getHeadersForDownloader(options))
-				for _, info := range infos {
-					info.Format = fallbackFormat
-				}
+		if len(infos) == 0 {
+			if logger := l.GetLogger(); logger != nil {
+				logger.Debug("fallback: 尝试 AVC FLV 流")
 			}
+			infos = l.extractFallbackStreamInfos(
+				body,
+				"data.playurl_info.playurl.stream.0",
+				"data.playurl_info.playurl.stream.0.format.0",
+				"data.playurl_info.playurl.stream.0.format.0.codec.0",
+				options,
+			)
 		}
 	}
 
@@ -386,6 +381,27 @@ func (l *Live) parseStreamInfos(body []byte, options *live.Options) (infos []*li
 	}
 
 	return infos, nil
+}
+
+// extractFallbackStreamInfos 从指定节点提取受支持的单流 fallback 列表。
+func (l *Live) extractFallbackStreamInfos(body []byte, streamPath, formatPath, codecPath string, options *live.Options) []*live.StreamUrlInfo {
+	protocolName := gjson.GetBytes(body, streamPath+".protocol_name").String()
+	formatName := gjson.GetBytes(body, formatPath+".format_name").String()
+	fallbackFormat := resolveStreamFormat(protocolName, formatName)
+	if fallbackFormat == "" {
+		return nil
+	}
+	baseURL := gjson.GetBytes(body, codecPath+".base_url").String()
+	urlInfos := gjson.GetBytes(body, codecPath+".url_info").Array()
+	urls, _ := parseSupportedStreamURLs(baseURL, urlInfos)
+	if len(urls) == 0 {
+		return nil
+	}
+	infos := utils.GenUrlInfos(urls, l.getHeadersForDownloader(options))
+	for _, info := range infos {
+		info.Format = fallbackFormat
+	}
+	return infos
 }
 
 // getQualityName 根据清晰度代码返回清晰度名称

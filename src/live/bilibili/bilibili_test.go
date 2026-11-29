@@ -361,3 +361,85 @@ func TestGetStreamInfos_FallbackKeepsSupportedHTTPStreamsOnly(t *testing.T) {
 		t.Fatalf("fallback 流 Format 不符: 得到 %q, 期望 \"flv\"", infos[0].Format)
 	}
 }
+
+func TestGetStreamInfos_FallbackHEVCFilteredFallsBackToAVCFLV(t *testing.T) {
+	swapBilibiliTestConfig(t)
+
+	// options.Quality == 0 时 fallback 优先检查 stream.1.format.1.codec.1（HEVC），
+	// 当该分支全部被协议过滤后，应自动继续回退到 stream.0.format.0.codec.0（AVC FLV）。
+	body := `{
+		"code": 0,
+		"data": {
+			"playurl_info": {
+				"playurl": {
+					"stream": [
+						{
+							"protocol_name": "http_stream",
+							"format": [
+								{
+									"format_name": "flv",
+									"codec": [
+										{
+											"codec_name": "avc",
+											"current_qn": 10000,
+											"accept_qn": [],
+											"base_url": "/live-bvc/avc-fallback.flv",
+											"url_info": [
+												{"host": "https://avc-ok.bilivideo.com", "extra": "?k=avc"}
+											]
+										}
+									]
+								}
+							]
+						},
+						{
+							"protocol_name": "http_hls",
+							"format": [
+								{
+									"format_name": "ts",
+									"codec": []
+								},
+								{
+									"format_name": "fmp4",
+									"codec": [
+										{
+											"codec_name": "avc",
+											"current_qn": 10000,
+											"accept_qn": [],
+											"base_url": "/live-bvc/hevc0.m3u8",
+											"url_info": []
+										},
+										{
+											"codec_name": "hevc",
+											"current_qn": 10000,
+											"accept_qn": [],
+											"base_url": "/live-bvc/hevc1.m3u8",
+											"url_info": [
+												{"host": "bilipc://unsupported-hevc", "extra": "?k=hevc"}
+											]
+										}
+									]
+								}
+							]
+						}
+					]
+				}
+			}
+		}
+	}`
+
+	l := newTestBilibiliLive(t, body)
+	infos, err := l.GetStreamInfos()
+	if err != nil {
+		t.Fatalf("HEVC fallback 被过滤后回退 AVC FLV 失败: %v", err)
+	}
+	if len(infos) != 1 {
+		t.Fatalf("期望回退返回 1 条 AVC FLV 流，实际得到 %d 条", len(infos))
+	}
+	if infos[0].Url.String() != "https://avc-ok.bilivideo.com/live-bvc/avc-fallback.flv?k=avc" {
+		t.Fatalf("回退流 URL 不符: %s", infos[0].Url.String())
+	}
+	if infos[0].Format != "flv" {
+		t.Fatalf("回退流 Format 不符: 得到 %q, 期望 \"flv\"", infos[0].Format)
+	}
+}
