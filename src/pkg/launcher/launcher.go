@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -65,13 +66,45 @@ func LoadState(path string) (*State, error) {
 	return state, nil
 }
 
-// Save 保存状态到文件
+// Save 原子保存状态到文件，避免写入中断或磁盘满导致状态文件损坏
 func (s *State) Save(path string) error {
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+
+	dir := filepath.Dir(path)
+	tmpFile, err := os.CreateTemp(dir, ".launcher-state-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // CheckResult 检查结果
@@ -132,31 +165,35 @@ func Check(appDataPath, currentVersion, currentExePath string) (*CheckResult, er
 	}
 
 	// 检查版本高低
-	currVer, err1 := semver.NewVersion(currentVersion)
-	activeVer, err2 := semver.NewVersion(state.ActiveVersion)
+	currVer, currErr := parseSemver(currentVersion)
+	activeVer, activeErr := parseSemver(state.ActiveVersion)
 
-	if err1 == nil && err2 == nil {
-		if currVer.GreaterThan(activeVer) {
-			// 当前版本比记录的活动版本更高，更新状态并正常启动
+	if currErr == nil && activeErr == nil {
+		switch {
+		case currVer.GreaterThan(activeVer):
+			// 当前版本比记录的活动版本更高，接管主导权并更新状态文件
 			fmt.Fprintf(os.Stderr, "[Launcher.Check] 当前版本(%q) > 活动版本(%q)，接管主导权\n",
 				currentVersion, state.ActiveVersion)
-			state.ActiveVersion = currentVersion
-			state.ActiveBinaryPath = currentExePath
-			state.BackupVersion = "" // 清除旧备份
-			state.BackupBinaryPath = ""
-			state.FailureCount = 0
-			if err := state.Save(result.StatePath); err != nil {
-				fmt.Fprintf(os.Stderr, "[Launcher.Check] 警告：保存接管状态失败: %v\n", err)
+			nextState := *state
+			nextState.ActiveVersion = strings.TrimSpace(currentVersion)
+			nextState.ActiveBinaryPath = currentExePath
+			nextState.BackupVersion = "" // 清除旧备份，避免回滚指向过时或已被覆盖的版本
+			nextState.BackupBinaryPath = ""
+			nextState.FailureCount = 0
+			nextState.LastUpdateTime = time.Now().Unix()
+			if err := nextState.Save(result.StatePath); err != nil {
+				return nil, fmt.Errorf("保存接管后的启动器状态失败: %w", err)
 			}
+			*state = nextState
 			return result, nil
-		}
-		if currVer.Equal(activeVer) {
-			// 版本相同，正常启动
+
+		case currVer.Equal(activeVer):
+			// 版本相同，正常启动（保留已有状态与备份信息）
 			fmt.Fprintf(os.Stderr, "[Launcher.Check] 当前版本(%q) == 活动版本(%q)，正常启动\n",
 				currentVersion, state.ActiveVersion)
 			return result, nil
 		}
-	} else if state.ActiveVersion == currentVersion {
+	} else if strings.TrimSpace(state.ActiveVersion) == strings.TrimSpace(currentVersion) {
 		// 如果版本号不符合 semver，回退到字符串比较
 		fmt.Fprintf(os.Stderr, "[Launcher.Check] ActiveVersion(%q) == currentVersion(%q)，正常启动\n",
 			state.ActiveVersion, currentVersion)
@@ -194,6 +231,15 @@ func Check(appDataPath, currentVersion, currentExePath string) (*CheckResult, er
 	result.TargetVersion = state.ActiveVersion
 
 	return result, nil
+}
+
+// parseSemver 解析语义化版本号（容忍首尾空白字符与可选的 v 前缀）
+func parseSemver(version string) (*semver.Version, error) {
+	trimmed := strings.TrimSpace(version)
+	if trimmed == "" {
+		return nil, errors.New("版本号为空")
+	}
+	return semver.NewVersion(trimmed)
 }
 
 // sameFile 检查两个路径是否指向同一个文件
