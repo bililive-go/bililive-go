@@ -23,9 +23,9 @@
 
 ## 详细指南（Skills）
 
-更多详细信息请查阅 `.agent/skills/` 目录下的相关指南：
-
-跨 AI 助手共享的仓库级 Skill 位于 `.agents/skills/`；如需兼容 Claude Code，在 `.claude/skills/` 保留指向同一详细文档的轻量入口，避免重复维护操作说明。
+注意区分两个目录：
+- `.agent/`（单数）存放 `AGENTS.md` 经 `make sync-agents` 生成的同步产物（如 `.agent/rules/gemini-guide.md`）以及原有项目指南（`.agent/skills/`）。
+- `.agents/skills/`（复数）是跨 AI 助手共享的仓库级 Skill 源目录；如需兼容 Claude Code，在 `.claude/skills/` 保留指向同一详细文档的轻量入口，避免重复维护操作说明。
 
 | Skill | 说明 |
 |-------|------|

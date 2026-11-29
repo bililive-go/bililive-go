@@ -180,19 +180,6 @@ func parseConfig(args []string, repoRoot string) (serverConfig, error) {
 		return fallback
 	}
 
-	port, err := parsePort(configured("BGO_UPDATE_PORT", "8888"))
-	if err != nil {
-		return serverConfig{}, fmt.Errorf("BGO_UPDATE_PORT 配置错误: %w", err)
-	}
-	prerelease, err := parseBoolConfig("BGO_UPDATE_PRERELEASE", configured("BGO_UPDATE_PRERELEASE", "false"))
-	if err != nil {
-		return serverConfig{}, err
-	}
-	alwaysUpdate, err := parseBoolConfig("BGO_UPDATE_ALWAYS_UPDATE", configured("BGO_UPDATE_ALWAYS_UPDATE", "false"))
-	if err != nil {
-		return serverConfig{}, err
-	}
-
 	changelog := configured("BGO_UPDATE_CHANGELOG", "")
 	if changelog == "" {
 		changelog = os.Getenv("MOCK_CHANGELOG") // 兼容原有本地调试配置。
@@ -203,12 +190,12 @@ func parseConfig(args []string, repoRoot string) (serverConfig, error) {
 	flags.SetOutput(os.Stderr)
 	flags.StringVar(&cfg.EnvFile, "env-file", envFile, "变量文件路径")
 	flags.StringVar(&cfg.Host, "host", configured("BGO_UPDATE_BIND_HOST", "127.0.0.1"), "监听地址")
-	flags.IntVar(&cfg.Port, "port", port, "监听端口")
+	flags.IntVar(&cfg.Port, "port", 8888, "监听端口")
 	flags.StringVar(&cfg.PublicHost, "public-host", configured("BGO_UPDATE_PUBLIC_HOST", "localhost"), "写入下载 URL、供容器或外部设备访问的主机名/IP")
 	flags.StringVar(&cfg.Version, "version", configured("BGO_UPDATE_VERSION", "99.0.0"), "模拟的最新版本号")
 	flags.StringVar(&cfg.Changelog, "changelog", changelog, "更新日志")
-	flags.BoolVar(&cfg.Prerelease, "prerelease", prerelease, "是否将模拟版本标记为预发布版本")
-	flags.BoolVar(&cfg.AlwaysUpdate, "always-update", alwaysUpdate, "是否忽略 current 参数并始终返回有更新")
+	flags.BoolVar(&cfg.Prerelease, "prerelease", false, "是否将模拟版本标记为预发布版本")
+	flags.BoolVar(&cfg.AlwaysUpdate, "always-update", false, "是否忽略 current 参数，只要满足预发布条件就返回有更新")
 	flags.StringVar(&cfg.SourceFile, "source", configured("BGO_UPDATE_SOURCE", ""), "要自动打包的源二进制文件路径")
 	flags.StringVar(&cfg.PackageFile, "package", configured("BGO_UPDATE_PACKAGE", ""), "直接提供的已有 zip/tar.gz 升级包路径")
 	if err := flags.Parse(args); err != nil {
@@ -216,6 +203,33 @@ func parseConfig(args []string, repoRoot string) (serverConfig, error) {
 	}
 	if flags.NArg() != 0 {
 		return serverConfig{}, fmt.Errorf("无法识别的位置参数: %s", strings.Join(flags.Args(), " "))
+	}
+
+	// 仅解析和校验最终生效的配置来源，确保命令行参数可以覆盖无效的环境变量或变量文件值。
+	setFlags := make(map[string]bool)
+	flags.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+	if !setFlags["port"] {
+		port, err := parsePort(configured("BGO_UPDATE_PORT", "8888"))
+		if err != nil {
+			return serverConfig{}, fmt.Errorf("BGO_UPDATE_PORT 配置错误: %w", err)
+		}
+		cfg.Port = port
+	}
+	if !setFlags["prerelease"] {
+		prerelease, err := parseBoolConfig("BGO_UPDATE_PRERELEASE", configured("BGO_UPDATE_PRERELEASE", "false"))
+		if err != nil {
+			return serverConfig{}, err
+		}
+		cfg.Prerelease = prerelease
+	}
+	if !setFlags["always-update"] {
+		alwaysUpdate, err := parseBoolConfig("BGO_UPDATE_ALWAYS_UPDATE", configured("BGO_UPDATE_ALWAYS_UPDATE", "false"))
+		if err != nil {
+			return serverConfig{}, err
+		}
+		cfg.AlwaysUpdate = alwaysUpdate
 	}
 
 	if cfg.Port < 1 || cfg.Port > 65535 {
@@ -240,6 +254,9 @@ func parseConfig(args []string, repoRoot string) (serverConfig, error) {
 func findEnvFileArg(args []string, repoRoot string) (path string, explicit bool) {
 	path, explicit = os.LookupEnv("BGO_UPDATE_ENV_FILE")
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			break
+		}
 		switch {
 		case args[i] == "-env-file" || args[i] == "--env-file":
 			if i+1 < len(args) {
@@ -479,9 +496,15 @@ func (s *mockServer) handleVersions(w http.ResponseWriter, r *http.Request) {
 	if !allowReadMethod(w, r) {
 		return
 	}
-	currentVersion := r.URL.Query().Get("current")
-	platform := r.URL.Query().Get("platform")
-	log.Printf("📥 收到版本检查请求: current=%s, platform=%s", currentVersion, platform)
+	query := r.URL.Query()
+	currentVersion := query.Get("current")
+	platform := query.Get("platform")
+	prereleaseParam := query.Get("prerelease")
+	allowPrerelease := isPrereleaseAllowed(prereleaseParam)
+	log.Printf("📥 收到版本检查请求: current=%s, platform=%s, prerelease=%s", currentVersion, platform, prereleaseParam)
+
+	versionMatches := s.config.AlwaysUpdate || (currentVersion != "" && currentVersion != s.config.Version)
+	updateAvailable := versionMatches && (!s.config.Prerelease || allowPrerelease)
 
 	resp := VersionResponse{
 		LatestVersion:   s.config.Version,
@@ -489,7 +512,7 @@ func (s *mockServer) handleVersions(w http.ResponseWriter, r *http.Request) {
 		Changelog:       s.config.Changelog,
 		Prerelease:      s.config.Prerelease,
 		CurrentVersion:  currentVersion,
-		UpdateAvailable: s.config.AlwaysUpdate || (currentVersion != "" && currentVersion != s.config.Version),
+		UpdateAvailable: updateAvailable,
 		UpdateRequired:  false,
 		Download: &DownloadInfo{
 			URLs:     []string{s.packageURL()},
@@ -500,7 +523,24 @@ func (s *mockServer) handleVersions(w http.ResponseWriter, r *http.Request) {
 		ReleasePage: fmt.Sprintf("https://github.com/bililive-go/bililive-go/releases/tag/v%s", s.config.Version),
 	}
 	writeJSON(w, r, resp)
-	log.Printf("📤 返回响应: update_available=%v, version=%s, sha256=%s...", resp.UpdateAvailable, resp.LatestVersion, s.packageInfo.SHA256[:16])
+	log.Printf("📤 返回响应: update_available=%v, version=%s, sha256=%.16s...", resp.UpdateAvailable, resp.LatestVersion, s.packageInfo.SHA256)
+}
+
+func isPrereleaseAllowed(raw string) bool {
+	allowed, err := strconv.ParseBool(strings.TrimSpace(raw))
+	return err == nil && allowed
+}
+
+func packageContentType(filename string) string {
+	lower := strings.ToLower(filename)
+	switch {
+	case strings.HasSuffix(lower, ".zip"):
+		return "application/zip"
+	case strings.HasSuffix(lower, ".tar.gz"), strings.HasSuffix(lower, ".tgz"), strings.HasSuffix(lower, ".gz"):
+		return "application/gzip"
+	default:
+		return "application/octet-stream"
+	}
 }
 
 func (s *mockServer) handleDownload(w http.ResponseWriter, r *http.Request) {
@@ -534,6 +574,8 @@ func (s *mockServer) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 显式设置确定的 Content-Type，避免依赖宿主机 /etc/mime.types 或内容嗅探。
+	w.Header().Set("Content-Type", packageContentType(s.packageInfo.Filename))
 	if disposition := mime.FormatMediaType("attachment", map[string]string{"filename": s.packageInfo.Filename}); disposition != "" {
 		w.Header().Set("Content-Disposition", disposition)
 	}

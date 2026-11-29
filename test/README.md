@@ -84,9 +84,9 @@ Mock 服务器启动后会显示：
 
 #### 步骤 3：调试 Launcher 更新应用
 
-如果需要测试 Launcher 的更新解压和替换逻辑：
+如果需要测试 Launcher 的更新状态写入与热切换逻辑：
 1. 选择 **Debug Launcher (Local Update)**
-2. 在 `src/cmd/launcher/main.go` 的 `performUpdate` 函数设置断点
+2. 在 `src/pkg/update/manager.go`（`ApplyUpdateSelfHosted`）与 `src/pkg/launcher/launcher.go`（`Runner.Run` 状态变更检测）设置断点
 
 ---
 

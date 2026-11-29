@@ -66,6 +66,54 @@ func TestParseConfigRejectsInvalidEnvironmentPort(t *testing.T) {
 	}
 }
 
+func TestParseConfigCLIOverridesInvalidEnvAndFileValues(t *testing.T) {
+	repoRoot := t.TempDir()
+	envFile := filepath.Join(repoRoot, "invalid.env")
+	err := os.WriteFile(envFile, []byte(strings.Join([]string{
+		"BGO_UPDATE_PORT=bad-file-port",
+		"BGO_UPDATE_PRERELEASE=bad-file-bool",
+		"BGO_UPDATE_ALWAYS_UPDATE=bad-file-bool",
+	}, "\n")), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("BGO_UPDATE_PORT", "bad-env-port")
+	t.Setenv("BGO_UPDATE_PRERELEASE", "bad-env-bool")
+	t.Setenv("BGO_UPDATE_ALWAYS_UPDATE", "bad-env-bool")
+
+	cfg, err := parseConfig([]string{
+		"-env-file", envFile,
+		"-port", "9090",
+		"-prerelease=true",
+		"-always-update=false",
+	}, repoRoot)
+	if err != nil {
+		t.Fatalf("命令行覆盖无效环境变量与变量文件值时不应失败: %v", err)
+	}
+	if cfg.Port != 9090 || !cfg.Prerelease || cfg.AlwaysUpdate {
+		t.Fatalf("命令行覆盖结果不符合预期: %+v", cfg)
+	}
+
+	// 环境变量有效时，也应能覆盖变量文件中的无效端口和布尔值。
+	t.Setenv("BGO_UPDATE_PORT", "9091")
+	t.Setenv("BGO_UPDATE_PRERELEASE", "false")
+	t.Setenv("BGO_UPDATE_ALWAYS_UPDATE", "true")
+	cfg, err = parseConfig([]string{"-env-file", envFile}, repoRoot)
+	if err != nil {
+		t.Fatalf("环境变量覆盖变量文件无效值时不应失败: %v", err)
+	}
+	if cfg.Port != 9091 || cfg.Prerelease || !cfg.AlwaysUpdate {
+		t.Fatalf("环境变量覆盖结果不符合预期: %+v", cfg)
+	}
+
+	// 仅覆盖端口时，未被命令行覆盖的无效环境变量布尔值仍应报错。
+	t.Setenv("BGO_UPDATE_PRERELEASE", "still-invalid")
+	if _, err := parseConfig([]string{"-env-file", envFile, "-port", "9092"}, repoRoot); err == nil || !strings.Contains(err.Error(), "BGO_UPDATE_PRERELEASE") {
+		t.Fatalf("未覆盖的无效布尔配置应返回错误，实际为 %v", err)
+	}
+}
+
 func TestPrepareExistingPackageUsesRepoRelativePath(t *testing.T) {
 	repoRoot := t.TempDir()
 	relativePath := filepath.Join("dist", "升级包 #1?.tar.gz")
@@ -124,7 +172,7 @@ func TestMockServerSupportsIPv6URLSpecialFilenameHeadAndRange(t *testing.T) {
 	server := httptest.NewServer(mock.routes())
 	defer server.Close()
 
-	resp, err := http.Get(server.URL + "/api/versions?current=1.2.3-local")
+	resp, err := http.Get(server.URL + "/api/versions?current=1.2.3-local&prerelease=true")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,5 +300,154 @@ func TestLoopbackHostDetection(t *testing.T) {
 		if isLoopbackHost(host) {
 			t.Fatalf("不应识别为环回地址: %s", host)
 		}
+	}
+}
+
+func TestHandleVersionsPrereleaseGate(t *testing.T) {
+	tests := []struct {
+		name            string
+		prerelease      bool
+		alwaysUpdate    bool
+		query           string
+		wantUpdateAvail bool
+	}{
+		{
+			name:            "预发布版本_客户端未传prerelease参数应拦截",
+			prerelease:      true,
+			alwaysUpdate:    false,
+			query:           "current=0.8.0",
+			wantUpdateAvail: false,
+		},
+		{
+			name:            "预发布版本_客户端显式关闭prerelease应拦截",
+			prerelease:      true,
+			alwaysUpdate:    false,
+			query:           "current=0.8.0&prerelease=false",
+			wantUpdateAvail: false,
+		},
+		{
+			name:            "预发布版本_开启alwaysUpdate但客户端未允许预发布仍应拦截",
+			prerelease:      true,
+			alwaysUpdate:    true,
+			query:           "current=99.0.0-rc.1&prerelease=false",
+			wantUpdateAvail: false,
+		},
+		{
+			name:            "预发布版本_客户端开启prerelease且版本不同应允许",
+			prerelease:      true,
+			alwaysUpdate:    false,
+			query:           "current=0.8.0&prerelease=true",
+			wantUpdateAvail: true,
+		},
+		{
+			name:            "预发布版本_客户端开启prerelease但版本相同应返回无更新",
+			prerelease:      true,
+			alwaysUpdate:    false,
+			query:           "current=99.0.0-rc.1&prerelease=true",
+			wantUpdateAvail: false,
+		},
+		{
+			name:            "预发布版本_开启alwaysUpdate且客户端允许预发布应返回有更新",
+			prerelease:      true,
+			alwaysUpdate:    true,
+			query:           "current=99.0.0-rc.1&prerelease=true",
+			wantUpdateAvail: true,
+		},
+		{
+			name:            "稳定版本_客户端关闭prerelease仍应正常提示更新",
+			prerelease:      false,
+			alwaysUpdate:    false,
+			query:           "current=0.8.0&prerelease=false",
+			wantUpdateAvail: true,
+		},
+		{
+			name:            "预发布版本_非法的prerelease参数值应按false处理",
+			prerelease:      true,
+			alwaysUpdate:    true,
+			query:           "current=0.8.0&prerelease=invalid",
+			wantUpdateAvail: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := &mockServer{
+				config: serverConfig{
+					PublicHost:   "localhost",
+					Version:      "99.0.0-rc.1",
+					Changelog:    "测试预发布门控",
+					Prerelease:   tt.prerelease,
+					AlwaysUpdate: tt.alwaysUpdate,
+				},
+				packageInfo: updatePackage{
+					Filename: "bililive-linux-amd64.tar.gz",
+					SHA256:   "shortsha", // 同时验证短 SHA256 在日志输出时不会 panic
+					Size:     10,
+				},
+				publicPort: 8888,
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/versions?"+tt.query, nil)
+			rec := httptest.NewRecorder()
+			mock.routes().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("期望 200，实际 %d", rec.Code)
+			}
+			var got VersionResponse
+			if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
+				t.Fatalf("解码 JSON 失败: %v", err)
+			}
+			if got.UpdateAvailable != tt.wantUpdateAvail {
+				t.Fatalf("UpdateAvailable = %v，期望 %v（响应: %+v）", got.UpdateAvailable, tt.wantUpdateAvail, got)
+			}
+		})
+	}
+}
+
+func TestDownloadContentTypeDeterministic(t *testing.T) {
+	tempDir := t.TempDir()
+	// 故意写入纯文本内容，验证不会因缺少宿主机 /etc/mime.types 而退化为 text/plain 嗅探。
+	content := []byte("plain text payload 0123456789")
+
+	cases := []struct {
+		filename string
+		wantType string
+	}{
+		{filename: "bililive-linux-amd64.tar.gz", wantType: "application/gzip"},
+		{filename: "bililive-linux-amd64.tgz", wantType: "application/gzip"},
+		{filename: "bililive-linux-amd64.gz", wantType: "application/gzip"},
+		{filename: "bililive-windows-amd64.zip", wantType: "application/zip"},
+		{filename: "BILILIVE-WINDOWS-AMD64.ZIP", wantType: "application/zip"},
+		{filename: "bililive-linux-amd64.bin", wantType: "application/octet-stream"},
+		{filename: "bililive-no-ext", wantType: "application/octet-stream"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.filename, func(t *testing.T) {
+			pkgPath := filepath.Join(tempDir, tc.filename)
+			if err := os.WriteFile(pkgPath, content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mock := &mockServer{
+				config: serverConfig{PublicHost: "localhost", Version: "99.0.0"},
+				packageInfo: updatePackage{
+					Path:     pkgPath,
+					Filename: tc.filename,
+					SHA256:   strings.Repeat("b", 64),
+					Size:     int64(len(content)),
+				},
+				publicPort: 8888,
+			}
+			req := httptest.NewRequest(http.MethodGet, "/download/"+url.PathEscape(tc.filename), nil)
+			rec := httptest.NewRecorder()
+			mock.routes().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("期望 200，实际 %d", rec.Code)
+			}
+			if got := rec.Header().Get("Content-Type"); got != tc.wantType {
+				t.Fatalf("%s 的 Content-Type = %q，期望 %q", tc.filename, got, tc.wantType)
+			}
+		})
 	}
 }

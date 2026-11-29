@@ -144,7 +144,7 @@ curl -i -H 'Range: bytes=0-99' http://localhost:8888/download/<升级包文件�
 2. 确认发现 `-version` 指定的版本，并显示 `-changelog` 内容。
 3. 触发“立即更新”，观察 Mock 服务器的版本检查和下载日志。
 4. 确认客户端完成 SHA256 校验、解压并启动目标二进制。
-5. 调试 Launcher 时，可在 `src/cmd/launcher/main.go` 的更新应用逻辑设置断点；Launcher 配置可从 `test/launcher-config-local.example.json` 复制。
+5. 调试 Launcher 热更新时，可在 `src/pkg/update/manager.go`（`ApplyUpdateSelfHosted` 写入 `launcher-state.json`）与 `src/pkg/launcher/launcher.go`（`Runner.Run` 检测状态变更并热切换）设置断点；Launcher 配置可从 `test/launcher-config-local.example.json` 复制。
 
 ## 使用变量文件
 
@@ -187,8 +187,8 @@ BGO_UPDATE_ENV_FILE=/path/to/local.env go run ./test/update-mock-server
 | `-public-host` | `BGO_UPDATE_PUBLIC_HOST` | `localhost` | 写入下载 URL、供被测进程访问的地址 |
 | `-version` | `BGO_UPDATE_VERSION` | `99.0.0` | API 返回的目标版本号 |
 | `-changelog` | `BGO_UPDATE_CHANGELOG` | 本地测试说明 | API 返回的更新日志；仍兼容旧的 `MOCK_CHANGELOG` |
-| `-prerelease` | `BGO_UPDATE_PRERELEASE` | `false` | 把版本标记为预发布版 |
-| `-always-update` | `BGO_UPDATE_ALWAYS_UPDATE` | `false` | 不比较 `current`，始终返回有更新 |
+| `-prerelease` | `BGO_UPDATE_PRERELEASE` | `false` | 把版本标记为预发布版（仅客户端请求带 `prerelease=true` 时返回有更新） |
+| `-always-update` | `BGO_UPDATE_ALWAYS_UPDATE` | `false` | 忽略 `current` 比较；满足预发布条件时返回有更新 |
 | `-source` | `BGO_UPDATE_SOURCE` | 当前平台 `bin/bililive-dev[.exe]` | 自动打包的本机二进制 |
 | `-package` | `BGO_UPDATE_PACKAGE` | 空 | 直接提供已有 zip/tar.gz 升级包 |
 
@@ -204,7 +204,7 @@ go run ./test/update-mock-server -help
 
 - 默认逻辑仅在请求包含 `current` 且它与 `-version` 不同时返回 `update_available=true`。
 - 要专注测试下载与安装流程，使用 `-always-update`。
-- 预发布测试需同时让 Mock 返回 `prerelease=true`，并在 bgo 配置中允许预发布版本。
+- 预发布测试需同时让 Mock 启用 `-prerelease`，并在 bgo 配置中允许预发布版本（客户端请求需携带 `prerelease=true`，否则 Mock 会返回 `update_available=false`）。
 - 检查 bgo 日志中的实际 `VERSION_API_URL`，避免它回退到线上 API。
 
 ### 容器或 NAS 无法连接
