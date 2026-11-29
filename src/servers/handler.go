@@ -46,6 +46,12 @@ import (
 	"github.com/bililive-go/bililive-go/src/types"
 )
 
+var validatePreviewOutputFilePath = utils.ValidateOutputFilePath
+
+type recordingErrorProvider interface {
+	RecordingError() string
+}
+
 // buildBaseLiveInfo 构建直播间的基础展示信息（只读访问缓存，始终返回新副本以避免并发脏写共享对象）。
 // 当缓存未命中或处于初始化中且缺少名称时，会尝试从底层 InitializingLive 读取数据库历史缓存。
 func buildBaseLiveInfo(inst *instance.Instance, l live.Live) *live.Info {
@@ -109,12 +115,22 @@ func parseInfo(ctx context.Context, l live.Live) *live.Info {
 	// 区分"有 recorder"和"真正在录制"
 	// HasRecorder=true 但输出文件没有数据时，说明在重试（获取流 URL、连接失败等）
 	// 前端应显示"录制准备中"而非"录制中"，避免用户误以为正在正常录制
+	//
+	// 每次从当前 Recorder 状态重新计算这些临时 API 字段。
 	info.Recording = false
 	info.RecordingPreparing = false
+	info.RecordingError = ""
 	recorderMgr := inst.RecorderManager.(recorders.Manager)
 	if recorderMgr.HasRecorder(ctx, l.GetLiveId()) {
-		if recorder, err := recorderMgr.GetRecorder(ctx, l.GetLiveId()); err == nil && recorder.IsRecording() {
-			info.Recording = true
+		if recorder, err := recorderMgr.GetRecorder(ctx, l.GetLiveId()); err == nil {
+			if recorder.IsRecording() {
+				info.Recording = true
+			} else {
+				info.RecordingPreparing = true
+			}
+			if provider, ok := recorder.(recordingErrorProvider); ok {
+				info.RecordingError = provider.RecordingError()
+			}
 		} else {
 			// 有 recorder 但尚未真正开始录制（例如流 URL 404 导致不断重试）
 			info.RecordingPreparing = true
@@ -1873,6 +1889,15 @@ func previewOutputTmpl(writer http.ResponseWriter, r *http.Request) {
 	// 计算最终路径
 	absOutPutPath, _ := filepath.Abs(outPutPath)
 	previewPath := filepath.Join(absOutPutPath, buf.String())
+	if err := validatePreviewOutputFilePath(previewPath); err != nil {
+		writeJSON(writer, map[string]interface{}{
+			"success":      false,
+			"error":        err.Error(),
+			"error_type":   "path_too_long",
+			"preview_path": previewPath,
+		})
+		return
+	}
 
 	writeJSON(writer, map[string]interface{}{
 		"success":       true,

@@ -23,7 +23,10 @@ import (
 	eventsmock "github.com/bililive-go/bililive-go/src/pkg/events/mock"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	"github.com/bililive-go/bililive-go/src/pkg/parser"
+	"github.com/bililive-go/bililive-go/src/pkg/parser/bililive_recorder"
+	"github.com/bililive-go/bililive-go/src/pkg/parser/ffmpeg"
 	parsermock "github.com/bililive-go/bililive-go/src/pkg/parser/mock"
+	"github.com/bililive-go/bililive-go/src/pkg/parser/native/flv"
 	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/recorders/danmaku"
 	"github.com/bililive-go/bililive-go/src/types"
@@ -82,6 +85,361 @@ func TestTryRecordStopsWithoutPanicWhenFilenameRenderFails(t *testing.T) {
 	}
 	if !strings.Contains(logs, "render failed") {
 		t.Fatalf("日志未保留原始模板错误: %s", logs)
+	}
+}
+
+func TestTryRecordStopsBeforeCreatingInvalidOutputPath(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	previousValidator := validateOutputFilePath
+	previousMkdir := mkdir
+	previousBililiveAvailable := isBililiveRecorderAvailable
+	cfg := configs.NewConfig()
+	cfg.OutputTmpl = `recording.flv`
+	cfg.Feature.DownloaderType = configs.DownloaderBililiveRecorder
+	configs.SetCurrentConfig(cfg)
+
+	mkdirCalled := false
+	validatedPath := ""
+	validateOutputFilePath = func(path string) error {
+		validatedPath = path
+		return errors.New("输出文件完整路径过长")
+	}
+	mkdir = func(string) error {
+		mkdirCalled = true
+		return nil
+	}
+	isBililiveRecorderAvailable = func() bool {
+		return true
+	}
+	t.Cleanup(func() {
+		configs.SetCurrentConfig(previousConfig)
+		validateOutputFilePath = previousValidator
+		mkdir = previousMkdir
+		isBililiveRecorderAvailable = previousBililiveAvailable
+	})
+
+	ctrl := gomock.NewController(t)
+	l := livemock.NewMockLive(ctrl)
+	logger := livelogger.New(0, logrus.Fields{"test": t.Name()})
+	streamURL := &url.URL{Scheme: "https", Host: "example.com", Path: "/stream.flv"}
+
+	l.EXPECT().GetRawUrl().Return("https://example.com/room").AnyTimes()
+	l.EXPECT().GetStreamInfos().Return([]*live.StreamUrlInfo{{Url: streamURL}}, nil).Times(2)
+	l.EXPECT().GetLogger().Return(logger).AnyTimes()
+
+	cache := simplecache.New[live.Live, *live.Info]()
+	cache.Set(l, &live.Info{Live: l, AudioOnly: true})
+	r := &recorder{Live: l, cache: cache, parserLock: new(sync.RWMutex)}
+
+	r.tryRecord(context.Background())
+	r.tryRecord(context.Background())
+
+	if mkdirCalled {
+		t.Fatal("路径校验失败后不应创建输出目录")
+	}
+	if !strings.HasSuffix(validatedPath, "recording_PART000.aac") {
+		t.Fatalf("应校验最终扩展名和 BililiveRecorder 分段后缀，实际路径为 %s", validatedPath)
+	}
+	logs := logger.GetLogs()
+	if !strings.Contains(logs, "输出文件路径不兼容 Windows，已取消本次录制") {
+		t.Fatalf("未记录路径校验失败日志: %s", logs)
+	}
+	if !strings.Contains(logs, "输出文件完整路径过长") {
+		t.Fatalf("日志未保留路径校验错误: %s", logs)
+	}
+	if count := strings.Count(logs, "输出文件路径不兼容 Windows，已取消本次录制"); count != 1 {
+		t.Fatalf("相同永久错误应只记录一次 Error，实际记录 %d 次: %s", count, logs)
+	}
+	status, err := r.GetStatus()
+	if err != nil {
+		t.Fatalf("获取录制状态失败: %v", err)
+	}
+	if status["recording_error"] != "输出文件完整路径过长" {
+		t.Fatalf("前端状态未包含路径错误: %#v", status)
+	}
+}
+
+func TestTryRecordValidationMatchesEffectiveParserAndPostProcessing(t *testing.T) {
+	tests := []struct {
+		name              string
+		downloaderType    configs.DownloaderType
+		bililiveAvailable bool
+		fixFlvAtFirst     bool
+		convertToMp4      bool
+		burnSubtitles     bool
+		saveCover         bool
+		danmakuEnable     bool
+		customCommandline string
+		streamURL         string
+		streamFormat      string
+		audioOnly         bool
+		wantSuffixes      []string
+	}{
+		{
+			name:              "录播姬生效且启用默认FLV修复时校验分段与修复双重后缀",
+			downloaderType:    configs.DownloaderBililiveRecorder,
+			bililiveAvailable: true,
+			fixFlvAtFirst:     true,
+			streamURL:         "https://example.com/stream.flv",
+			wantSuffixes:      []string{"recording_PART000.flv", "recording_PART000.fix_p001.flv"},
+		},
+		{
+			name:              "配置录播姬但工具不可用回退FFmpeg时不追加PART000但保留修复后缀",
+			downloaderType:    configs.DownloaderBililiveRecorder,
+			bililiveAvailable: false,
+			fixFlvAtFirst:     true,
+			streamURL:         "https://example.com/stream.flv",
+			wantSuffixes:      []string{"recording.flv", "recording.fix_p001.flv"},
+		},
+		{
+			name:              "配置录播姬但遇到HLS流回退FFmpeg且启用ConvertToMp4时校验MP4转换临时文件",
+			downloaderType:    configs.DownloaderBililiveRecorder,
+			bililiveAvailable: true,
+			fixFlvAtFirst:     true,
+			convertToMp4:      true,
+			streamURL:         "https://example.com/live.m3u8",
+			wantSuffixes:      []string{"recording.ts", ".converting_recording.mp4"},
+		},
+		{
+			name:              "FFmpeg下载FLV且禁用FixFlvAtFirst时仅校验原始路径",
+			downloaderType:    configs.DownloaderFFmpeg,
+			bililiveAvailable: false,
+			fixFlvAtFirst:     false,
+			streamURL:         "https://example.com/stream.flv",
+			wantSuffixes:      []string{"recording.flv"},
+		},
+		{
+			name:              "配置自定义后处理命令时不走Pipeline修复或转码",
+			downloaderType:    configs.DownloaderFFmpeg,
+			bililiveAvailable: false,
+			fixFlvAtFirst:     true,
+			convertToMp4:      true,
+			customCommandline: "echo {{ .FileName }}",
+			streamURL:         "https://example.com/stream.flv",
+			wantSuffixes:      []string{"recording.flv"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			previousConfig := configs.GetCurrentConfig()
+			previousValidator := validateOutputFilePath
+			previousMkdir := mkdir
+			previousBililiveAvailable := isBililiveRecorderAvailable
+
+			cfg := configs.NewConfig()
+			cfg.OutputTmpl = `recording.flv`
+			cfg.Feature.DownloaderType = tt.downloaderType
+			cfg.OnRecordFinished.FixFlvAtFirst = tt.fixFlvAtFirst
+			cfg.OnRecordFinished.ConvertToMp4 = tt.convertToMp4
+			cfg.OnRecordFinished.BurnSubtitles = tt.burnSubtitles
+			cfg.OnRecordFinished.SaveCover = tt.saveCover
+			cfg.OnRecordFinished.CustomCommandline = tt.customCommandline
+			cfg.DanmakuEnable = tt.danmakuEnable
+			configs.SetCurrentConfig(cfg)
+
+			var validatedPaths []string
+			mkdirCalled := false
+			validateOutputFilePath = func(path string) error {
+				validatedPaths = append(validatedPaths, path)
+				if len(validatedPaths) == len(tt.wantSuffixes) {
+					return errors.New("模拟最后候选路径校验拦截")
+				}
+				return nil
+			}
+			mkdir = func(string) error {
+				mkdirCalled = true
+				return nil
+			}
+			isBililiveRecorderAvailable = func() bool {
+				return tt.bililiveAvailable
+			}
+			t.Cleanup(func() {
+				configs.SetCurrentConfig(previousConfig)
+				validateOutputFilePath = previousValidator
+				mkdir = previousMkdir
+				isBililiveRecorderAvailable = previousBililiveAvailable
+			})
+
+			ctrl := gomock.NewController(t)
+			l := livemock.NewMockLive(ctrl)
+			logger := livelogger.New(0, logrus.Fields{"test": t.Name()})
+			parsedURL, err := url.Parse(tt.streamURL)
+			if err != nil {
+				t.Fatalf("解析流地址失败: %v", err)
+			}
+
+			l.EXPECT().GetRawUrl().Return("https://example.com/room").AnyTimes()
+			l.EXPECT().GetStreamInfos().Return([]*live.StreamUrlInfo{{Url: parsedURL, Format: tt.streamFormat}}, nil)
+			l.EXPECT().GetLogger().Return(logger).AnyTimes()
+
+			cache := simplecache.New[live.Live, *live.Info]()
+			cache.Set(l, &live.Info{Live: l, AudioOnly: tt.audioOnly})
+			r := &recorder{Live: l, cache: cache, parserLock: new(sync.RWMutex)}
+
+			r.tryRecord(context.Background())
+
+			if mkdirCalled {
+				t.Fatal("路径校验失败后不应创建输出目录")
+			}
+			if len(validatedPaths) != len(tt.wantSuffixes) {
+				t.Fatalf("校验候选路径数量期望 %d（%v），实际为 %d（%v）", len(tt.wantSuffixes), tt.wantSuffixes, len(validatedPaths), validatedPaths)
+			}
+			for i, wantSuffix := range tt.wantSuffixes {
+				if !strings.HasSuffix(validatedPaths[i], wantSuffix) {
+					t.Fatalf("第 %d 条待校验路径期望以后缀 %q 结尾，实际为 %q", i, wantSuffix, validatedPaths[i])
+				}
+			}
+		})
+	}
+}
+
+func TestCandidateOutputFilePathsForValidation(t *testing.T) {
+	tests := []struct {
+		name             string
+		fileName         string
+		effectiveParser  string
+		onRecordFinished configs.OnRecordFinished
+		danmakuEnable    bool
+		want             []string
+	}{
+		{
+			name:             "FFmpeg 默认开启 FixFlvAtFirst 预留 fix_p001 后缀",
+			fileName:         "/out/recording.flv",
+			effectiveParser:  ffmpeg.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true},
+			want:             []string{"/out/recording.flv", "/out/recording.fix_p001.flv"},
+		},
+		{
+			name:             "Native 关闭 FixFlvAtFirst 保持原始路径",
+			fileName:         "/out/recording.flv",
+			effectiveParser:  flv.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: false},
+			want:             []string{"/out/recording.flv"},
+		},
+		{
+			name:             "录播姬开启 FixFlvAtFirst 同时预留 PART000 与 fix_p001",
+			fileName:         "/out/recording.flv",
+			effectiveParser:  bililive_recorder.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true},
+			want:             []string{"/out/recording_PART000.flv", "/out/recording_PART000.fix_p001.flv"},
+		},
+		{
+			name:             "录播姬关闭 FixFlvAtFirst 仅预留 PART000",
+			fileName:         "/out/recording.flv",
+			effectiveParser:  bililive_recorder.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: false},
+			want:             []string{"/out/recording_PART000.flv"},
+		},
+		{
+			name:             "HLS 启用 ConvertToMp4 校验 .converting_ 临时路径",
+			fileName:         "/out/recording.ts",
+			effectiveParser:  ffmpeg.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true, ConvertToMp4: true},
+			want:             []string{"/out/recording.ts", "/out/.converting_recording.mp4"},
+		},
+		{
+			name:             "FLV 同时启用 FixFlvAtFirst 与 ConvertToMp4 覆盖修复与多段转码临时路径",
+			fileName:         "/out/recording.flv",
+			effectiveParser:  ffmpeg.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true, ConvertToMp4: true},
+			want:             []string{"/out/recording.flv", "/out/recording.fix_p001.flv", "/out/.converting_recording001.mp4"},
+		},
+		{
+			name:             "HLS 启用弹幕、转码、烧录与封面提取覆盖全部内置产物",
+			fileName:         "/out/recording.ts",
+			effectiveParser:  ffmpeg.Name,
+			onRecordFinished: configs.OnRecordFinished{ConvertToMp4: true, BurnSubtitles: true, SaveCover: true},
+			danmakuEnable:    true,
+			want: []string{
+				"/out/recording.ts",
+				"/out/recording.ass",
+				"/out/.converting_recording.mp4",
+				"/out/.burning_recording.mkv",
+				"/out/recording.jpg",
+			},
+		},
+		{
+			name:             "MKV 输入启用字幕烧录覆盖 .burning_*.burned.mkv",
+			fileName:         "/out/recording.mkv",
+			effectiveParser:  ffmpeg.Name,
+			onRecordFinished: configs.OnRecordFinished{BurnSubtitles: true},
+			want:             []string{"/out/recording.mkv", "/out/.burning_recording.burned.mkv"},
+		},
+		{
+			name:             "配置自定义命令行时不预留内置 Pipeline 产物路径",
+			fileName:         "/out/recording.flv",
+			effectiveParser:  ffmpeg.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true, ConvertToMp4: true, CustomCommandline: "echo ok"},
+			want:             []string{"/out/recording.flv"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := candidateOutputFilePathsForValidation(tt.fileName, tt.effectiveParser, tt.onRecordFinished, tt.danmakuEnable)
+			if len(got) != len(tt.want) {
+				t.Fatalf("候选校验路径数量期望 %d（%v），实际为 %d（%v）", len(tt.want), tt.want, len(got), got)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Fatalf("第 %d 条候选校验路径期望 %q，实际为 %q", i, tt.want[i], got[i])
+				}
+			}
+		})
+	}
+}
+
+func TestReplaceFileExtUsesFinalExtension(t *testing.T) {
+	tests := []struct {
+		name      string
+		fileName  string
+		extension string
+		want      string
+	}{
+		{name: "FLV 转 TS", fileName: "recording.flv", extension: ".ts", want: "recording.ts"},
+		{name: "短扩展名转 AAC", fileName: "recording.x", extension: ".aac", want: "recording.aac"},
+		{name: "无扩展名追加 AAC", fileName: "recording", extension: ".aac", want: "recording.aac"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := replaceFileExt(tt.fileName, tt.extension); got != tt.want {
+				t.Fatalf("替换扩展名结果期望 %q，实际为 %q", tt.want, got)
+			}
+		})
+	}
+}
+
+func TestBililiveRecorderPart0FileName(t *testing.T) {
+	got := bililiveRecorderPart0FileName("recording.flv")
+	if got != "recording_PART000.flv" {
+		t.Fatalf("首个分段文件名期望 recording_PART000.flv，实际为 %s", got)
+	}
+}
+
+func TestFixFlvOutputFileName(t *testing.T) {
+	got := fixFlvOutputFileName("recording.flv")
+	if got != "recording.fix_p001.flv" {
+		t.Fatalf("FLV 修复产物文件名期望 recording.fix_p001.flv，实际为 %s", got)
+	}
+}
+
+func TestRecordingErrorState(t *testing.T) {
+	r := &recorder{}
+	err := errors.New("路径过长")
+	if !r.setRecordingError(err) {
+		t.Fatal("首次设置录制错误应报告状态变化")
+	}
+	if r.setRecordingError(err) {
+		t.Fatal("重复设置相同录制错误不应报告状态变化")
+	}
+	if got := r.RecordingError(); got != err.Error() {
+		t.Fatalf("录制错误期望 %q，实际为 %q", err, got)
+	}
+	r.clearRecordingError()
+	if got := r.RecordingError(); got != "" {
+		t.Fatalf("清除后录制错误应为空，实际为 %q", got)
 	}
 }
 
