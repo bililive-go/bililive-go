@@ -11,8 +11,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bluele/gcache"
-
 	_ "github.com/bililive-go/bililive-go/src/cmd/bililive/internal"
 	"github.com/bililive-go/bililive-go/src/cmd/bililive/internal/flag"
 	"github.com/bililive-go/bililive-go/src/configs"
@@ -34,6 +32,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/metadata"
 	"github.com/bililive-go/bililive-go/src/pkg/openlist"
 	bilisentryPkg "github.com/bililive-go/bililive-go/src/pkg/sentry"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/pkg/telemetry"
 	"github.com/bililive-go/bililive-go/src/pkg/update"
 	"github.com/bililive-go/bililive-go/src/recorders"
@@ -252,9 +251,7 @@ func main() {
 	telemetry.Init(consts.AppVersion, telemetryEnabled)
 
 	inst := new(instance.Instance)
-	// TODO: Replace gcache with hashmap.
-	// LRU seems not necessary here.
-	inst.Cache = gcache.New(4096).LRU().Build()
+	inst.Cache = simplecache.New[live.Live, *live.Info]()
 
 	// 创建可取消的根 context，所有 goroutine 都应该使用派生自此 context 的子 context
 	// 这样可以通过取消根 context 来优雅地关闭所有 goroutine
@@ -276,7 +273,7 @@ func main() {
 		logger.Debugf("flag: %s used.", os.Args)
 	}
 	logger.Debugf("%+v", consts.GetAppInfo())
-	logger.Debugf("%+v", configs.GetCurrentConfig())
+	logger.Debugf("%+v", configs.CloneForLog(configs.GetCurrentConfig()))
 
 	// 提前声明信号通道，以便后续 OnShutdownRequest 闭包可以引用它
 	c := make(chan os.Signal, 1)
@@ -558,6 +555,10 @@ func main() {
 
 	// 异步检测并（按需）下载 FFmpeg，不阻塞启动流程
 	tools.FFmpegAsyncInit(ctx)
+
+	// 启动斗鱼 cookie 后台自动续期（仅在存有 LTP0 长期凭证时实际发起 safeAuth 换票，
+	// 与 Web RPC 是否启用无关，保证无界面后台录制也能长期保持登录态）
+	servers.StartDouyuCookieKeeper(ctx)
 
 	// 工具链是异步初始化的，WebUI 会先于工具就绪启动。
 	// 注册就绪检查，让依赖外部工具的平台（抖音依赖 bililive-tools）在工具可用之前

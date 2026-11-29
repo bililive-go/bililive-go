@@ -32,6 +32,8 @@ jobs:
   test:
     needs: go-cache
     runs-on: ubuntu-latest
+    env:
+      BGO_REQUIRE_MEDIA_TESTS: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -45,8 +47,16 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version-file: '.node-version'
+      - name: Install FFmpeg test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version
       - name: Test
         run: make build-web test
+      # make test 使用 release 标签，必须单独运行 dev 媒体回归测试。
+      - name: Test dev media smoke
+        run: go test -tags dev ./src/live/dev -count=1 -timeout=120s
       - name: Codecov
         uses: codecov/codecov-action@v2
   lint:
