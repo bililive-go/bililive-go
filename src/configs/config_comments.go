@@ -26,25 +26,18 @@ func DecorateConfigNode(node *yaml.Node) {
 	if splitNode != nil {
 		setFieldComment(splitNode, "max_file_size",
 			`# 仅在使用 ffmpeg 或 bililive-recorder 下载器时生效
-# 单位为字节 (byte)
-# 有效值为正数，默认值 0 为无效
+# 支持可读格式，如: 500MB, 1GB, 1.5GB, 1024KB
+# 也支持纯数字（视为字节），如: 1073741824
+# 有效值为正数，默认值 0 为不限制
 # 负数为非法值，程序会输出 log 提醒，并无视所设定的数值`, "")
-	}
-
-	finishNode := findNode(root, "on_record_finished")
-	if finishNode != nil {
-		setFieldComment(finishNode, "custom_commandline",
-			`#  当 custom_commandline 的值 不为空时，convert_to_mp4 的值会被无视，
-#  而是在录制结束后直接执行 custom_commandline 中的命令。
-#  在 custom_commandline 执行结束后，程序还会继续查看 delete_flv_after_convert 的值，
-#  来判断是否需要删除原始 flv 文件。
-#  以下是一个在录制结束后将 flv 视频转换为同名 mp4 视频的示例：
-#  custom_commandline: '{{ .Ffmpeg }} -hide_banner -i "{{ .FileName }}" -c copy "{{ .FileName | trimSuffix (.FileName | ext)}}.mp4"'`, "")
 	}
 
 	setFieldHeadComment(root, "notify", "# 通知服务配置")
 	notifyNode := findNode(root, "notify")
 	if notifyNode != nil {
+		setFieldComment(notifyNode, "send_recording_summary",
+			`# 录制结束后是否推送录制文件摘要（文件数量、文件名、大小）
+# 需要至少开启一个通知渠道（Telegram/Email/Bark）才会生效`, "")
 		telegram := findNode(notifyNode, "telegram")
 		if telegram != nil {
 			setFieldComment(telegram, "enable", "# 是否开启Telegram通知", "")
@@ -60,6 +53,16 @@ func DecorateConfigNode(node *yaml.Node) {
 			setFieldComment(email, "senderEmail", "# 发送者邮箱地址", "")
 			setFieldComment(email, "senderPassword", "# 发送者邮箱授权码或应用专用密码", "")
 			setFieldComment(email, "recipientEmail", "# 接收者邮箱地址 ", "")
+		}
+		barkNode := findNode(notifyNode, "bark")
+		if barkNode != nil {
+			setFieldComment(barkNode, "enable", "# 是否开启Bark通知(iOS)", "")
+			setFieldComment(barkNode, "serverURL", "# Bark服务器地址，默认 https://api.day.app，支持自建", "")
+			setFieldComment(barkNode, "deviceKey", "# 设备推送密钥（在Bark App首页获取）", "")
+			setFieldComment(barkNode, "sound", "# 推送铃声（可选，如 alarm、birdsong、glass 等）", "")
+			setFieldComment(barkNode, "group", "# 通知分组名称（可选）", "")
+			setFieldComment(barkNode, "icon", "# 自定义图标URL（可选）", "")
+			setFieldComment(barkNode, "level", "# 通知级别（可选）: active/timeSensitive/passive/critical", "")
 		}
 	}
 
@@ -112,6 +115,12 @@ func DecorateConfigNode(node *yaml.Node) {
 # 当检测到视频编码参数变化（新的 SPS/PPS）时，会主动断开连接触发 FFmpeg 分段
 # 这可以避免因编码参数变化导致的花屏问题
 # 注意：启用后会在本地启动一个 FLV 代理服务器，FFmpeg 从代理读取流`, "")
+		setFieldComment(featureNode, "ffmpeg_reconnect",
+			`# 断线自动重连（仅对 FFmpeg 下载器的 http/https 流生效，默认关闭）
+# 网络切换（有线 <-> WiFi）等短暂断网后自动重新连接直播源，并继续写入同一个文件，
+# 避免同一场直播被切成多个文件。断网期间的内容无法找回，录像中会留下相应时长的空缺。
+# 最长约等待 timeout_in_us（默认 60 秒），超时仍未恢复则按原有逻辑结束当前文件。
+# 直播源主动正常关闭连接时视为直播结束，不会重连`, "")
 	}
 }
 
