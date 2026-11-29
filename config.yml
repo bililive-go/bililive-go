@@ -40,6 +40,7 @@ on_record_finished:
     upload_path_tmpl: /录播归档/{{ .Platform }}/{{ .HostName }}/{{ .FileName }}
     delete_after_upload: false
     delete_all_after_upload: false
+    upload_subtitles: false
   upload_timing: after_process
   burn_subtitles: false
   burn_subtitles_codec: libx264
@@ -56,14 +57,16 @@ danmaku:
   scroll_time: 10
   resolution: 1920x1080
   outline: 1
-  opacity: 128
+  opacity: 255
   record_gift: true
   record_douyu_gift: true
   record_douyin_gift: true
   record_guard: true
   record_super_chat: true
+  show_username: false
   guard_position: bottom-left
   sc_position: bottom-left
+danmaku_opacity_migrated: true
 live_rooms:
   # quality参数目前仅B站启用，默认为0
   # (B站)0代表原画PRO(HEVC)优先, 其他数值为原画(AVC)
@@ -79,7 +82,7 @@ cookies: {}
 # 通知服务配置
 notify:
   # 录制结束后是否推送录制文件摘要（文件数量、文件名、大小）
-  # 需要至少开启一个通知渠道（Telegram/Email/Bark）才会生效
+  # 需要至少开启一个通知渠道（Telegram/Email/Bark/WxPusher/Gotify）才会生效
   send_recording_summary: false
   telegram:
     # 是否开启Telegram通知
@@ -127,6 +130,15 @@ notify:
     enable: false
     appToken: ""
     uids: []
+  gotify:
+    # 是否开启Gotify通知
+    enable: false
+    # Gotify服务器地址 (例如: http://192.168.1.100:8080)
+    serverURL: ""
+    # Gotify应用Token
+    token: ""
+    # 消息优先级 (0-10，默认为5)
+    priority: 5
 app_data_path: .appdata
 read_only_tool_folder: ""
 tool_root_folder: ""

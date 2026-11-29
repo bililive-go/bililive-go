@@ -179,6 +179,7 @@ func TestCloneForLogMasksSecretsWithoutMutatingOriginal(t *testing.T) {
 	orig.Notify.Ntfy.Token = "secret-ntfy"
 	orig.Notify.Bark.DeviceKey = "secret-bark"
 	orig.Notify.WxPusher.AppToken = "secret-wx"
+	orig.Notify.Gotify.Token = "secret-gotify"
 	orig.OpenList.Password = "secret-webdav"
 	orig.OpenList.Token = "secret-oplist-token"
 	orig.Proxy.URL = "http://puser:ppass@proxy.example:3128"
@@ -186,7 +187,7 @@ func TestCloneForLogMasksSecretsWithoutMutatingOriginal(t *testing.T) {
 
 	cp := CloneForLog(orig)
 	text := dumpForTest(cp)
-	for _, s := range []string{"secret-auth", "secret-ticket", "secret-did", "secret-pw", "secret-bot", "secret-smtp", "secret-ntfy", "secret-bark", "secret-wx", "secret-webdav", "secret-oplist-token", "ppass", "dpass"} {
+	for _, s := range []string{"secret-auth", "secret-ticket", "secret-did", "secret-pw", "secret-bot", "secret-smtp", "secret-ntfy", "secret-bark", "secret-wx", "secret-gotify", "secret-webdav", "secret-oplist-token", "ppass", "dpass"} {
 		if strings.Contains(text, s) {
 			t.Errorf("日志副本泄露了 %q", s)
 		}

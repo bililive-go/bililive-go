@@ -93,11 +93,13 @@ type manager struct {
 	sources map[types.LiveID]any
 	// waitingAdds 记录正在等待关闭屏障的重新添加操作。
 	// 与 closing 一起计入活跃录制数，避免优雅更新在交接间隙被触发。
-	waitingAdds  int
-	statusTicker *time.Ticker
-	statusStopCh chan struct{}
-	statusWg     sync.WaitGroup // 用于等待广播 goroutine 退出
-	notifyWg     sync.WaitGroup // 跟踪异步通知 goroutine（sendAccumulatedSummary），关闭时等待
+	waitingAdds       int
+	statusTicker      *time.Ticker
+	statusStopCh      chan struct{}
+	statusStopOnce    sync.Once
+	statusWg          sync.WaitGroup // 用于等待广播 goroutine 退出
+	notifyWg          sync.WaitGroup // 跟踪异步通知 goroutine（sendAccumulatedSummary），关闭时等待
+	blocksMainProcess bool
 	// restartingCount 追踪正在执行 CloseForRestart 的旧 recorder 数量。
 	// RestartRecorder 在释放锁后才执行 oldRecorder.CloseForRestart()，
 	// 此期间 map 中只有新 recorder，但旧 recorder 仍在收尾运行。
@@ -105,6 +107,21 @@ type manager struct {
 	// 会误判为"无活跃录制"导致优雅更新被提前触发。
 	// 通过 restartingCount 将收尾中的旧 recorder 也计入活跃数量。
 	restartingCount atomic.Int32
+}
+
+func shouldBlockMainProcess(cfg *configs.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if cfg.RPC.Enable {
+		return true
+	}
+	for _, room := range cfg.LiveRooms {
+		if room.IsListening {
+			return true
+		}
+	}
+	return false
 }
 
 type recorderRemovalOptions struct {
@@ -222,9 +239,14 @@ func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
 
 func (m *manager) Start(ctx context.Context) error {
 	inst := instance.GetInstance(ctx)
-	if cfg := configs.GetCurrentConfig(); (cfg != nil && cfg.RPC.Enable) || inst.Lives.Len() > 0 {
+	m.lock.Lock()
+	// manager 在直播间初始化前启动，因此先依据配置判断是否存在监听任务，
+	// 不能使用此时仍为空的 Lives。若后续所有监听房间均初始化失败，会由启动流程主动关闭释放。
+	if shouldBlockMainProcess(configs.GetCurrentConfig()) && !m.blocksMainProcess {
+		m.blocksMainProcess = true
 		inst.WaitGroup.Add(1)
 	}
+	m.lock.Unlock()
 	m.registryListener(ctx, inst.EventDispatcher.(events.Dispatcher))
 
 	// 启动定期广播录制器状态的 goroutine
@@ -234,24 +256,73 @@ func (m *manager) Start(ctx context.Context) error {
 }
 
 func (m *manager) Close(ctx context.Context) {
-	// 停止状态广播器
-	if m.statusTicker != nil {
-		m.statusTicker.Stop()
-	}
-	if m.statusStopCh != nil {
-		close(m.statusStopCh)
-		// 等待广播 goroutine 退出
-		m.statusWg.Wait()
-	}
+	// 停止状态广播器（使用 sync.Once 保证重复关闭安全）
+	m.statusStopOnce.Do(func() {
+		if m.statusTicker != nil {
+			m.statusTicker.Stop()
+		}
+		if m.statusStopCh != nil {
+			close(m.statusStopCh)
+			// 等待广播 goroutine 退出
+			m.statusWg.Wait()
+		}
+	})
 
 	m.lock.Lock()
-	defer m.lock.Unlock()
+	savers := make([]Recorder, 0, len(m.savers))
 	for id, recorder := range m.savers {
-		recorder.Close()
+		savers = append(savers, recorder)
 		delete(m.savers, id)
+		delete(m.sources, id)
 	}
-	inst := instance.GetInstance(ctx)
-	inst.WaitGroup.Done()
+	closingChs := make([]chan struct{}, 0, len(m.closing))
+	for _, done := range m.closing {
+		closingChs = append(closingChs, done)
+	}
+	shouldDone := m.blocksMainProcess
+	m.blocksMainProcess = false
+	m.lock.Unlock()
+	for _, rec := range savers {
+		rec.Close()
+	}
+	// 限时等待已启动且已停止的录制器，以及已由 ListenStop/LiveEnd 触发进入 m.closing 的录制器
+	// 全部完成收尾（例如将强制热更新/主动停止挽救的 FLV 持久化入队），
+	// 避免应用关闭流程紧接着调用 PipelineManager.Close() 关闭数据库导致入队竞态失败。
+	waitRecordersAndBarriersDone(savers, closingChs, 8*time.Second)
+	if shouldDone {
+		instance.GetInstance(ctx).WaitGroup.Done()
+	}
+}
+
+// waitRecordersAndBarriersDone 在指定超时上限内等待所有已启动且已停止的录制器退出 run()，
+// 并等待已进入 m.closing 关闭屏障的录制器完成 CloseAndWait 收尾。
+func waitRecordersAndBarriersDone(savers []Recorder, closingChs []chan struct{}, timeout time.Duration) {
+	if len(savers) == 0 && len(closingChs) == 0 {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for _, rec := range savers {
+		r, ok := rec.(*recorder)
+		if !ok || r.done == nil || !r.started.Load() || !r.isUserStopped() {
+			continue
+		}
+		select {
+		case <-r.done:
+		case <-timer.C:
+			return
+		}
+	}
+	for _, done := range closingChs {
+		if done == nil {
+			continue
+		}
+		select {
+		case <-done:
+		case <-timer.C:
+			return
+		}
+	}
 }
 
 // WaitForNotifications 等待所有异步通知 goroutine 完成
