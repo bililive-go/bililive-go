@@ -219,6 +219,61 @@ func TestQueryMemoryStatsKeepsFlatStatsForCompatibility(t *testing.T) {
 	}
 }
 
+func TestQueryMemoryStatsDownsampleAggregatesBuckets(t *testing.T) {
+	store := newTestSQLiteStore(t)
+	ctx := context.Background()
+
+	err := store.SaveMemoryStats(ctx, []*MemoryStat{
+		{Timestamp: 0, Category: MemoryCategorySelf, RSS: 100, VMS: 200, Alloc: 50, Sys: 80, NumGC: 3, NumGoroutine: 10},
+		{Timestamp: 5000, Category: MemoryCategorySelf, RSS: 300, VMS: 400, Alloc: 150, Sys: 120, NumGC: 7, NumGoroutine: 20},
+		{Timestamp: 60000, Category: MemoryCategorySelf, RSS: 500, VMS: 600, Alloc: 250, Sys: 220, NumGC: 9, NumGoroutine: 30},
+		{Timestamp: 0, Category: MemoryCategoryTotal, RSS: 400, VMS: 800},
+		{Timestamp: 5000, Category: MemoryCategoryTotal, RSS: 600, VMS: 1000},
+	})
+	if err != nil {
+		t.Fatalf("save memory stats failed: %v", err)
+	}
+
+	resp, err := store.QueryMemoryStats(ctx, MemoryStatsQuery{
+		StartTime:   0,
+		EndTime:     60000,
+		Aggregation: "minute",
+	})
+	if err != nil {
+		t.Fatalf("query memory stats failed: %v", err)
+	}
+
+	if resp.AppliedAggregation != "minute" {
+		t.Fatalf("expected applied_aggregation minute, got %q", resp.AppliedAggregation)
+	}
+	if resp.BucketMs != 60*1000 {
+		t.Fatalf("expected bucket_ms 60000, got %d", resp.BucketMs)
+	}
+	if len(resp.Stats) != 3 {
+		t.Fatalf("expected 3 downsampled memory stats, got %d", len(resp.Stats))
+	}
+
+	selfStats := resp.GroupedStats[MemoryCategorySelf]
+	if len(selfStats) != 2 {
+		t.Fatalf("expected 2 self buckets, got %d", len(selfStats))
+	}
+	if selfStats[0].Timestamp != 0 || selfStats[0].RSS != 200 || selfStats[0].VMS != 300 ||
+		selfStats[0].Alloc != 100 || selfStats[0].Sys != 100 || selfStats[0].NumGC != 7 || selfStats[0].NumGoroutine != 15 {
+		t.Fatalf("unexpected first self bucket: %+v", selfStats[0])
+	}
+	if selfStats[1].Timestamp != 60000 || selfStats[1].RSS != 500 || selfStats[1].NumGC != 9 || selfStats[1].NumGoroutine != 30 {
+		t.Fatalf("unexpected second self bucket: %+v", selfStats[1])
+	}
+
+	totalStats := resp.GroupedStats[MemoryCategoryTotal]
+	if len(totalStats) != 1 {
+		t.Fatalf("expected 1 total bucket, got %d", len(totalStats))
+	}
+	if totalStats[0].Timestamp != 0 || totalStats[0].RSS != 500 || totalStats[0].VMS != 900 {
+		t.Fatalf("unexpected total bucket: %+v", totalStats[0])
+	}
+}
+
 func newTestSQLiteStore(t *testing.T) *SQLiteStore {
 	t.Helper()
 

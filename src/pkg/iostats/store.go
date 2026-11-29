@@ -969,18 +969,23 @@ func (s *SQLiteStore) QueryMemoryStats(ctx context.Context, query MemoryStatsQue
 
 	if plan.bucketMs > 0 {
 		sqlQuery = fmt.Sprintf(`
-			WITH filtered AS (%s)
-			SELECT (timestamp / ?) * ? AS timestamp, category,
+			WITH filtered AS (%s),
+			bucketed AS (
+				SELECT (timestamp / ?) * ? AS bucket_timestamp,
+					category, rss, vms, alloc, sys, num_gc, num_goroutine
+				FROM filtered
+			)
+			SELECT bucket_timestamp AS timestamp, category,
 				CAST(AVG(rss) AS INTEGER) AS rss,
 				CAST(AVG(vms) AS INTEGER) AS vms,
 				CAST(AVG(alloc) AS INTEGER) AS alloc,
 				CAST(AVG(sys) AS INTEGER) AS sys,
 				MAX(num_gc) AS num_gc,
 				CAST(AVG(num_goroutine) AS INTEGER) AS num_goroutine
-			FROM filtered
-			GROUP BY (timestamp / ?) * ?, category
-			ORDER BY timestamp ASC`, filteredQuery.String())
-		queryArgs = append(queryArgs, plan.bucketMs, plan.bucketMs, plan.bucketMs, plan.bucketMs)
+			FROM bucketed
+			GROUP BY bucket_timestamp, category
+			ORDER BY bucket_timestamp ASC`, filteredQuery.String())
+		queryArgs = append(queryArgs, plan.bucketMs, plan.bucketMs)
 	}
 
 	rows, err := s.db.QueryContext(ctx, sqlQuery, queryArgs...)
