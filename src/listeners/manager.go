@@ -32,8 +32,24 @@ type Manager interface {
 }
 
 type manager struct {
-	lock   sync.RWMutex
-	savers map[types.LiveID]Listener
+	lock              sync.RWMutex
+	savers            map[types.LiveID]Listener
+	blocksMainProcess bool
+}
+
+func shouldBlockMainProcess(cfg *configs.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if cfg.RPC.Enable {
+		return true
+	}
+	for _, room := range cfg.LiveRooms {
+		if room.IsListening {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
@@ -86,9 +102,14 @@ func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
 
 func (m *manager) Start(ctx context.Context) error {
 	inst := instance.GetInstance(ctx)
-	if cfg := configs.GetCurrentConfig(); (cfg != nil && cfg.RPC.Enable) || inst.Lives.Len() > 0 {
+	m.lock.Lock()
+	// manager 在直播间初始化前启动，因此先依据配置判断是否存在监听任务，
+	// 不能使用此时仍为空的 Lives。若后续所有监听房间均初始化失败，会由启动流程主动关闭释放。
+	if shouldBlockMainProcess(configs.GetCurrentConfig()) && !m.blocksMainProcess {
+		m.blocksMainProcess = true
 		inst.WaitGroup.Add(1)
 	}
+	m.lock.Unlock()
 	m.registryListener(ctx, inst.EventDispatcher.(events.Dispatcher))
 	return nil
 }
@@ -100,8 +121,10 @@ func (m *manager) Close(ctx context.Context) {
 		listener.Close()
 		delete(m.savers, id)
 	}
-	inst := instance.GetInstance(ctx)
-	inst.WaitGroup.Done()
+	if m.blocksMainProcess {
+		m.blocksMainProcess = false
+		instance.GetInstance(ctx).WaitGroup.Done()
+	}
 }
 
 func (m *manager) AddListener(ctx context.Context, live live.Live) error {
