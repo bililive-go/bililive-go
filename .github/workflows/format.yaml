@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: format-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 jobs:
   format:
     name: Format
@@ -22,5 +26,7 @@ jobs:
         with:
           go-version: '1.25'
           cache: false
+      - name: Test format tool
+        run: go test ./tools/format-go
       - name: Check formatting
         run: make format-check
