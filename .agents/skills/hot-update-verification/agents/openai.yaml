@@ -1,0 +1,4 @@
+interface:
+  display_name: "热更新全链路实战验收"
+  short_description: "在 Linux 原生与 Docker 卷挂载双形态下实测旧版热更新、数据库迁移、工具下载与中断录播转 MP4"
+  default_prompt: "使用 $hot-update-verification 对 bililive-go 执行 Linux 原生与 Docker 卷挂载双形态热更新全链路实战验收。"

@@ -31,6 +31,7 @@
 | `config-modification` | 配置修改同步、层级配置系统 |
 | `test-e2e` | Playwright E2E 测试 |
 | `version-switching` | 不停机版本切换设计规范（Docker/独立运行） |
+| [`hot-update-verification`](.agents/skills/hot-update-verification/SKILL.md) | Linux 原生与 Docker 卷挂载双形态热更新全链路实战验收 |
 
 ## 快速参考
 
