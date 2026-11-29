@@ -309,7 +309,7 @@ const AddRoomDialog: React.FC<Props> = ({ visible, onClose, onSuccess }) => {
               size="large"
               value={singleUrl}
               onChange={e => setSingleUrl(e.target.value)}
-              placeholder="输入直播间地址，如 https://live.bilibili.com/12345"
+              placeholder="输入直播间地址或 M3U8 直链，如 https://live.bilibili.com/12345"
               onPressEnter={handleStart}
             />
           ) : (
@@ -317,7 +317,7 @@ const AddRoomDialog: React.FC<Props> = ({ visible, onClose, onSuccess }) => {
               <Alert
                 type="info"
                 showIcon
-                message={`每行输入一个直播间地址，支持 # 开头的注释行，单次最多 ${MAX_BATCH_URLS} 个`}
+                message={`每行输入一个直播间地址或 M3U8 直链，支持 # 开头的注释行，单次最多 ${MAX_BATCH_URLS} 个`}
                 style={{ marginBottom: 8 }}
               />
               <TextArea
@@ -325,7 +325,7 @@ const AddRoomDialog: React.FC<Props> = ({ visible, onClose, onSuccess }) => {
                 value={textInput}
                 onChange={e => setTextInput(e.target.value)}
                 placeholder={
-                  'https://live.bilibili.com/12345\nhttps://www.douyu.com/67890\n# 这是注释行，会被忽略'
+                  'https://live.bilibili.com/12345\nhttps://www.douyu.com/67890\nhttps://example.com/live/stream.m3u8\n# 这是注释行，会被忽略'
                 }
                 style={{ fontFamily: 'monospace', fontSize: 13 }}
               />

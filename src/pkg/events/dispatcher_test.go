@@ -40,6 +40,7 @@ func TestAddAndRemoveEventListener(t *testing.T) {
 
 func TestDispatchEvent(t *testing.T) {
 	l := make([]int, 0)
+	done := make(chan struct{})
 	d := NewDispatcher(context.Background()).(*dispatcher)
 	d.AddEventListener("test", NewEventListener(func(event *Event) {
 		l = append(l, 0)
@@ -52,9 +53,14 @@ func TestDispatchEvent(t *testing.T) {
 	}))
 	d.AddEventListener("test", NewEventListener(func(event *Event) {
 		l = append(l, 3)
+		close(done)
 	}))
 	d.DispatchEvent(NewEvent("test", nil))
-	time.Sleep(time.Second)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("异步事件处理器未按预期执行完成")
+	}
 	assert.Equal(t, []int{0, 1, 2, 3}, l)
 }
 

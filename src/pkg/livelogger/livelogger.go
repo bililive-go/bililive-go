@@ -208,19 +208,24 @@ func (l *LiveLogger) writeToBuffer(data []byte) {
 
 	// 调用日志回调（如果有）
 	if cb := getLogCallback(); cb != nil && l.roomID != "" {
-		// 移除末尾换行符
+		// 移除末尾换行符，并复制当前 roomID 避免异步回调与 SetRoomID 发生数据竞争
 		logLine := strings.TrimSuffix(string(data), "\n")
-		bilisentry.Go(func() { cb(l.roomID, logLine) })
+		roomID := l.roomID
+		bilisentry.Go(func() { cb(roomID, logLine) })
 	}
 }
 
 // GetRoomID 获取直播间 ID
 func (l *LiveLogger) GetRoomID() string {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	return l.roomID
 }
 
 // SetRoomID 设置直播间 ID
 func (l *LiveLogger) SetRoomID(roomID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	l.roomID = roomID
 }
 

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -497,8 +498,23 @@ func SyncBuiltInTools(targetToolFolder string) (err error) {
 		"biliLive-tools",
 	} {
 		var tool tools.Tool
-		tool, err = api.GetTool(toolName)
+		switch toolName {
+		case "node":
+			var btools tools.Tool
+			btools, err = getBTools(api)
+			if err == nil {
+				tool, err = getBToolsNode(api, btools.GetVersion())
+			}
+		case "biliLive-tools":
+			tool, err = getBTools(api)
+		default:
+			tool, err = api.GetTool(toolName)
+		}
 		if err != nil {
+			// 配对失败时立即中止，避免后续清理删除仍需使用的 Node。
+			if toolName == "node" {
+				return err
+			}
 			blog.GetLogger().WithError(err).Warn("failed to get built-in tool:", toolName)
 			continue
 		}
@@ -580,12 +596,15 @@ func Init() (err error) {
 	}
 	tools.SetRootFolder(preferredWritable)
 	// 为不可执行场景指定临时执行目录（容器内目录，具备执行权限）
-	execTmp := filepath.Join(string(os.PathSeparator), "opt", "bililive", "tmp_for_exec")
-	if mkErr := os.MkdirAll(execTmp, 0o755); mkErr != nil {
-		blog.GetLogger().WithError(mkErr).Warnf("无法创建临时执行目录 %s，某些外部工具可能无法运行", execTmp)
-		logDirectoryPermissionDiagnostics(execTmp)
+	// 仅在容器内创建，桌面环境下使用默认的临时目录即可
+	if configs.IsInContainer() {
+		execTmp := filepath.Join(string(os.PathSeparator), "opt", "bililive", "tmp_for_exec")
+		if mkErr := os.MkdirAll(execTmp, 0o755); mkErr != nil {
+			blog.GetLogger().WithError(mkErr).Warnf("无法创建临时执行目录 %s，某些外部工具可能无法运行", execTmp)
+			logDirectoryPermissionDiagnostics(execTmp)
+		}
+		tools.SetTmpRootFolderForExecPermission(execTmp)
 	}
-	tools.SetTmpRootFolderForExecPermission(execTmp)
 
 	err = api.StartWebUI(0)
 	if err != nil {
@@ -654,53 +673,74 @@ func superviseBTools() {
 	}
 }
 
+// buildBToolsEnv 基于 base 构造 bililive-tools 的环境变量，并把 node 目录加到 PATH 最前面。
+// 必须继承 HOME 等变量：Docker 中以不在 /etc/passwd 里的 PUID 运行时，node 缺少 HOME 会回退到
+// passwd 查询并抛出 uv_os_homedir ENOENT，导致 bililive-tools 反复崩溃重启（#1241）。
+// 但会改变 node 或 bililive-tools 行为的变量（NODE_*、BILILIVE_TOOLS_*）不传递，
+// 例如 BILILIVE_TOOLS_PASSKEY 会覆盖 appConfig.json 中的 passKey，导致与 BToolsAuthToken 不匹配。
+// Docker 镜像中的 IS_DOCKER、PORT 也会被继承：前者只影响 bililive-tools 未使用的录制/webhook 默认路径，
+// 后者不会被读取（端口来自 appConfig.json）。
+func buildBToolsEnv(base []string, nodeFolder, goos string) []string {
+	isPathKey := func(key string) bool { return key == "PATH" }
+	if goos == "windows" {
+		// Windows 环境变量名不区分大小写，通常写作 Path
+		isPathKey = func(key string) bool { return strings.EqualFold(key, "PATH") }
+	}
+
+	env := make([]string, 0, len(base)+1)
+	var basePath string
+	for _, kv := range base {
+		key, value, _ := strings.Cut(kv, "=")
+		if isPathKey(key) {
+			basePath = value
+			continue
+		}
+		upperKey := strings.ToUpper(key)
+		if strings.HasPrefix(upperKey, "NODE_") || strings.HasPrefix(upperKey, "BILILIVE_TOOLS_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	path := nodeFolder
+	if basePath != "" {
+		// 原 PATH 为空时不追加分隔符，避免产生空路径段（等价于把当前目录加入搜索路径）
+		path += string(os.PathListSeparator) + basePath
+	}
+	return append(env, "PATH="+path)
+}
+
 func startBTools() error {
 	// 设置状态为正在启动
 	currentBToolsStatus.Store(int32(BToolsStatusStarting))
 
-	// bililive-tools 依赖 node 环境
-	err := DownloadIfNecessary("node")
-	if err != nil {
-		currentBToolsStatus.Store(int32(BToolsStatusFailed))
-		return fmt.Errorf("failed to install node: %w", err)
-	}
 	api := tools.Get()
 	if api == nil {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))
 		return errors.New("failed to get remotetools API instance")
 	}
-
-	node, err := api.GetTool("node")
+	btools, err := getBTools(api)
 	if err != nil {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))
 		return err
 	}
-	if !node.DoesToolExist() {
-		err = node.Install()
-		if err != nil {
-			currentBToolsStatus.Store(int32(BToolsStatusFailed))
-			return err
-		}
-	}
-
-	btools, err := api.GetTool("biliLive-tools")
+	// 先按实际选中的工具版本匹配 Node，避免缓存或固定版本导致原生模块 ABI 错配。
+	node, err := getBToolsNode(api, btools.GetVersion())
 	if err != nil {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))
 		return err
 	}
-	if !btools.DoesToolExist() {
-		err = btools.Install()
-		if err != nil {
-			currentBToolsStatus.Store(int32(BToolsStatusFailed))
-			return err
+	for _, tool := range []tools.Tool{node, btools} {
+		if !tool.DoesToolExist() {
+			if err = tool.Install(); err != nil {
+				currentBToolsStatus.Store(int32(BToolsStatusFailed))
+				return err
+			}
 		}
 	}
 
 	nodeFolder := filepath.Dir(node.GetToolPath())
 	btoolsFolder := filepath.Dir(btools.GetToolPath())
-	env := []string{
-		"PATH=" + nodeFolder + string(os.PathListSeparator) + os.Getenv("PATH"),
-	}
+	env := buildBToolsEnv(os.Environ(), nodeFolder, runtime.GOOS)
 	nodePath, err := filepath.Abs(node.GetToolPath())
 	if err != nil {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))

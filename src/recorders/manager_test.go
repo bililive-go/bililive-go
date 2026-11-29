@@ -2,10 +2,13 @@ package recorders
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	gomock "go.uber.org/mock/gomock"
 
 	"github.com/bililive-go/bililive-go/src/configs"
@@ -107,6 +110,7 @@ func TestManagerAddAndRemoveRecorder(t *testing.T) {
 	defer func() { newRecorder = backup }()
 	l := livemock.NewMockLive(ctrl)
 	l.EXPECT().GetLiveId().Return(types.LiveID("test")).AnyTimes()
+	l.EXPECT().GetRawUrl().Return("https://live.bilibili.com/1").AnyTimes()
 	l.EXPECT().GetLogger().Return(livelogger.New(0, nil)).AnyTimes()
 	assert.NoError(t, m.AddRecorder(context.Background(), l))
 	assert.Equal(t, ErrRecorderExist, m.AddRecorder(context.Background(), l))
@@ -128,6 +132,7 @@ func TestManagerIgnoresStaleRecorderEvents(t *testing.T) {
 
 	liveMock := livemock.NewMockLive(ctrl)
 	liveMock.EXPECT().GetLiveId().Return(types.LiveID("test")).AnyTimes()
+	liveMock.EXPECT().GetRawUrl().Return("https://live.bilibili.com/1").AnyTimes()
 
 	m := &manager{savers: make(map[types.LiveID]Recorder)}
 	backup := newRecorder
@@ -166,6 +171,7 @@ func TestManagerRecorderClosingBlocksReAddAndListenStop(t *testing.T) {
 	newRecorderMock.EXPECT().Start(gomock.Any()).Return(nil)
 	liveMock := livemock.NewMockLive(ctrl)
 	liveMock.EXPECT().GetLiveId().Return(types.LiveID("test")).AnyTimes()
+	liveMock.EXPECT().GetRawUrl().Return("https://live.bilibili.com/1").AnyTimes()
 
 	m := &manager{savers: map[types.LiveID]Recorder{"test": oldRecorder}}
 	backup := newRecorder
@@ -220,6 +226,7 @@ func TestManagerRejectsLateRoomNameChangedFromOldListener(t *testing.T) {
 
 	liveMock := livemock.NewMockLive(ctrl)
 	liveMock.EXPECT().GetLiveId().Return(types.LiveID("test")).AnyTimes()
+	liveMock.EXPECT().GetRawUrl().Return("https://live.bilibili.com/1").AnyTimes()
 	oldListener := &testListenerEventSource{}
 	newListener := &testListenerEventSource{}
 	currentRecorder := NewMockRecorder(ctrl)
@@ -235,7 +242,7 @@ func TestManagerRejectsLateRoomNameChangedFromOldListener(t *testing.T) {
 	}
 	defer func() { newRecorder = backup }()
 
-	assert.NoError(t, m.restartRecorder(context.Background(), liveMock, oldListener))
+	assert.NoError(t, m.restartRecorder(context.Background(), liveMock, recorderRestartOptions{expectedSource: oldListener}))
 	assert.Same(t, currentRecorder, m.savers[types.LiveID("test")])
 }
 
@@ -253,6 +260,7 @@ func TestManagerDirectRecorderUsesCurrentListenerSource(t *testing.T) {
 
 	liveMock := livemock.NewMockLive(ctrl)
 	liveMock.EXPECT().GetLiveId().Return(types.LiveID("test")).AnyTimes()
+	liveMock.EXPECT().GetRawUrl().Return("https://live.bilibili.com/1").AnyTimes()
 	liveMock.EXPECT().GetLogger().Return(livelogger.New(0, nil)).AnyTimes()
 
 	oldRecorder := NewMockRecorder(ctrl)
@@ -276,13 +284,127 @@ func TestManagerDirectRecorderUsesCurrentListenerSource(t *testing.T) {
 	assert.Same(t, listenerSource, m.sources[types.LiveID("test")])
 
 	// 当前 listener 的改名事件必须能够通过来源校验并重启直接录制器。
-	assert.NoError(t, m.restartRecorder(ctx, liveMock, listenerSource))
+	assert.NoError(t, m.restartRecorder(ctx, liveMock, recorderRestartOptions{expectedSource: listenerSource}))
 	assert.Same(t, newRecorderMock, m.savers[types.LiveID("test")])
 	assert.Same(t, listenerSource, m.sources[types.LiveID("test")])
 }
 
+func TestManagerBindsNewListenerSourceToExistingDirectRecorder(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		notifyOnly bool
+	}{
+		{name: "普通房间先直录后开启监控", notifyOnly: false},
+		{name: "仅提醒房间先直录后开启监控", notifyOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			previousCfg := configs.GetCurrentConfig()
+			cfg := configs.NewConfig()
+			cfg.LiveRooms = []configs.LiveRoom{{
+				Url:        "https://live.bilibili.com/1",
+				NotifyOnly: tc.notifyOnly,
+			}}
+			configs.SetCurrentConfig(cfg)
+			t.Cleanup(func() { configs.SetCurrentConfig(previousCfg) })
+
+			ctx := context.WithValue(context.Background(), instance.Key, &instance.Instance{})
+			ed := events.NewDispatcher(ctx)
+			m := NewManager(ctx).(*manager)
+			m.registryListener(ctx, ed)
+
+			liveMock := livemock.NewMockLive(ctrl)
+			liveMock.EXPECT().GetLiveId().Return(types.LiveID("test")).AnyTimes()
+			liveMock.EXPECT().GetRawUrl().Return("https://live.bilibili.com/1").AnyTimes()
+			liveMock.EXPECT().GetLogger().Return(livelogger.New(0, nil)).AnyTimes()
+
+			directRec := NewMockRecorder(ctrl)
+			directRec.EXPECT().Start(ctx).Return(nil)
+			directRec.EXPECT().CloseForRestart().Return(nil)
+			restartedRec := NewMockRecorder(ctrl)
+			restartedRec.EXPECT().Start(ctx).Return(nil)
+
+			backup := newRecorder
+			callCount := 0
+			newRecorder = func(context.Context, live.Live) (Recorder, error) {
+				callCount++
+				if callCount == 1 {
+					return directRec, nil
+				}
+				return restartedRec, nil
+			}
+			defer func() { newRecorder = backup }()
+
+			// 1. 无 listener 时先手动直录，此时 m.sources["test"] 为 nil。
+			require.NoError(t, m.AddRecorder(ctx, liveMock))
+			assert.Nil(t, m.sources[types.LiveID("test")])
+
+			// 2. 已关闭旧 listener 的迟到 LiveStart 不得绑定来源。
+			closedListener := &testListenerEventSource{closed: true}
+			ed.DispatchEventSync(events.NewEventWithSource(listeners.LiveStart, liveMock, closedListener))
+			assert.Nil(t, m.sources[types.LiveID("test")])
+
+			// 3. 后开启监控，新 listener 派发 LiveStart 时必须为已有直录器补绑定来源。
+			activeListener := &testListenerEventSource{}
+			ed.DispatchEventSync(events.NewEventWithSource(listeners.LiveStart, liveMock, activeListener))
+			assert.Same(t, activeListener, m.sources[types.LiveID("test")])
+			assert.Same(t, directRec, m.savers[types.LiveID("test")])
+
+			// 4. 新 listener 派发 RoomNameChanged 应成功触发分段重启。
+			ed.DispatchEventSync(events.NewEventWithSource(listeners.RoomNameChanged, liveMock, activeListener))
+			assert.Same(t, restartedRec, m.savers[types.LiveID("test")])
+			assert.Same(t, activeListener, m.sources[types.LiveID("test")])
+		})
+	}
+}
+
 func closedSourceForTest() *testListenerEventSource {
 	return &testListenerEventSource{closed: true}
+}
+
+// TestRecorderStopRequestedRemovesOnlyRecorder 验证 recorder 的内部停止请求会被
+// manager 消费并回收 recorder，无需伪造具有全局直播状态语义的 LiveEnd。
+func TestRecorderStopRequestedRemovesOnlyRecorder(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := context.Background()
+	ed := events.NewDispatcher(ctx)
+	l := livemock.NewMockLive(ctrl)
+	l.EXPECT().GetLiveId().Return(types.LiveID("test")).AnyTimes()
+	l.EXPECT().GetRawUrl().Return("https://live.bilibili.com/1").AnyTimes()
+
+	r := NewMockRecorder(ctrl)
+	r.EXPECT().CloseAndWait()
+	m := &manager{savers: map[types.LiveID]Recorder{"test": r}}
+	m.registryListener(ctx, ed)
+
+	ed.DispatchEventSync(events.NewEventWithSource(RecorderStopRequested, l, r))
+
+	assert.False(t, m.HasRecorder(ctx, "test"))
+}
+
+func TestRecorderStopRequestedIgnoresStaleRecorder(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ctx := context.Background()
+	ed := events.NewDispatcher(ctx)
+	l := livemock.NewMockLive(ctrl)
+	l.EXPECT().GetLiveId().Return(types.LiveID("test")).AnyTimes()
+	l.EXPECT().GetRawUrl().Return("https://live.bilibili.com/1").AnyTimes()
+
+	oldRec := NewMockRecorder(ctrl)
+	currentRec := NewMockRecorder(ctrl)
+	m := &manager{savers: map[types.LiveID]Recorder{"test": currentRec}}
+	m.registryListener(ctx, ed)
+
+	ed.DispatchEventSync(events.NewEventWithSource(RecorderStopRequested, l, oldRec))
+
+	assert.True(t, m.HasRecorder(ctx, "test"))
+	assert.Same(t, currentRec, m.savers[types.LiveID("test")])
 }
 
 // TestRestartRecorderRaceWithLiveEnd 验证 RestartRecorder 和 LiveEnd（RemoveRecorder）
@@ -334,6 +456,7 @@ func TestRestartRecorderRaceWithLiveEnd(t *testing.T) {
 
 	l := livemock.NewMockLive(ctrl)
 	l.EXPECT().GetLiveId().Return(types.LiveID("test")).AnyTimes()
+	l.EXPECT().GetRawUrl().Return("https://live.bilibili.com/1").AnyTimes()
 	l.EXPECT().GetLogger().Return(livelogger.New(0, nil)).AnyTimes()
 
 	// 先正常添加一个录制器
@@ -378,4 +501,134 @@ func TestRestartRecorderRaceWithLiveEnd(t *testing.T) {
 	// 验证 HasRecorder 在锁释放后应返回 true（说明它等到了 restart 完成，而不是看到中间状态 false）
 	assert.True(t, hasRecorderResult,
 		"HasRecorder 应在 RestartRecorder 完成后返回 true，说明锁正确阻止了中间状态暴露")
+}
+
+func TestCronRestartUsesRoomVideoSplitStrategies(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	cfg := configs.NewConfig()
+	cfg.VideoSplitStrategies.MaxDuration = time.Hour
+	cfg.LiveRooms = []configs.LiveRoom{
+		{Url: "https://live.bilibili.com/1", OverridableConfig: configs.OverridableConfig{VideoSplitStrategies: &configs.VideoSplitStrategies{MaxDuration: time.Minute}}},
+		{Url: "https://live.bilibili.com/2", OverridableConfig: configs.OverridableConfig{VideoSplitStrategies: &configs.VideoSplitStrategies{}}},
+	}
+	previous := configs.GetCurrentConfig()
+	configs.SetCurrentConfig(cfg)
+	t.Cleanup(func() { configs.SetCurrentConfig(previous) })
+	backup := newRecorder
+	t.Cleanup(func() { newRecorder = backup })
+	restarted := 0
+	newRecorder = func(context.Context, live.Live) (Recorder, error) {
+		restarted++
+		return nil, errors.New("测试中终止重启")
+	}
+	m := &manager{savers: make(map[types.LiveID]Recorder)}
+	for i, room := range cfg.LiveRooms {
+		l := livemock.NewMockLive(ctrl)
+		id := types.LiveID(room.Url)
+		l.EXPECT().GetRawUrl().Return(room.Url).AnyTimes()
+		l.EXPECT().GetLiveId().Return(id).AnyTimes()
+		r := NewMockRecorder(ctrl)
+		if i == 0 {
+			r.EXPECT().StartTime().Return(time.Now().Add(-2 * time.Minute))
+		}
+		m.savers[id] = r
+		m.cronRestart(context.Background(), l, r)
+	}
+	assert.Equal(t, 1, restarted)
+}
+
+func TestAddRecorderSchedulesRoomVideoSplit(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	cfg := configs.NewConfig()
+	cfg.VideoSplitStrategies.MaxDuration = 0
+	cfg.LiveRooms = []configs.LiveRoom{{
+		Url:               "https://live.bilibili.com/1",
+		OverridableConfig: configs.OverridableConfig{VideoSplitStrategies: &configs.VideoSplitStrategies{MaxDuration: time.Minute}},
+	}}
+	previous := configs.GetCurrentConfig()
+	configs.SetCurrentConfig(cfg)
+	t.Cleanup(func() { configs.SetCurrentConfig(previous) })
+	l := livemock.NewMockLive(ctrl)
+	l.EXPECT().GetRawUrl().Return(cfg.LiveRooms[0].Url).AnyTimes()
+	l.EXPECT().GetLiveId().Return(types.LiveID("test")).AnyTimes()
+	r := NewMockRecorder(ctrl)
+	r.EXPECT().Start(gomock.Any()).Return(nil)
+	r.EXPECT().StartTime().Return(time.Now().Add(-2 * time.Minute))
+	backup := newRecorder
+	t.Cleanup(func() { newRecorder = backup })
+	restarted := make(chan struct{})
+	calls := 0
+	newRecorder = func(context.Context, live.Live) (Recorder, error) {
+		calls++
+		if calls == 1 {
+			return r, nil
+		}
+		close(restarted)
+		return nil, errors.New("测试中终止重启")
+	}
+	m := &manager{savers: make(map[types.LiveID]Recorder)}
+	require.NoError(t, m.AddRecorder(context.Background(), l))
+	select {
+	case <-restarted:
+		// 等待重启释放锁，避免测试清理与调度协程并发。
+		_, err := m.GetRecorder(context.Background(), "test")
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("全局关闭分片时，房间时长覆盖未启动调度")
+	}
+}
+
+func TestCronRestartStopsForReplacedRecorder(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	l := livemock.NewMockLive(ctrl)
+	l.EXPECT().GetLiveId().Return(types.LiveID("test"))
+	old := NewMockRecorder(ctrl)
+	current := NewMockRecorder(ctrl)
+	m := &manager{savers: map[types.LiveID]Recorder{"test": current}}
+	// 旧任务不得读取新录制器的开始时间，也不得再次调度。
+	m.cronRestart(context.Background(), l, old)
+}
+
+func TestCronRestartRechecksRecorderUnderRestartLock(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	previous := configs.GetCurrentConfig()
+	cfg := configs.NewConfig()
+	cfg.VideoSplitStrategies.MaxDuration = time.Minute
+	configs.SetCurrentConfig(cfg)
+	t.Cleanup(func() { configs.SetCurrentConfig(previous) })
+	l := livemock.NewMockLive(ctrl)
+	l.EXPECT().GetLiveId().Return(types.LiveID("test")).AnyTimes()
+	l.EXPECT().GetRawUrl().Return("https://live.bilibili.com/1")
+	old := NewMockRecorder(ctrl)
+	current := NewMockRecorder(ctrl)
+	m := &manager{savers: map[types.LiveID]Recorder{"test": old}}
+	old.EXPECT().StartTime().DoAndReturn(func() time.Time {
+		// 精确模拟标题分片在定时任务已取得旧实例、但尚未拿到重启锁时完成替换。
+		m.lock.Lock()
+		m.savers["test"] = current
+		m.lock.Unlock()
+		return time.Now().Add(-2 * time.Minute)
+	})
+	backup := newRecorder
+	t.Cleanup(func() { newRecorder = backup })
+	newRecorder = func(context.Context, live.Live) (Recorder, error) {
+		t.Fatal("旧定时任务不应重启刚替换的新实例")
+		return nil, nil
+	}
+	m.cronRestart(context.Background(), l, old)
+	rec, err := m.GetRecorder(context.Background(), "test")
+	require.NoError(t, err)
+	require.Same(t, current, rec)
+}
+
+func TestCronRestartStopsOnCanceledContext(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	l := livemock.NewMockLive(ctrl)
+	r := NewMockRecorder(ctrl)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	m := &manager{}
+	m.cronRestart(ctx, l, r)
+	require.ErrorIs(t, m.restartRecorder(ctx, l, recorderRestartOptions{expectedRecorder: r}), context.Canceled)
+	require.ErrorIs(t, m.RestartRecorder(ctx, l), context.Canceled)
 }

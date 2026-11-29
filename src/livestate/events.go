@@ -6,9 +6,9 @@ import (
 	"github.com/bililive-go/bililive-go/src/listeners"
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/pkg/events"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/recorders"
 	"github.com/bililive-go/bililive-go/src/types"
-	"github.com/bluele/gcache"
 	"github.com/sirupsen/logrus"
 )
 
@@ -66,7 +66,7 @@ func RegisterEventListeners(
 	ctx context.Context,
 	ed events.Dispatcher,
 	manager *Manager,
-	cache gcache.Cache,
+	cache simplecache.Cache[live.Live, *live.Info],
 	listenerManager listeners.Manager,
 	recorderManager recorders.Manager,
 ) {
@@ -94,11 +94,9 @@ func RegisterEventListeners(
 
 		// 尝试从缓存获取更多信息
 		if cache != nil {
-			if info, err := cache.Get(l); err == nil {
-				if liveInfo, ok := info.(*live.Info); ok {
-					hostName = liveInfo.HostName
-					roomName = liveInfo.RoomName
-				}
+			if liveInfo, err := cache.Get(l); err == nil && liveInfo != nil {
+				hostName = liveInfo.HostName
+				roomName = liveInfo.RoomName
 			}
 		}
 

@@ -219,7 +219,7 @@ func TestReplaceListenerUsesSynchronousHandoverAndInitialInfo(t *testing.T) {
 	oldLive := livemock.NewMockLive(ctrl)
 	oldLive.EXPECT().GetLiveId().Return(types.LiveID("old"))
 	newLive := livemock.NewMockLive(ctrl)
-	newLive.EXPECT().GetLiveId().Return(types.LiveID("new")).Times(2)
+	newLive.EXPECT().GetLiveId().Return(types.LiveID("new")).AnyTimes()
 
 	m := &manager{savers: map[types.LiveID]Listener{"old": oldListener}}
 	backup := newListener
@@ -229,4 +229,137 @@ func TestReplaceListenerUsesSynchronousHandoverAndInitialInfo(t *testing.T) {
 	assert.NoError(t, m.replaceListener(context.Background(), oldLive, newLive, info))
 	assert.Same(t, newListenerMock, m.savers["new"])
 	assert.NotContains(t, m.savers, types.LiveID("old"))
+}
+
+func TestReplaceListenerDoesNotBlockOtherLiveIDOrCallbackManager(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	m := &manager{
+		savers:  make(map[types.LiveID]Listener),
+		closing: make(map[types.LiveID]chan struct{}),
+	}
+
+	closeStarted := make(chan struct{})
+	releaseClose := make(chan struct{})
+	oldListener := NewMockListener(ctrl)
+	oldListener.EXPECT().CloseSync().Do(func() {
+		// 模拟 ListenStop 同步处理器反向查询 ListenerManager，锁外执行绝不能死锁。
+		_, err := m.GetListener(context.Background(), "old")
+		assert.Equal(t, ErrListenerNotExist, err)
+		assert.False(t, m.HasListener(context.Background(), "new"))
+		close(closeStarted)
+		<-releaseClose
+	})
+	m.savers["old"] = oldListener
+
+	info := &live.Info{Status: true}
+	replacedListener := NewMockListener(ctrl)
+	replacedListener.EXPECT().StartWithInfo(info).Return(nil)
+	otherListener := NewMockListener(ctrl)
+	otherListener.EXPECT().Start().Return(nil)
+
+	oldLive := livemock.NewMockLive(ctrl)
+	oldLive.EXPECT().GetLiveId().Return(types.LiveID("old")).AnyTimes()
+	newLive := livemock.NewMockLive(ctrl)
+	newLive.EXPECT().GetLiveId().Return(types.LiveID("new")).AnyTimes()
+	otherLive := livemock.NewMockLive(ctrl)
+	otherLive.EXPECT().GetLiveId().Return(types.LiveID("other")).AnyTimes()
+
+	backup := newListener
+	newListener = func(_ context.Context, l live.Live) Listener {
+		if l.GetLiveId() == "other" {
+			return otherListener
+		}
+		return replacedListener
+	}
+	defer func() { newListener = backup }()
+
+	replaceDone := make(chan error, 1)
+	go func() {
+		replaceDone <- m.replaceListener(context.Background(), oldLive, newLive, info)
+	}()
+
+	select {
+	case <-closeStarted:
+	case <-time.After(concurrentOperationTimeout):
+		t.Fatal("replaceListener 未进入 CloseSync 或反向回调发生死锁")
+	}
+
+	// 1. 无关房间的 AddListener 不得被 replaceListener 的 CloseSync 阻塞。
+	otherAddDone := make(chan error, 1)
+	go func() {
+		otherAddDone <- m.AddListener(context.Background(), otherLive)
+	}()
+	select {
+	case err := <-otherAddDone:
+		assert.NoError(t, err)
+	case <-time.After(concurrentOperationTimeout):
+		close(releaseClose)
+		t.Fatal("replaceListener 关闭旧 listener 期间阻塞了无关房间的 AddListener")
+	}
+
+	// 2. 同目标 newLiveId 的并发 AddListener 应等待交接完成，且醒来后看到新实例并返回 ErrListenerExist。
+	waitCtx := &doneObservedContext{Context: context.Background(), observed: make(chan struct{})}
+	sameNewAddDone := make(chan error, 1)
+	go func() {
+		sameNewAddDone <- m.AddListener(waitCtx, newLive)
+	}()
+	select {
+	case <-waitCtx.observed:
+	case <-time.After(concurrentOperationTimeout):
+		close(releaseClose)
+		t.Fatal("并发 AddListener(new) 未进入交接屏障等待")
+	}
+
+	close(releaseClose)
+	assert.NoError(t, <-replaceDone)
+	assert.Equal(t, ErrListenerExist, <-sameNewAddDone)
+	assert.Same(t, replacedListener, m.savers["new"])
+	assert.Same(t, otherListener, m.savers["other"])
+}
+
+func TestReplaceListenerSkipsInstallAfterManagerClosed(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	inst := &instance.Instance{}
+	inst.WaitGroup.Add(1)
+	ctx := context.WithValue(context.Background(), instance.Key, inst)
+
+	closeStarted := make(chan struct{})
+	releaseClose := make(chan struct{})
+	oldListener := NewMockListener(ctrl)
+	oldListener.EXPECT().CloseSync().Do(func() {
+		close(closeStarted)
+		<-releaseClose
+	})
+
+	oldLive := livemock.NewMockLive(ctrl)
+	oldLive.EXPECT().GetLiveId().Return(types.LiveID("old")).AnyTimes()
+	newLive := livemock.NewMockLive(ctrl)
+	newLive.EXPECT().GetLiveId().Return(types.LiveID("new")).AnyTimes()
+
+	m := &manager{
+		savers:  map[types.LiveID]Listener{"old": oldListener},
+		closing: make(map[types.LiveID]chan struct{}),
+	}
+	backup := newListener
+	newListener = func(context.Context, live.Live) Listener {
+		t.Fatal("manager 关闭后不应再创建或启动新 listener")
+		return nil
+	}
+	defer func() { newListener = backup }()
+
+	replaceDone := make(chan error, 1)
+	go func() {
+		replaceDone <- m.replaceListener(ctx, oldLive, newLive, &live.Info{Status: true})
+	}()
+	<-closeStarted
+
+	m.Close(ctx)
+	close(releaseClose)
+
+	assert.ErrorIs(t, <-replaceDone, context.Canceled)
+	assert.Empty(t, m.savers)
 }
