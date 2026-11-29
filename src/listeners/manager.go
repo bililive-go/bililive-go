@@ -2,6 +2,7 @@ package listeners
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/bililive-go/bililive-go/src/configs"
@@ -17,7 +18,8 @@ var newListener = NewListener
 
 func NewManager(ctx context.Context) Manager {
 	lm := &manager{
-		savers: make(map[types.LiveID]Listener),
+		savers:     make(map[types.LiveID]Listener),
+		saverLives: make(map[types.LiveID]live.Live),
 	}
 	instance.GetInstance(ctx).ListenerManager = lm
 	return lm
@@ -31,9 +33,15 @@ type Manager interface {
 	HasListener(ctx context.Context, liveId types.LiveID) bool
 }
 
+// ConditionalRemover 支持按 Live 实例归属条件移除监听器，避免旧对象清理时误删同 LiveID 新房间的监听器。
+type ConditionalRemover interface {
+	RemoveListenerIfMatch(ctx context.Context, liveId types.LiveID, match func(live.Live) bool) error
+}
+
 type manager struct {
 	lock              sync.RWMutex
 	savers            map[types.LiveID]Listener
+	saverLives        map[types.LiveID]live.Live
 	blocksMainProcess bool
 }
 
@@ -58,46 +66,169 @@ func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
 		initializingLive := param.InitializingLive
 		originalLive := param.Live
 		info := param.Info
-		if info.CustomLiveId != "" {
-			originalLive.SetLiveIdByString(info.CustomLiveId)
-		}
 		inst := instance.GetInstance(ctx)
 		logger := originalLive.GetLogger()
+		rawURL := originalLive.GetRawUrl()
+		oldLiveID := initializingLive.GetLiveId()
 
-		// 将原始 Live 包装为 WrappedLive（使用全局缓存）
-		// 传入 ctx 以便调度器可以被统一取消
-		oldLiveId := initializingLive.GetLiveId()
-		wrappedLive := live.NewWrappedLive(ctx, originalLive, inst.Cache)
-
-		// 原子地替换 Lives map 中的条目（删除旧 InitializingLive，添加新 wrappedLive）
-		inst.Lives.ReplaceKey(oldLiveId, wrappedLive.GetLiveId(), wrappedLive)
-		// 禁用旧包装器后续缓存写入并立即清理，防止同步交接返回后旧 WrappedLive.GetInfo() 将旧键重新写回
-		live.EvictLiveCache(inst.Cache, initializingLive)
-
-		// 将已有的 info 注入新的 WrappedLive，避免 listener 交接后立即重复请求平台，
-		// 同时让新调度器从本次成功请求开始计算下一轮间隔。
-		info.Live = wrappedLive
-		if err := wrappedLive.(*live.WrappedLive).SeedInfo(info); err != nil {
-			logger.WithError(err).Warn("failed to cache info for new live")
+		// 先确认 LiveMap 中 oldLiveID 仍指向本次 initializingLive。
+		// 若房间已被删除、或已被删除后按同 URL/同 ID 重新添加为新实例，
+		// 直接按对象身份清理旧初始化实例并退出，绝不触碰新房间的配置、LiveMap 或 listener。
+		if current, ok := inst.Lives.Get(oldLiveID); !ok || current != initializingLive {
+			logger.Debug("直播间初始化完成时旧对象已不再有效，忽略迟到结果")
+			m.discardInitializingLive(ctx, inst, oldLiveID, initializingLive)
+			return
 		}
 
+		// GetInfo 可能在用户删除房间后才返回。先确认配置仍存在，避免迟到的初始化
+		// 回调重新插入已删除的房间，更不能把这种正常竞态升级成 panic。
 		cfg := configs.GetCurrentConfig()
-		room, err := cfg.GetLiveRoomByUrl(wrappedLive.GetRawUrl())
-		if err != nil {
-			logger.WithFields(map[string]any{
-				"room": wrappedLive.GetRawUrl(),
-			}).Error(err)
-			panic(err)
+		if _, err := getConfiguredRoom(cfg, rawURL); err != nil {
+			logger.Debug("直播间初始化完成时配置已不存在，忽略迟到结果")
+			m.discardInitializingLive(ctx, inst, oldLiveID, initializingLive)
+			return
 		}
-		configs.SetLiveRoomId(wrappedLive.GetRawUrl(), wrappedLive.GetLiveId())
-		if room.IsListening {
-			if err := m.replaceListener(ctx, initializingLive, wrappedLive, info); err != nil {
-				logger.WithFields(map[string]any{
-					"url": wrappedLive.GetRawUrl(),
-				}).Error(err)
+
+		if info != nil && info.CustomLiveId != "" {
+			originalLive.SetLiveIdByString(info.CustomLiveId)
+		}
+
+		// 将原始 Live 包装为 WrappedLive（使用全局缓存），并记录来源为 initializingLive，
+		// 供并发删除时按血缘精准识别，不会误删同 URL 重新添加的新房间。
+		wrappedLive := live.NewWrappedLiveFrom(ctx, originalLive, inst.Cache, initializingLive)
+
+		// 复制 info 后注入新的 WrappedLive，避免就地修改共享指针触发数据竞争，
+		// 也避免失败/冲突分支污染外层 InitializingLive.GetInfo() 返回的 info。
+		var seededInfo *live.Info
+		if info != nil {
+			infoCopy := *info
+			infoCopy.Live = wrappedLive
+			seededInfo = &infoCopy
+			if err := wrappedLive.(*live.WrappedLive).SeedInfo(seededInfo); err != nil {
+				logger.WithError(err).Warn("failed to cache info for new live")
 			}
 		}
+
+		// 只有 map 中仍是本次初始化对象时才允许交接：
+		// - ReplaceKeyNotCurrent：已删除或已被新对象替换 -> 仅清理自身，绝不干扰新房间；
+		// - ReplaceKeyConflict：别名 URL 解析到了已有 LiveID -> 明确移除该重复别名房间并清理缓存与 listener，避免系统停留在不一致状态。
+		newLiveID := wrappedLive.GetLiveId()
+		status, existingLive := inst.Lives.ReplaceKeyIfCurrentStatus(oldLiveID, newLiveID, initializingLive, wrappedLive)
+		switch status {
+		case instance.ReplaceKeyNotCurrent:
+			logger.Debug("直播间初始化结果已过期，放弃状态交接")
+			live.EvictLiveCache(inst.Cache, wrappedLive)
+			wrappedLive.Close()
+			m.discardInitializingLive(ctx, inst, oldLiveID, initializingLive)
+			return
+		case instance.ReplaceKeyConflict:
+			logger.WithField("conflict_live_id", newLiveID).Warn("别名直播间初始化解析到已存在的 LiveID，移除重复房间")
+			live.EvictLiveCache(inst.Cache, wrappedLive)
+			wrappedLive.Close()
+			// 与 addLiveImpl / removeLiveImpl 共用同 URL 房间锁，防止冲突清理与并发重新添加同 URL 交错，
+			// 避免误删并发重新添加的新房间配置。
+			unlock := instance.LockRoomKeys("url:"+rawURL, "id:"+string(oldLiveID))
+			// 拿锁后二次确认 oldLiveID 仍指向本次 initializingLive，若已被并发删除/重加则不动配置。
+			stillCurrent := false
+			if current, ok := inst.Lives.Get(oldLiveID); ok && current == initializingLive {
+				stillCurrent = true
+			}
+			m.discardInitializingLive(ctx, inst, oldLiveID, initializingLive)
+			// 仅当本次 initializingLive 仍有效且占用 newLiveID 的已有房间与当前别名 URL 不同时才移除重复别名配置。
+			if stillCurrent && (existingLive == nil || existingLive.GetRawUrl() != rawURL) {
+				if _, err := configs.RemoveLiveRoomByUrl(rawURL); err != nil {
+					logger.WithError(err).Debug("移除重复别名房间配置失败")
+				}
+			}
+			unlock()
+			return
+		}
+
+		// 禁用旧包装器后续缓存写入并立即清理，防止同步交接返回后旧 WrappedLive.GetInfo() 将旧键重新写回。
+		live.EvictLiveCache(inst.Cache, initializingLive)
+
+		// 配置可能在第一次检查与 map 交接之间被删除，再检查一次并回滚新对象。
+		cfg = configs.GetCurrentConfig()
+		if _, err := getConfiguredRoom(cfg, rawURL); err != nil {
+			logger.Debug("直播间在初始化交接期间被删除，回滚迟到结果")
+			inst.Lives.DeleteIfCurrent(newLiveID, wrappedLive)
+			live.EvictLiveCache(inst.Cache, wrappedLive)
+			wrappedLive.Close()
+			m.discardInitializingLive(ctx, inst, oldLiveID, initializingLive)
+			return
+		}
+
+		// 再次确认 LiveMap 中仍是本次 wrappedLive，防止在“删除后立即按同 URL 重新添加”窗口中
+		// 覆盖新房间的 LiveId 或错误操作新房间的 listener。
+		if current, ok := inst.Lives.Get(newLiveID); !ok || current != wrappedLive {
+			logger.Debug("直播间在初始化交接后已被移除或替换，放弃后续交接")
+			live.EvictLiveCache(inst.Cache, wrappedLive)
+			wrappedLive.Close()
+			m.discardInitializingLive(ctx, inst, oldLiveID, initializingLive)
+			return
+		}
+
+		configs.SetLiveRoomId(rawURL, newLiveID)
+		// 直接以 manager 锁内实际 listener 存在状态为准尝试交接，避免依赖配置快照导致
+		// “刚点击开始监听但配置未落盘时遗漏交接”或“刚点击停止监听时误删已完成初始化的 Live”。
+		if err := m.replaceListener(ctx, initializingLive, wrappedLive, seededInfo); err != nil {
+			if errors.Is(err, ErrListenerNotExist) {
+				// 区分“用户仅停止了监听（或本来未开启监听）”与“房间已被删除”：
+				// 若配置和 LiveMap 中仍是本次 wrappedLive，保留已完成初始化的 wrappedLive。
+				_, cfgErr := getConfiguredRoom(configs.GetCurrentConfig(), rawURL)
+				current, inMap := inst.Lives.Get(newLiveID)
+				if cfgErr == nil && inMap && current == wrappedLive {
+					logger.Debug("初始化交接时旧 listener 不存在，保留已完成初始化的直播间")
+					initializingLive.Close()
+					return
+				}
+				// 否则说明房间在交接窗口内被删除，清理残留的 wrappedLive。
+				inst.Lives.DeleteIfCurrent(newLiveID, wrappedLive)
+				live.EvictLiveCache(inst.Cache, wrappedLive)
+				wrappedLive.Close()
+				m.discardInitializingLive(ctx, inst, oldLiveID, initializingLive)
+				return
+			}
+			if errors.Is(err, ErrInitializingResultExpired) {
+				logger.Debug("直播间在 listener 交接期间已失效，清理迟到结果")
+				inst.Lives.DeleteIfCurrent(newLiveID, wrappedLive)
+				live.EvictLiveCache(inst.Cache, wrappedLive)
+				wrappedLive.Close()
+				m.discardInitializingLive(ctx, inst, oldLiveID, initializingLive)
+				return
+			}
+			// 仅当房间配置已不存在时才从 LiveMap 回滚删除；配置仍在时保留已完成初始化的直播间对象
+			// （当前降级为未监听状态，避免配置存在但房间从列表消失，用户可手动重新开启监听）。
+			if _, cfgErr := getConfiguredRoom(configs.GetCurrentConfig(), rawURL); cfgErr != nil {
+				logger.WithError(err).Error("直播间初始化完成，但 listener 交接失败且配置已移除，已回滚直播间")
+				inst.Lives.DeleteIfCurrent(newLiveID, wrappedLive)
+				live.EvictLiveCache(inst.Cache, wrappedLive)
+				wrappedLive.Close()
+			} else {
+				logger.WithError(err).Error("直播间初始化完成，但新 listener 启动失败，已降级保留直播间为未监听状态（可手动重新开启监听）")
+			}
+			m.discardInitializingLive(ctx, inst, oldLiveID, initializingLive)
+			return
+		}
+		initializingLive.Close()
 	}))
+}
+
+func getConfiguredRoom(cfg *configs.Config, rawURL string) (*configs.LiveRoom, error) {
+	if cfg == nil {
+		return nil, errors.New("配置尚未初始化")
+	}
+	return cfg.GetLiveRoomByUrl(rawURL)
+}
+
+func (m *manager) discardInitializingLive(ctx context.Context, inst *instance.Instance, id types.LiveID, initializingLive live.Live) {
+	// 按对象身份条件移除 listener，避免同 LiveID 重新添加的新房间 listener 被旧回调误杀。
+	_ = m.RemoveListenerIfMatch(ctx, id, func(owner live.Live) bool {
+		return owner == nil || owner == initializingLive
+	})
+	inst.Lives.DeleteIfCurrent(id, initializingLive)
+	live.EvictLiveCache(inst.Cache, initializingLive)
+	initializingLive.Close()
 }
 
 func (m *manager) Start(ctx context.Context) error {
@@ -120,6 +251,7 @@ func (m *manager) Close(ctx context.Context) {
 	for id, listener := range m.savers {
 		listener.Close()
 		delete(m.savers, id)
+		delete(m.saverLives, id)
 	}
 	if m.blocksMainProcess {
 		m.blocksMainProcess = false
@@ -127,15 +259,49 @@ func (m *manager) Close(ctx context.Context) {
 	}
 }
 
-func (m *manager) AddListener(ctx context.Context, live live.Live) error {
+func (m *manager) AddListener(ctx context.Context, l live.Live) error {
 	m.lock.Lock()
 	defer m.lock.Unlock()
 
-	if _, ok := m.savers[live.GetLiveId()]; ok {
+	// 若存在 Instance，必须在 LiveMap 中命中当前对象或其初始化交接后的新对象：
+	// - 若调用方（如并发的 parseLiveAction("start")）持有旧初始化对象，自动切换到交接后的最新对象；
+	// - 若对象已从 LiveMap 摘除（即使并发 removeLiveImpl 尚未走到 defer Close），立即拒绝启动，
+	//   避免给即将/已经关闭的对象挂载永久卡死的僵尸 listener。
+	if inst := instance.GetInstance(ctx); inst != nil {
+		if current, ok := inst.Lives.Get(l.GetLiveId()); ok && live.IsHandedOffFrom(current, l) {
+			l = current
+		} else {
+			var handedOff live.Live
+			inst.Lives.Range(func(_ types.LiveID, candidate live.Live) bool {
+				if live.IsHandedOffFrom(candidate, l) {
+					handedOff = candidate
+					return false
+				}
+				return true
+			})
+			if handedOff == nil {
+				return ErrInitializingResultExpired
+			}
+			l = handedOff
+		}
+	}
+	if closedChecker, ok := l.(interface{ IsClosed() bool }); ok && closedChecker.IsClosed() {
+		return ErrInitializingResultExpired
+	}
+
+	liveID := l.GetLiveId()
+	if _, ok := m.savers[liveID]; ok {
 		return ErrListenerExist
 	}
-	listener := newListener(ctx, live)
-	m.savers[live.GetLiveId()] = listener
+	if m.savers == nil {
+		m.savers = make(map[types.LiveID]Listener)
+	}
+	if m.saverLives == nil {
+		m.saverLives = make(map[types.LiveID]live.Live)
+	}
+	listener := newListener(ctx, l)
+	m.savers[liveID] = listener
+	m.saverLives[liveID] = l
 	return listener.Start()
 }
 
@@ -148,27 +314,85 @@ func (m *manager) RemoveListener(ctx context.Context, liveId types.LiveID) error
 	}
 	listener.Close()
 	delete(m.savers, liveId)
+	delete(m.saverLives, liveId)
+	return nil
+}
+
+// RemoveListenerIfMatch 仅当 liveId 对应 listener 的所属 Live 满足 match 条件（或未登记所属对象）时才移除。
+// 若该 liveId 当前属于另一个不匹配的 Live（例如删除后重新添加的新房间），则保持不动并返回 nil。
+func (m *manager) RemoveListenerIfMatch(ctx context.Context, liveId types.LiveID, match func(live.Live) bool) error {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	listener, ok := m.savers[liveId]
+	if !ok {
+		return ErrListenerNotExist
+	}
+	if owner, hasOwner := m.saverLives[liveId]; hasOwner && match != nil && !match(owner) {
+		return nil
+	}
+	listener.Close()
+	delete(m.savers, liveId)
+	delete(m.saverLives, liveId)
 	return nil
 }
 
 func (m *manager) replaceListener(ctx context.Context, oldLive live.Live, newLive live.Live, info *live.Info) error {
 	m.lock.Lock()
 	defer m.lock.Unlock()
+	newLiveID := newLive.GetLiveId()
+	current, ok := instance.GetInstance(ctx).Lives.Get(newLiveID)
+	if !ok || current != newLive {
+		return ErrInitializingResultExpired
+	}
 	oldLiveId := oldLive.GetLiveId()
 	oldListener, ok := m.savers[oldLiveId]
 	if !ok {
 		return ErrListenerNotExist
 	}
+	if owner, hasOwner := m.saverLives[oldLiveId]; hasOwner && owner != nil {
+		if owner == newLive {
+			// 初始化前后 LiveID 不变且原房间未监听时，用户可能在 LiveMap 替换为 newLive
+			// 与 replaceListener 之间的窗口内启动了 newLive 的监听；该状态有效，直接保留。
+			return nil
+		}
+		if owner != oldLive {
+			return ErrInitializingResultExpired
+		}
+	}
+	if oldLiveId != newLiveID {
+		if _, exists := m.savers[newLiveID]; exists {
+			if newOwner := m.saverLives[newLiveID]; newOwner == newLive {
+				// newLive 已被并发启动监听，只需同步关闭残留的旧 listener 并保留新 listener。
+				oldListener.CloseSync()
+				delete(m.savers, oldLiveId)
+				delete(m.saverLives, oldLiveId)
+				return nil
+			}
+			return ErrListenerExist
+		}
+	}
+	if m.saverLives == nil {
+		m.saverLives = make(map[types.LiveID]live.Live)
+	}
 	// 必须等旧 ListenStop 的录制器清理完成后，才能让新 listener 发布 LiveStart。
 	oldListener.CloseSync()
 	newListener := newListener(ctx, newLive)
-	if oldLiveId == newLive.GetLiveId() {
+	if oldLiveId == newLiveID {
 		m.savers[oldLiveId] = newListener
+		m.saverLives[oldLiveId] = newLive
 	} else {
 		delete(m.savers, oldLiveId)
-		m.savers[newLive.GetLiveId()] = newListener
+		delete(m.saverLives, oldLiveId)
+		m.savers[newLiveID] = newListener
+		m.saverLives[newLiveID] = newLive
 	}
-	return newListener.StartWithInfo(info)
+	if err := newListener.StartWithInfo(info); err != nil {
+		newListener.Close()
+		delete(m.savers, newLiveID)
+		delete(m.saverLives, newLiveID)
+		return err
+	}
+	return nil
 }
 
 func (m *manager) GetListener(ctx context.Context, liveId types.LiveID) (Listener, error) {

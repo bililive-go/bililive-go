@@ -188,8 +188,8 @@ var (
 func main() {
 	// 程序退出时刷新 Sentry 事件队列
 	defer bilisentryPkg.Flush(2 * time.Second)
-	// 捕获主 goroutine 的 panic
-	defer bilisentryPkg.Recover()
+	// 捕获主 goroutine 的 panic（主入口退出保留 fatal 级别上报）
+	defer bilisentryPkg.RecoverMain()
 
 	// 解析命令行参数
 	flag.Parse()

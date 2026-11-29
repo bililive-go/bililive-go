@@ -16,7 +16,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"text/template"
 	"time"
 
@@ -1042,28 +1041,116 @@ func removeLive(writer http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func removeListenerOwnedByTarget(ctx context.Context, lm listeners.Manager, liveID types.LiveID, targetLive live.Live) error {
+	var err error
+	if conditional, ok := lm.(listeners.ConditionalRemover); ok {
+		err = conditional.RemoveListenerIfMatch(ctx, liveID, func(owner live.Live) bool {
+			return owner == nil || live.IsHandedOffFrom(owner, targetLive)
+		})
+	} else {
+		err = lm.RemoveListener(ctx, liveID)
+	}
+	if errors.Is(err, listeners.ErrListenerNotExist) {
+		return nil
+	}
+	return err
+}
+
 func removeLiveImpl(ctx context.Context, targetLive live.Live) error {
 	inst := instance.GetInstance(ctx)
 	liveId := targetLive.GetLiveId()
+	rawURL := targetLive.GetRawUrl()
 	lm := inst.ListenerManager.(listeners.Manager)
-	if lm.HasListener(ctx, liveId) {
-		if err := lm.RemoveListener(ctx, liveId); err != nil {
-			return err
+
+	// 与同 URL/同 ID 的添加及配置热更新共用同一房间锁，防止删除操作与并发重新添加交错
+	// 导致新添加的房间被旧删除请求误删。
+	unlock := lockRoomLiveOptions(&configs.LiveRoom{LiveId: liveId, Url: rawURL}, rawURL)
+	defer unlock()
+
+	// 仅删除本次 targetLive 本身，或其正在初始化交接中生成的 WrappedLive，
+	// 绝不无条件按 URL 删除并发重新添加的全新 Live 实例。
+	removedLives := inst.Lives.DeleteIfMatches(func(_ types.LiveID, candidate live.Live) bool {
+		return live.IsHandedOffFrom(candidate, targetLive)
+	})
+	// 无论后续移除 listener / recorder / 配置是否返回错误，始终释放已摘除的 Live 与缓存，
+	// 避免提前返回造成调度器 goroutine 或缓存泄漏（WrappedLive.Close 已由 sync.Once 保证并发幂等）。
+	defer func() {
+		live.EvictLiveCache(inst.Cache, targetLive)
+		targetLive.Close()
+		for _, removedLive := range removedLives {
+			if removedLive != nil && removedLive != targetLive {
+				live.EvictLiveCache(inst.Cache, removedLive)
+				removedLive.Close()
+			}
+		}
+	}()
+
+	// 若 LiveMap 中已不存在匹配 targetLive 血缘的对象，说明该对象已被并发删除。
+	// 若同 URL 已存在重新添加的新房间，绝不能按 rawURL 删除新房间配置或新房间的 listener/recorder。
+	if len(removedLives) == 0 {
+		hasNewRoomForURL := false
+		inst.Lives.Range(func(_ types.LiveID, candidate live.Live) bool {
+			if candidate != nil && candidate.GetRawUrl() == rawURL {
+				hasNewRoomForURL = true
+				return false
+			}
+			return true
+		})
+		if hasNewRoomForURL {
+			return fmt.Errorf("live id: %s can not find", liveId)
+		}
+		_, removeCfgErr := configs.RemoveLiveRoomByUrl(rawURL)
+		var cleanupErr error
+		if err := removeListenerOwnedByTarget(ctx, lm, liveId, targetLive); err != nil {
+			cleanupErr = err
+		}
+		if recorderMgr, ok := inst.RecorderManager.(recorders.Manager); ok {
+			if err := recorderMgr.RemoveRecorder(ctx, liveId); err != nil && !errors.Is(err, recorders.ErrRecorderNotExist) && cleanupErr == nil {
+				cleanupErr = err
+			}
+		}
+		if removeCfgErr != nil {
+			return removeCfgErr
+		}
+		if cleanupErr != nil {
+			return cleanupErr
+		}
+		GetSSEHub().BroadcastListChange(liveId, "room_removed", map[string]interface{}{
+			"live_id": string(liveId),
+		})
+		return nil
+	}
+
+	// 先删除配置，使并发迟到的初始化回调在二次校验配置时能立即感知删除；
+	// 即使配置已被上层（如 putRawConfig）提前删除，仍继续完成全部运行态清理后再返回错误。
+	_, removeCfgErr := configs.RemoveLiveRoomByUrl(rawURL)
+
+	liveIDs := map[types.LiveID]struct{}{liveId: {}}
+	for _, removedLive := range removedLives {
+		if removedLive != nil {
+			liveIDs[removedLive.GetLiveId()] = struct{}{}
 		}
 	}
-	// ListenStop 默认异步派发，而且同 ID 的房间可能已经以“不监听”状态重新添加。
-	// 这两种情况下删除请求返回时 recorder 仍可能留在 manager 中，后续切流会重启
-	// 这个孤儿 recorder，优雅更新也会一直认为有活跃录制。无论当前是否有 listener，
-	// 删除房间都同步兜底回收同 ID recorder；并发的 ListenStop 先一步回收时忽略不存在错误。
-	if recorderMgr, ok := inst.RecorderManager.(recorders.Manager); ok && recorderMgr.HasRecorder(ctx, liveId) {
-		if err := recorderMgr.RemoveRecorder(ctx, liveId); err != nil && !errors.Is(err, recorders.ErrRecorderNotExist) {
-			return err
+
+	var firstCleanupErr error
+	for id := range liveIDs {
+		// 直接尝试条件移除 listener 并忽略 ErrListenerNotExist，消除 HasListener -> RemoveListener 的 TOCTOU 竞态。
+		if err := removeListenerOwnedByTarget(ctx, lm, id, targetLive); err != nil && firstCleanupErr == nil {
+			firstCleanupErr = err
+		}
+		// ListenStop 默认异步派发，而且同 ID 的房间可能已经以“不监听”状态重新添加。
+		// 无论当前是否有 listener，删除房间都同步兜底回收相关 ID 的 recorder；并发的 ListenStop 先一步回收时忽略不存在错误。
+		if recorderMgr, ok := inst.RecorderManager.(recorders.Manager); ok {
+			if err := recorderMgr.RemoveRecorder(ctx, id); err != nil && !errors.Is(err, recorders.ErrRecorderNotExist) && firstCleanupErr == nil {
+				firstCleanupErr = err
+			}
 		}
 	}
-	inst.Lives.Delete(liveId)
-	live.EvictLiveCache(inst.Cache, targetLive)
-	if _, err := configs.RemoveLiveRoomByUrl(targetLive.GetRawUrl()); err != nil {
-		return err
+	if removeCfgErr != nil {
+		return removeCfgErr
+	}
+	if firstCleanupErr != nil {
+		return firstCleanupErr
 	}
 	// 广播直播间列表变更事件
 	GetSSEHub().BroadcastListChange(liveId, "room_removed", map[string]interface{}{
@@ -2776,18 +2863,8 @@ func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[st
 	return nil
 }
 
-type roomLiveOptionsLockEntry struct {
-	mu   sync.Mutex
-	refs int
-}
-
-// roomLiveOptionsLocks 只串行化同一房间的运行态应用。WrappedLive 的更新可能等待平台
-// 限流并执行网络请求；不同房间不能因此共用一把全局锁而互相阻塞。
-var roomLiveOptionsLocks = struct {
-	sync.Mutex
-	entries map[string]*roomLiveOptionsLockEntry
-}{entries: make(map[string]*roomLiveOptionsLockEntry)}
-
+// roomLiveOptionsLockKeys 构造房间互斥锁的别名键集合。不同房间不共用一把全局锁，
+// 而同一房间的添加、删除、配置热更新与别名冲突清理通过 instance.LockRoomKeys 串行化。
 func roomLiveOptionsLockKeys(room *configs.LiveRoom, originalURL string) []string {
 	keys := make([]string, 0, 4)
 	seen := make(map[string]struct{}, 4)
@@ -2815,40 +2892,7 @@ func roomLiveOptionsLockKeys(room *configs.LiveRoom, originalURL string) []strin
 }
 
 func lockRoomLiveOptions(room *configs.LiveRoom, originalURL string) func() {
-	keys := roomLiveOptionsLockKeys(room, originalURL)
-	roomLiveOptionsLocks.Lock()
-	var entry *roomLiveOptionsLockEntry
-	for _, key := range keys {
-		if current := roomLiveOptionsLocks.entries[key]; current != nil {
-			entry = current
-			break
-		}
-	}
-	if entry == nil {
-		entry = &roomLiveOptionsLockEntry{}
-	}
-	for _, key := range keys {
-		if current := roomLiveOptionsLocks.entries[key]; current == nil || current == entry {
-			roomLiveOptionsLocks.entries[key] = entry
-		}
-	}
-	entry.refs++
-	roomLiveOptionsLocks.Unlock()
-
-	entry.mu.Lock()
-	return func() {
-		entry.mu.Unlock()
-		roomLiveOptionsLocks.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			for key, current := range roomLiveOptionsLocks.entries {
-				if current == entry {
-					delete(roomLiveOptionsLocks.entries, key)
-				}
-			}
-		}
-		roomLiveOptionsLocks.Unlock()
-	}
+	return instance.LockRoomKeys(roomLiveOptionsLockKeys(room, originalURL)...)
 }
 
 func latestRoomForLiveOptions(room *configs.LiveRoom, originalURL string) (configs.LiveRoom, bool) {
