@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bililive-go/bililive-go/src/configs"
@@ -37,7 +38,10 @@ var schedulerRefreshCallback SchedulerRefreshCallback
 var requestStatusCallback RequestStatusCallback
 
 // 全局平台工具就绪检查回调（由 tools 包设置，避免循环依赖）
-var platformReadinessChecker PlatformReadinessChecker
+var (
+	platformReadinessCheckerMu sync.RWMutex
+	platformReadinessChecker   PlatformReadinessChecker
+)
 
 // SetSchedulerRefreshCallback 设置调度器刷新完成的回调函数
 func SetSchedulerRefreshCallback(callback SchedulerRefreshCallback) {
@@ -52,7 +56,9 @@ func SetRequestStatusCallback(callback RequestStatusCallback) {
 // SetPlatformReadinessChecker 设置平台依赖工具的就绪检查函数。
 // 应在创建直播间之前调用；未设置时视为所有平台都已就绪。
 func SetPlatformReadinessChecker(checker PlatformReadinessChecker) {
+	platformReadinessCheckerMu.Lock()
 	platformReadinessChecker = checker
+	platformReadinessCheckerMu.Unlock()
 }
 
 var (
@@ -378,15 +384,25 @@ type WrappedLive struct {
 	waitingForTool      bool          // 是否正在等待平台依赖的外部工具就绪
 	schedulerOnce       sync.Once     // 确保调度器只启动一次
 	schedulerStarted    bool          // 调度器是否已启动
+	closeOnce           sync.Once     // 确保 Close 并发幂等，防止重复关闭 schedulerStop panic
+	closed              atomic.Bool   // 标记该包装器是否已关闭，避免对已关闭对象启动新监听
 	schedulerStop       chan struct{} // 停止调度器的信号
 	schedulerCtx        context.Context
 	schedulerCancel     context.CancelFunc
+	// handedOffFrom 记录初始化交接前的旧 Live（外层 InitializingLive 包装器），
+	// 供删除房间时按对象血缘精准匹配，避免误删并发重新添加的同 URL 新房间。
+	handedOffFrom Live
 }
 
 // NewWrappedLive 创建一个带有缓存功能的 Live 包装器
 // 外部包可以使用此函数将原始 Live 对象包装为支持缓存的 WrappedLive
 // ctx 用于控制调度器的生命周期，当 ctx 被取消时调度器会停止
 func NewWrappedLive(ctx context.Context, live Live, cache simplecache.Cache[Live, *Info]) Live {
+	return NewWrappedLiveFrom(ctx, live, cache, nil)
+}
+
+// NewWrappedLiveFrom 创建带有缓存功能的 Live 包装器，并记录其初始化交接来源 previous。
+func NewWrappedLiveFrom(ctx context.Context, live Live, cache simplecache.Cache[Live, *Info], previous Live) Live {
 	schedulerCtx, schedulerCancel := context.WithCancel(ctx)
 	return &WrappedLive{
 		Live:            live,
@@ -394,7 +410,22 @@ func NewWrappedLive(ctx context.Context, live Live, cache simplecache.Cache[Live
 		schedulerStop:   make(chan struct{}),
 		schedulerCtx:    schedulerCtx,
 		schedulerCancel: schedulerCancel,
+		handedOffFrom:   previous,
 	}
+}
+
+// IsHandedOffFrom 判断 candidate 是否是 target 本身，或由 target 初始化交接产生的新 WrappedLive。
+func IsHandedOffFrom(candidate, target Live) bool {
+	if candidate == nil || target == nil {
+		return false
+	}
+	if candidate == target {
+		return true
+	}
+	if wrapped, ok := candidate.(*WrappedLive); ok {
+		return wrapped.handedOffFrom == target
+	}
+	return false
 }
 
 // RoomOptionsControlAudioMode 判断平台的音频模式是否由房间选项控制。
@@ -526,16 +557,22 @@ func (w *WrappedLive) UpdateCachedAvailableStreams(streams []*AvailableStreamInf
 	return nil
 }
 
-// Close 停止请求调度器，释放相关资源
+// Close 停止请求调度器，释放相关资源（并发幂等）
 func (w *WrappedLive) Close() {
-	w.schedulerCancel()
-	// 使用 select 避免重复 close panic
-	select {
-	case <-w.schedulerStop:
-		// 已经关闭
-	default:
-		close(w.schedulerStop)
-	}
+	w.closeOnce.Do(func() {
+		w.closed.Store(true)
+		if w.schedulerCancel != nil {
+			w.schedulerCancel()
+		}
+		if w.schedulerStop != nil {
+			close(w.schedulerStop)
+		}
+	})
+}
+
+// IsClosed 返回该 WrappedLive 是否已经关闭。
+func (w *WrappedLive) IsClosed() bool {
+	return w.closed.Load()
 }
 
 // GetRoomID 返回底层 Live 已解析的数字房间号（如有）。
@@ -960,7 +997,9 @@ func (w *WrappedLive) platformToolsReady() bool {
 // platformToolsReadyWithReason 判断依赖的外部工具是否已就绪，并返回未就绪的原因。
 // 状态发生变化时输出一条日志，方便用户理解「为什么这个直播间还没开始轮询」。
 func (w *WrappedLive) platformToolsReadyWithReason() (bool, string) {
+	platformReadinessCheckerMu.RLock()
 	checker := platformReadinessChecker
+	platformReadinessCheckerMu.RUnlock()
 	if checker == nil {
 		return true, ""
 	}

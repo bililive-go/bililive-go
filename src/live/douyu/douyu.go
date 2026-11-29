@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hr3lxphr6j/requests"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/live"
@@ -52,7 +53,19 @@ func (b *builder) Build(url *url.URL) (live.Live, error) {
 }
 
 var (
-	cryptoJS        []byte
+	cryptoJS          []byte
+	cryptoJSMu        sync.RWMutex
+	cryptoJSLoadGroup singleflight.Group
+	// cryptoJSRequestTimeout 单个 CryptoJS CDN 请求的超时上限，避免挂死连接拖慢降级切换。
+	cryptoJSRequestTimeout = 10 * time.Second
+	// cryptoJSCDNURLs 为可替换变量，便于测试全部 CDN 不可用与后续重试。
+	cryptoJSCDNURLs = []string{
+		"https://cdnjs.cloudflare.com/ajax/libs/crypto-js/3.1.9-1/crypto-js.min.js",
+		"https://cdn.jsdelivr.net/npm/crypto-js@3.1.9-1/crypto-js.min.js",
+		"https://cdn.staticfile.org/crypto-js/3.1.9-1/crypto-js.min.js",
+		"https://cdn.bootcdn.net/ajax/libs/crypto-js/3.1.9-1/crypto-js.min.js",
+	}
+
 	douyuRoomIDRegs = []string{
 		`\$ROOM\.room_id\s*=\s*(\d+)`,
 		`room_id\s*=\s*(\d+)`,
@@ -106,42 +119,81 @@ func render(tmpl *template.Template, data any) (string, error) {
 	return buf.String(), nil
 }
 
-func (l *Live) loadCryptoJS() {
-	var (
-		resp *requests.Response
-		body []byte
-		err  error
-	)
-	cdnUrls := [...]string{"https://cdnjs.cloudflare.com/ajax/libs/crypto-js/3.1.9-1/crypto-js.min.js",
-		"https://cdn.jsdelivr.net/npm/crypto-js@3.1.9-1/crypto-js.min.js",
-		"https://cdn.staticfile.org/crypto-js/3.1.9-1/crypto-js.min.js",
-		"https://cdn.bootcdn.net/ajax/libs/crypto-js/3.1.9-1/crypto-js.min.js"}
-
-	for _, url := range cdnUrls {
-		resp, err = l.RequestSession.Get(url)
-		if err != nil {
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			continue
-		}
-		body, err = resp.Bytes()
-		if err != nil {
-			continue
-		}
-		cryptoJS = body
-		return
+func (l *Live) loadCryptoJS() ([]byte, error) {
+	// 快路径：仅短暂持读锁读取内存缓存，绝不持锁跨网络 I/O。
+	cryptoJSMu.RLock()
+	if len(cryptoJS) > 0 {
+		script := cryptoJS
+		cryptoJSMu.RUnlock()
+		return script, nil
 	}
-	panic(fmt.Errorf("failed to load CryptoJS, please check network"))
+	cryptoJSMu.RUnlock()
+
+	// 使用 singleflight 合并并发的 CDN 下载，避免多个斗鱼房间同时回退或串行排队阻塞。
+	v, err, _ := cryptoJSLoadGroup.Do("cryptojs", func() (any, error) {
+		cryptoJSMu.RLock()
+		if len(cryptoJS) > 0 {
+			script := cryptoJS
+			cryptoJSMu.RUnlock()
+			return script, nil
+		}
+		cdnURLs := append([]string(nil), cryptoJSCDNURLs...)
+		timeout := cryptoJSRequestTimeout
+		cryptoJSMu.RUnlock()
+
+		var reqOpts []requests.RequestOption
+		if timeout > 0 {
+			reqOpts = append(reqOpts, requests.Timeout(timeout))
+		}
+		session := l.RequestSession
+		if session == nil {
+			session = requests.DefaultSession
+		}
+
+		var lastErr error
+		for _, cdnURL := range cdnURLs {
+			resp, reqErr := session.Get(cdnURL, reqOpts...)
+			if reqErr != nil {
+				lastErr = reqErr
+				continue
+			}
+			if resp.StatusCode != http.StatusOK {
+				_ = resp.Body.Close()
+				lastErr = fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+				continue
+			}
+			body, readErr := resp.Bytes()
+			if readErr != nil {
+				lastErr = readErr
+				continue
+			}
+			if len(body) == 0 {
+				lastErr = errors.New("empty response body")
+				continue
+			}
+			cryptoJSMu.Lock()
+			cryptoJS = body
+			cryptoJSMu.Unlock()
+			return body, nil
+		}
+		if lastErr != nil {
+			return nil, fmt.Errorf("failed to load CryptoJS from all configured CDNs: %w", lastErr)
+		}
+		return nil, errors.New("failed to load CryptoJS: no CDN configured")
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.([]byte), nil
 }
 
 func (l *Live) getEngineWithCryptoJS() (*otto.Otto, error) {
-	if cryptoJS == nil {
-		l.loadCryptoJS()
+	script, err := l.loadCryptoJS()
+	if err != nil {
+		return nil, err
 	}
 	engine := otto.New()
-	if _, err := engine.Eval(cryptoJS); err != nil {
+	if _, err := engine.Eval(script); err != nil {
 		return nil, err
 	}
 	return engine, nil

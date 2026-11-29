@@ -50,19 +50,19 @@ func (p *stubSalvageParser) Stop() error {
 	return nil
 }
 
-type stubDanmakuRecorder struct {
+type salvageStubDanmakuRecorder struct {
 	outputFile string
 	stopped    bool
 	mu         sync.Mutex
 }
 
-func (d *stubDanmakuRecorder) Start(context.Context) error                       { return nil }
-func (d *stubDanmakuRecorder) Stop()                                             { d.mu.Lock(); d.stopped = true; d.mu.Unlock() }
-func (d *stubDanmakuRecorder) OutputFile() string                                { return d.outputFile }
-func (d *stubDanmakuRecorder) GetCount() int                                     { return 1 }
-func (d *stubDanmakuRecorder) IsRunning() bool                                   { return false }
-func (d *stubDanmakuRecorder) GetStatus() map[string]interface{}                 { return nil }
-func (d *stubDanmakuRecorder) SetBroadcastCallback(danmaku.DanmakuBroadcastCallback) {}
+func (d *salvageStubDanmakuRecorder) Start(context.Context) error                       { return nil }
+func (d *salvageStubDanmakuRecorder) Stop()                                             { d.mu.Lock(); d.stopped = true; d.mu.Unlock() }
+func (d *salvageStubDanmakuRecorder) OutputFile() string                                { return d.outputFile }
+func (d *salvageStubDanmakuRecorder) GetCount() int                                     { return 1 }
+func (d *salvageStubDanmakuRecorder) IsRunning() bool                                   { return false }
+func (d *salvageStubDanmakuRecorder) GetStatus() map[string]interface{}                 { return nil }
+func (d *salvageStubDanmakuRecorder) SetBroadcastCallback(danmaku.DanmakuBroadcastCallback) {}
 
 func newSalvageTestEnv(t *testing.T, ctx context.Context, rawURL string, streamFormat string) (*recorder, *instance.Instance, *livelogger.LiveLogger, context.Context) {
 	t.Helper()
@@ -137,7 +137,7 @@ func TestTryRecordSalvage_UserStoppedRegularFLVAndDanmaku(t *testing.T) {
 	inst.PipelineManager = pm
 
 	assPath := filepath.Join(outDir, "recording.ass")
-	dmStub := &stubDanmakuRecorder{outputFile: assPath}
+	dmStub := &salvageStubDanmakuRecorder{outputFile: assPath}
 
 	swapNewParser(t, &stubSalvageParser{
 		parseFn: func(_ context.Context, _ *live.StreamUrlInfo, _ live.Live, file string) error {
@@ -407,7 +407,7 @@ func TestTryRecordSalvage_NoNonEmptyOutputSkipsPostProcessing(t *testing.T) {
 			inst.PipelineManager = pm
 
 			assPath := filepath.Join(outDir, "empty.ass")
-			dmStub := &stubDanmakuRecorder{outputFile: assPath}
+			dmStub := &salvageStubDanmakuRecorder{outputFile: assPath}
 
 			swapNewParser(t, &stubSalvageParser{
 				parseFn: func(_ context.Context, _ *live.StreamUrlInfo, _ live.Live, file string) error {
