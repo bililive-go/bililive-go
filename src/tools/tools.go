@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -307,11 +308,90 @@ const (
 	BToolsStatusFailed
 )
 
+const (
+	// BToolsPort bililive-tools 本地 HTTP 服务监听的端口
+	BToolsPort = 18110
+	// BToolsAuthToken 访问 bililive-tools 本地 HTTP 服务所需的 Authorization 头
+	BToolsAuthToken = "Basic YTph"
+
+	// btoolsHealthCheckInterval 健康检查的轮询间隔
+	btoolsHealthCheckInterval = time.Second
+	// btoolsHealthCheckTimeout bililive-tools 长时间未就绪时输出一次警告的间隔。
+	// 首次启动需要 Node 加载依赖，慢盘上可能相当久，因此超时后继续探测而不是永久失败。
+	btoolsHealthCheckTimeout = 3 * time.Minute
+)
+
 var currentBToolsStatus atomic.Int32
 
-// IsBToolsReady 检查 bililive-tools 是否已就绪
+// IsBToolsReady 检查 bililive-tools 是否已就绪。
+// 就绪的含义是「本地 HTTP 服务已经能够响应请求」，而不仅仅是进程已经拉起。
 func IsBToolsReady() bool {
 	return btoolsStatusValue(currentBToolsStatus.Load()) == BToolsStatusReady
+}
+
+// GetBToolsStatus 返回 bililive-tools 当前状态
+func GetBToolsStatus() btoolsStatusValue {
+	return btoolsStatusValue(currentBToolsStatus.Load())
+}
+
+// waitBToolsHealthy 轮询 bililive-tools 的本地 HTTP 端口，直到它能够响应请求为止。
+// 只要拿到任意 HTTP 响应（哪怕是 404/500）就说明服务已经在监听并进入了请求处理流程。
+//
+// 进程被拉起 ≠ 服务可用：Node 侧还需要若干秒完成初始化。如果在这段时间里就宣布就绪，
+// 上层几百个直播间会在服务刚 listen 的瞬间一拥而上，把它直接打爆。
+func waitBToolsHealthy() {
+	client := &http.Client{Timeout: 5 * time.Second}
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/", BToolsPort)
+	deadline := time.Now().Add(btoolsHealthCheckTimeout)
+
+	for {
+		// 进程已经退出或启动失败时不必再等
+		if GetBToolsStatus() != BToolsStatusStarting {
+			return
+		}
+
+		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+		if err == nil {
+			req.Header.Set("Authorization", BToolsAuthToken)
+			if resp, doErr := client.Do(req); doErr == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if currentBToolsStatus.CompareAndSwap(int32(BToolsStatusStarting), int32(BToolsStatusReady)) {
+					blog.GetLogger().Infoln("bililive-tools 服务已就绪")
+				}
+				return
+			}
+		}
+
+		// 超时只表示启动异常缓慢，不能永久停止唯一的健康探测：子进程此时可能仍然
+		// 存活并在稍后恢复响应。继续探测可以让平台依赖自动恢复，无需重启整个应用。
+		if time.Now().After(deadline) {
+			blog.GetLogger().Warnf("bililive-tools 在 %s 内尚未就绪，将继续在后台探测", btoolsHealthCheckTimeout)
+			deadline = time.Now().Add(btoolsHealthCheckTimeout)
+		}
+
+		time.Sleep(btoolsHealthCheckInterval)
+	}
+}
+
+// PlatformDependenciesReady 返回指定平台（configs 中的 platformKey）依赖的外部工具是否已就绪，
+// 以及未就绪时可供展示的原因。
+//
+// 工具未就绪时不应该去请求直播间信息：请求必然失败，只会把本地工具和平台接口打爆，
+// 还会让直播间被误判成未开播。等工具就绪后再开始轮询即可，WebUI 本身不受影响。
+func PlatformDependenciesReady(platformKey string) (bool, string) {
+	if platformKey != configs.PlatformKeyDouyin {
+		return true, ""
+	}
+
+	switch GetBToolsStatus() {
+	case BToolsStatusReady:
+		return true, ""
+	case BToolsStatusFailed:
+		return false, "bililive-tools 启动失败，抖音直播间无法录制"
+	default:
+		return false, "bililive-tools 尚未就绪（正在下载或启动中）"
+	}
 }
 
 // IsBToolsStarting 检查 bililive-tools 是否正在启动
@@ -326,6 +406,9 @@ func IsBToolsStarting() bool {
 // 在进入 launcher 模式前调用，确保端口被释放以供新版本使用。
 func Cleanup() {
 	logger := blog.GetLogger()
+
+	// 先置位关闭标记，避免守护逻辑把刚被杀掉的子进程又拉起来
+	btoolsShuttingDown.Store(true)
 
 	// 1. 终止所有已注册的子进程
 	KillAllProcesses()
@@ -415,8 +498,23 @@ func SyncBuiltInTools(targetToolFolder string) (err error) {
 		"biliLive-tools",
 	} {
 		var tool tools.Tool
-		tool, err = api.GetTool(toolName)
+		switch toolName {
+		case "node":
+			var btools tools.Tool
+			btools, err = getBTools(api)
+			if err == nil {
+				tool, err = getBToolsNode(api, btools.GetVersion())
+			}
+		case "biliLive-tools":
+			tool, err = getBTools(api)
+		default:
+			tool, err = api.GetTool(toolName)
+		}
 		if err != nil {
+			// 配对失败时立即中止，避免后续清理删除仍需使用的 Node。
+			if toolName == "node" {
+				return err
+			}
 			blog.GetLogger().WithError(err).Warn("failed to get built-in tool:", toolName)
 			continue
 		}
@@ -498,12 +596,15 @@ func Init() (err error) {
 	}
 	tools.SetRootFolder(preferredWritable)
 	// 为不可执行场景指定临时执行目录（容器内目录，具备执行权限）
-	execTmp := filepath.Join(string(os.PathSeparator), "opt", "bililive", "tmp_for_exec")
-	if mkErr := os.MkdirAll(execTmp, 0o755); mkErr != nil {
-		blog.GetLogger().WithError(mkErr).Warnf("无法创建临时执行目录 %s，某些外部工具可能无法运行", execTmp)
-		logDirectoryPermissionDiagnostics(execTmp)
+	// 仅在容器内创建，桌面环境下使用默认的临时目录即可
+	if configs.IsInContainer() {
+		execTmp := filepath.Join(string(os.PathSeparator), "opt", "bililive", "tmp_for_exec")
+		if mkErr := os.MkdirAll(execTmp, 0o755); mkErr != nil {
+			blog.GetLogger().WithError(mkErr).Warnf("无法创建临时执行目录 %s，某些外部工具可能无法运行", execTmp)
+			logDirectoryPermissionDiagnostics(execTmp)
+		}
+		tools.SetTmpRootFolderForExecPermission(execTmp)
 	}
-	tools.SetTmpRootFolderForExecPermission(execTmp)
 
 	err = api.StartWebUI(0)
 	if err != nil {
@@ -517,12 +618,7 @@ func Init() (err error) {
 	} {
 		AsyncDownloadIfNecessary(toolName)
 	}
-	bilisentry.Go(func() {
-		err := startBTools()
-		if err != nil {
-			blog.GetLogger().WithError(err).Errorln("Failed to start bililive-tools")
-		}
-	})
+	bilisentry.Go(superviseBTools)
 	bilisentry.Go(func() {
 		if cfg := configs.GetCurrentConfig(); cfg != nil && cfg.RPC.Enable {
 			startScheduler()
@@ -532,53 +628,119 @@ func Init() (err error) {
 	return nil
 }
 
+// btoolsShuttingDown 标记程序正在退出，避免守护逻辑在关闭过程中重启子进程
+var btoolsShuttingDown atomic.Bool
+
+// superviseBTools 启动 bililive-tools 并在它意外退出后自动重启。
+//
+// 没有守护的话，Node 进程一旦崩溃（或被外部结束），抖音等依赖它的平台
+// 在本次运行的剩余时间里就再也无法恢复，只能靠用户重启整个程序。
+func superviseBTools() {
+	const (
+		minRestartDelay = 5 * time.Second
+		maxRestartDelay = 5 * time.Minute
+		// 运行超过这个时长才认为「曾经正常工作过」，可以把退避重置
+		healthyRunDuration = time.Minute
+	)
+
+	delay := minRestartDelay
+	for {
+		startedAt := time.Now()
+		if err := startBTools(); err != nil {
+			blog.GetLogger().WithError(err).Errorln("Failed to start bililive-tools")
+		}
+
+		if btoolsShuttingDown.Load() {
+			return
+		}
+
+		// 之前稳定运行过一段时间，说明不是启动就失败，重置退避
+		if time.Since(startedAt) >= healthyRunDuration {
+			delay = minRestartDelay
+		}
+
+		blog.GetLogger().Warnf("bililive-tools 将在 %s 后重启", delay)
+		time.Sleep(delay)
+
+		if btoolsShuttingDown.Load() {
+			return
+		}
+
+		delay *= 2
+		if delay > maxRestartDelay {
+			delay = maxRestartDelay
+		}
+	}
+}
+
+// buildBToolsEnv 基于 base 构造 bililive-tools 的环境变量，并把 node 目录加到 PATH 最前面。
+// 必须继承 HOME 等变量：Docker 中以不在 /etc/passwd 里的 PUID 运行时，node 缺少 HOME 会回退到
+// passwd 查询并抛出 uv_os_homedir ENOENT，导致 bililive-tools 反复崩溃重启（#1241）。
+// 但会改变 node 或 bililive-tools 行为的变量（NODE_*、BILILIVE_TOOLS_*）不传递，
+// 例如 BILILIVE_TOOLS_PASSKEY 会覆盖 appConfig.json 中的 passKey，导致与 BToolsAuthToken 不匹配。
+// Docker 镜像中的 IS_DOCKER、PORT 也会被继承：前者只影响 bililive-tools 未使用的录制/webhook 默认路径，
+// 后者不会被读取（端口来自 appConfig.json）。
+func buildBToolsEnv(base []string, nodeFolder, goos string) []string {
+	isPathKey := func(key string) bool { return key == "PATH" }
+	if goos == "windows" {
+		// Windows 环境变量名不区分大小写，通常写作 Path
+		isPathKey = func(key string) bool { return strings.EqualFold(key, "PATH") }
+	}
+
+	env := make([]string, 0, len(base)+1)
+	var basePath string
+	for _, kv := range base {
+		key, value, _ := strings.Cut(kv, "=")
+		if isPathKey(key) {
+			basePath = value
+			continue
+		}
+		upperKey := strings.ToUpper(key)
+		if strings.HasPrefix(upperKey, "NODE_") || strings.HasPrefix(upperKey, "BILILIVE_TOOLS_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	path := nodeFolder
+	if basePath != "" {
+		// 原 PATH 为空时不追加分隔符，避免产生空路径段（等价于把当前目录加入搜索路径）
+		path += string(os.PathListSeparator) + basePath
+	}
+	return append(env, "PATH="+path)
+}
+
 func startBTools() error {
 	// 设置状态为正在启动
 	currentBToolsStatus.Store(int32(BToolsStatusStarting))
 
-	// bililive-tools 依赖 node 环境
-	err := DownloadIfNecessary("node")
-	if err != nil {
-		currentBToolsStatus.Store(int32(BToolsStatusFailed))
-		return fmt.Errorf("failed to install node: %w", err)
-	}
 	api := tools.Get()
 	if api == nil {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))
 		return errors.New("failed to get remotetools API instance")
 	}
-
-	node, err := api.GetTool("node")
+	btools, err := getBTools(api)
 	if err != nil {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))
 		return err
 	}
-	if !node.DoesToolExist() {
-		err = node.Install()
-		if err != nil {
-			currentBToolsStatus.Store(int32(BToolsStatusFailed))
-			return err
-		}
-	}
-
-	btools, err := api.GetTool("biliLive-tools")
+	// 先按实际选中的工具版本匹配 Node，避免缓存或固定版本导致原生模块 ABI 错配。
+	node, err := getBToolsNode(api, btools.GetVersion())
 	if err != nil {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))
 		return err
 	}
-	if !btools.DoesToolExist() {
-		err = btools.Install()
-		if err != nil {
-			currentBToolsStatus.Store(int32(BToolsStatusFailed))
-			return err
+	for _, tool := range []tools.Tool{node, btools} {
+		if !tool.DoesToolExist() {
+			if err = tool.Install(); err != nil {
+				currentBToolsStatus.Store(int32(BToolsStatusFailed))
+				return err
+			}
 		}
 	}
 
 	nodeFolder := filepath.Dir(node.GetToolPath())
 	btoolsFolder := filepath.Dir(btools.GetToolPath())
-	env := []string{
-		"PATH=" + nodeFolder + string(os.PathListSeparator) + os.Getenv("PATH"),
-	}
+	env := buildBToolsEnv(os.Environ(), nodeFolder, runtime.GOOS)
 	nodePath, err := filepath.Abs(node.GetToolPath())
 	if err != nil {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))
@@ -599,52 +761,30 @@ func startBTools() error {
 
 	blog.GetLogger().Infoln("Starting bililive-tools server…")
 
+	// 状态保持 Starting，由健康检查在服务真正可以响应请求后置为 Ready，
+	// 避免进程刚拉起、HTTP 端口还没 listen 时上层就一拥而上。
+	bilisentry.Go(waitBToolsHealthy)
+
 	// 在 Windows 下使用 Job Object，确保主进程退出时子进程被一并终止
 	// 使用 runWithKillOnCloseAndGetPID 来获取进程 PID
+	// 该调用会阻塞到子进程退出为止
 	err = runWithKillOnCloseAndGetPID(cmd, func(pid int) {
 		// 使用通用的进程跟踪器注册子进程
 		RegisterProcess("bililive-tools", pid, ProcessCategoryBTools)
 		blog.GetLogger().Infof("bililive-tools process started with PID: %d", pid)
-		if readyErr := waitForBToolsHTTPReady(15 * time.Second); readyErr != nil {
-			currentBToolsStatus.Store(int32(BToolsStatusFailed))
-			blog.GetLogger().WithError(readyErr).Error("bililive-tools server did not become ready")
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-			return
-		}
-		currentBToolsStatus.Store(int32(BToolsStatusReady))
-		blog.GetLogger().Info("bililive-tools server is ready")
 	})
-	if err != nil {
+
+	// 进程已经退出，及时反注册，避免 KillAllProcesses 去操作一个已经失效
+	// （甚至可能被系统回收复用）的 PID
+	UnregisterProcess("bililive-tools")
+
+	// 子进程退出后服务不再可用，必须把状态改回去，
+	// 否则依赖它的平台会继续认为服务健康并不断发出必然失败的请求
+	if previous := GetBToolsStatus(); previous != BToolsStatusFailed {
 		currentBToolsStatus.Store(int32(BToolsStatusFailed))
+		blog.GetLogger().WithError(err).Warnln("bililive-tools 进程已退出，依赖它的平台（如抖音）将暂停请求")
 	}
 	return err
-}
-
-func waitForBToolsHTTPReady(timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	client := &http.Client{Timeout: time.Second}
-	endpoint := "http://127.0.0.1:18110/"
-	var lastErr error
-	for time.Now().Before(deadline) {
-		resp, err := client.Get(endpoint)
-		if err == nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusInternalServerError {
-				return nil
-			}
-			lastErr = fmt.Errorf("unexpected status: %s", resp.Status)
-		} else {
-			lastErr = err
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	if lastErr == nil {
-		lastErr = context.DeadlineExceeded
-	}
-	return lastErr
 }
 
 func AsyncDownloadIfNecessary(toolName string) {

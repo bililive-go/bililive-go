@@ -16,7 +16,8 @@ concurrency:
 jobs:
   e2e:
     name: Playwright E2E Tests
-    runs-on: ubuntu-latest
+    # 固定 ubuntu-24.04：Playwright 1.58.0 暂不支持 ubuntu-26.04（ubuntu-latest）
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     
     steps:
@@ -92,6 +93,7 @@ jobs:
       - name: Write report metadata
         if: always()
         run: |
+          mkdir -p playwright-report
           cat > playwright-report/.report-meta.json << EOF
           {
             "commit": "${{ github.sha }}",

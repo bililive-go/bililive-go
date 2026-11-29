@@ -24,6 +24,8 @@ import {
   OutputTemplatePreview, getFFmpegInheritance, getFFmpegDisplayValue,
 } from './shared-fields';
 import CloudUploadSettings from './CloudUploadSettings';
+import VideoSplitFields from './VideoSplitFields';
+import { videoSplitFormValues, videoSplitUpdates } from './video-split';
 
 const api = new API();
 const { TextArea } = Input;
@@ -31,7 +33,7 @@ const { TextArea } = Input;
 // 功能开关：代理配置（开发中，设为 false 隐藏 UI）
 // 与后端 configs.EnableProxyConfig 对应
 const ENABLE_PROXY_CONFIG = false;
-const ENABLE_CLOUD_UPLOAD_SETTINGS = false;
+const ENABLE_CLOUD_UPLOAD_SETTINGS = true;
 const { Panel } = Collapse;
 
 // 配置项类型定义
@@ -79,6 +81,28 @@ interface EffectiveConfig {
     delete_flv_after_convert: boolean;
     custom_commandline: string;
     fix_flv_at_first: boolean;
+    cloud_upload: {
+      enable: boolean;
+      storage_name: string;
+      upload_path_tmpl: string;
+      delete_after_upload: boolean;
+      delete_all_after_upload: boolean;
+      upload_subtitles: boolean;
+    };
+    upload_timing: string;
+    burn_subtitles: boolean;
+    burn_subtitles_codec: string;
+    burn_subtitles_crf: string;
+    burn_subtitles_preset: string;
+    burn_delete_ass: boolean;
+    burn_delete_source: boolean;
+  };
+  openlist: {
+    port: number;
+    data_path: string;
+    username: string;
+    password: string;
+    token: string;
   };
   timeout_in_us: number;
   timeout_in_seconds: number;
@@ -161,6 +185,7 @@ interface PlatformStatsResponse {
   platforms: PlatformStat[];
   available_platforms: string[];
   global_interval: number;
+  platform_rate_limit_enabled?: boolean;
 }
 
 // 实际生效值显示组件
@@ -665,7 +690,7 @@ const GlobalSettings: React.FC<{
               <Switch />
             </Form.Item>
           </ConfigField>
-          <ConfigField label="转换后删除 FLV" description="MP4 转换成功后删除原始 FLV 文件">
+          <ConfigField label="转换后删除 FLV" description="MP4 转换成功后标记原始 FLV 为待删除，全部处理阶段完成后才真正删除">
             <Form.Item name={['on_record_finished', 'delete_flv_after_convert']} valuePropName="checked" noStyle>
               <Switch />
             </Form.Item>
@@ -683,7 +708,7 @@ const GlobalSettings: React.FC<{
         </Card>
 
         {/* 云盘上传设置（开发中） */}
-        {ENABLE_CLOUD_UPLOAD_SETTINGS && <CloudUploadSettings config={config} />}
+        {ENABLE_CLOUD_UPLOAD_SETTINGS && <CloudUploadSettings config={config} form={form} />}
 
         {/* 高级设置 */}
         <Card title="高级设置" size="small" style={{ marginBottom: 16 }}>
@@ -1060,6 +1085,7 @@ const PlatformSettings: React.FC<{
   }
 
   const { platforms, available_platforms, global_interval } = platformStats;
+  const platformRateLimitEnabled = platformStats.platform_rate_limit_enabled ?? true;
 
   // 分组平台：有直播间的 vs 只有配置没有直播间的
   const platformsWithRooms = platforms.filter(p => p.has_rooms);
@@ -1164,6 +1190,7 @@ const PlatformSettings: React.FC<{
             platform={platform}
             globalConfig={globalConfig}
             globalInterval={global_interval}
+            platformRateLimitEnabled={platformRateLimitEnabled}
             onSave={(values) => handleSave(platform.platform_key, values)}
             onDelete={() => handleDelete(platform.platform_key)}
             loading={loading}
@@ -1186,6 +1213,15 @@ const PlatformSettings: React.FC<{
         showIcon
         style={{ marginBottom: 16 }}
       />
+      {!platformRateLimitEnabled && (
+        <Alert
+          message="平台级访问限流已暂时停用"
+          description="min_access_interval_sec 配置会被保留，但当前不会限制请求间隔或同平台并发。后续调度策略改善后再恢复生效。"
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+        />
+      )}
 
       {/* 正在监控的平台 */}
       {platformsWithRooms.length > 0 && (
@@ -1235,11 +1271,12 @@ const PlatformConfigForm: React.FC<{
   platform: PlatformStat;
   globalConfig: EffectiveConfig;
   globalInterval: number;
+  platformRateLimitEnabled: boolean;
   onSave: (values: any) => void;
   onDelete: () => void;
   loading: boolean;
   onNavigateToRoom: (liveId: string) => void;
-}> = ({ platform, globalConfig, globalInterval, onSave, onDelete, loading, onNavigateToRoom }) => {
+}> = ({ platform, globalConfig, globalInterval, platformRateLimitEnabled, onSave, onDelete, loading, onNavigateToRoom }) => {
   const [form] = Form.useForm();
 
   useEffect(() => {
@@ -1247,6 +1284,7 @@ const PlatformConfigForm: React.FC<{
       // 转换 attributes: map -> array
       const displayPlatform = {
         ...platform,
+        ...videoSplitFormValues((platform as any).video_split_strategies, globalConfig?.video_split_strategies),
         stream_preference: (platform as any).stream_preference ? {
           ...(platform as any).stream_preference,
           attributes: (platform as any).stream_preference.attributes
@@ -1256,7 +1294,7 @@ const PlatformConfigForm: React.FC<{
       };
       form.setFieldsValue(displayPlatform);
     }
-  }, [platform, form]);
+  }, [platform, form, globalConfig]);
 
 
   const handleSubmit = async () => {
@@ -1271,7 +1309,7 @@ const PlatformConfigForm: React.FC<{
         }
       }
       const updatedValues = {
-        ...values,
+        ...videoSplitUpdates(values),
         stream_preference: values.stream_preference ? {
           quality: values.stream_preference.quality || undefined,
           attributes: Object.keys(attributesMap).length > 0 ? attributesMap : undefined
@@ -1294,6 +1332,7 @@ const PlatformConfigForm: React.FC<{
   return (
     <div id={`platforms-${platformKey}`}>
       <Form form={form} layout="vertical">
+        <VideoSplitFields form={form} source="全局" inherited={globalConfig?.video_split_strategies} />
         <ConfigField
           label="检测间隔 (秒)"
           description={`当前平台有 ${platform.listening_count} 个直播间正在监控`}
@@ -1319,18 +1358,31 @@ const PlatformConfigForm: React.FC<{
         </ConfigField>
 
         <ConfigField
-          label="最小访问间隔 (秒)"
-          description="该平台 API 的最小访问间隔，用于防风控。若监控数量过多导致频率过快，系统会自动增加检测间隔。"
+          label={`最小访问间隔 (秒${platformRateLimitEnabled ? '' : '，暂未启用'})`}
+          description={platformRateLimitEnabled
+            ? '该平台 API 的最小访问间隔，用于防风控。若监控数量过多导致频率过快，系统会自动增加检测间隔。'
+            : '配置值会继续保留，但平台级访问限流关闭期间不会生效。'}
           id={`platforms-${platformKey}-min_access_interval_sec`}
-          inheritance={{
+          inheritance={platformRateLimitEnabled ? {
             source: 'default',
             isOverridden: (platform.min_access_interval_sec || 0) > 0,
             inheritedValue: '不限制 (0)',
-          }}
-          valueDisplay={(platform.min_access_interval_sec || 0) > 0 ? platform.min_access_interval_sec : '不限制 (0)'}
+          } : undefined}
+          effectiveValue={platformRateLimitEnabled ? undefined : '当前不生效'}
+          valueDisplay={!platformRateLimitEnabled
+            ? ((platform.min_access_interval_sec || 0) > 0
+              ? `已配置 ${platform.min_access_interval_sec} 秒（暂不生效）`
+              : '暂未启用')
+            : ((platform.min_access_interval_sec || 0) > 0 ? platform.min_access_interval_sec : '不限制 (0)')}
         >
           <Form.Item name="min_access_interval_sec" rules={[{ type: 'number', min: 0, message: '不能为负数' }]}>
-            <InputNumber min={0} max={3600} style={{ width: 200 }} placeholder="0 (不限制)" />
+            <InputNumber
+              min={0}
+              max={3600}
+              style={{ width: 200 }}
+              placeholder="0 (不限制)"
+              disabled={!platformRateLimitEnabled}
+            />
           </Form.Item>
         </ConfigField>
 
@@ -1585,12 +1637,15 @@ export const RoomConfigForm: React.FC<{
   platformId?: string; // New prop for explicit platform ID
 }> = ({ room, globalConfig, onSave, loading, onRefresh, platformId }) => {
   const [form] = Form.useForm();
+  const platformKey = platformId || room.address || '';
+  const platformConfig = (globalConfig?.platform_configs as any)?.[platformKey];
 
   useEffect(() => {
     if (room) {
       // 转换 attributes: map -> array
       const displayRoom = {
         ...room,
+        ...videoSplitFormValues(room.video_split_strategies, platformConfig?.video_split_strategies ?? globalConfig?.video_split_strategies),
         stream_preference: room.stream_preference ? {
           ...room.stream_preference,
           attributes: room.stream_preference.attributes
@@ -1600,7 +1655,7 @@ export const RoomConfigForm: React.FC<{
       };
       form.setFieldsValue(displayRoom);
     }
-  }, [room, form]);
+  }, [room, form, platformConfig, globalConfig]);
 
   const handleSubmit = async () => {
     try {
@@ -1614,7 +1669,7 @@ export const RoomConfigForm: React.FC<{
         }
       }
       const updatedValues = {
-        ...values,
+        ...videoSplitUpdates(values),
         stream_preference: values.stream_preference ? {
           quality: values.stream_preference.quality || undefined,
           attributes: Object.keys(attributesMap).length > 0 ? attributesMap : undefined
@@ -1634,14 +1689,10 @@ export const RoomConfigForm: React.FC<{
     }
   };
 
-
-  // Use platformId if provided, derived from backend using raw URL usually
-  // Fallback to room.address (CN Name) only if platformId is missing, but that usually fails for config lookup
-  const platformKey = platformId || room.address || '';
-  const platformConfig = (globalConfig?.platform_configs as any)?.[platformKey];
-
   return (
     <Form form={form} layout="vertical">
+      <VideoSplitFields form={form} source={platformConfig?.video_split_strategies != null ? "平台" : "全局"}
+        inherited={platformConfig?.video_split_strategies ?? globalConfig?.video_split_strategies} />
       <ConfigField
         label="别名"
         description="在列表中显示的名称"
@@ -2243,6 +2294,13 @@ const ConfigInfo: React.FC = () => {
   // YAML 模式内容
   const renderYamlMode = () => (
     <div className="config-content">
+      <Alert
+        type="warning"
+        showIcon
+        style={{ marginBottom: 12 }}
+        message="这里是配置文件的快照，编辑久了保存前建议先重新加载一次"
+        description="后台会在运行中自动续期各平台 Cookie。掩码显示的值（如 Soop 密码）保存时始终沿用服务器上的最新原文，不受这份快照影响；Cookie 则按“这条与服务器当前值是否一致”来判断你有没有改过——拿着过期快照保存，里面那条旧 Cookie 会被当成你手写的改动，把期间刚续好的新值顶回去。注意“刷新”会用服务器上的配置覆盖编辑器里尚未保存的修改。"
+      />
       <Editor
         value={rawConfig}
         onValueChange={code => setRawConfig(code)}

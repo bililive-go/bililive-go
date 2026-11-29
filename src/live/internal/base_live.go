@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -20,9 +21,11 @@ type BaseLive struct {
 	Url            *url.URL
 	LastStartTime  time.Time
 	LiveId         types.LiveID
-	Options        *live.Options
 	RequestSession *requests.Session
 	Logger         *livelogger.LiveLogger
+	// Options 在监听、录制和配置热更新之间并发访问。每次更新构造完整的新值并
+	// 原子替换，读取方拿到的指针在整个操作期间保持不变。
+	options *atomic.Pointer[live.Options]
 }
 
 func genLiveId(url *url.URL) types.LiveID {
@@ -34,6 +37,12 @@ func genLiveIdByString(value string) types.LiveID {
 }
 
 func NewBaseLive(url *url.URL) BaseLive {
+	return NewBaseLiveWithId(url, genLiveId(url))
+}
+
+// NewBaseLiveWithId 使用指定的 LiveId 构造 BaseLive，确保 Logger 绑定的 roomID 与最终 LiveId 一致。
+// 当 liveId 为空时回退为基于 host+path 生成的默认 LiveId。
+func NewBaseLiveWithId(url *url.URL, liveId types.LiveID) BaseLive {
 	var requestSession *requests.Session
 	config := configs.GetCurrentConfig()
 	if config != nil && config.Debug {
@@ -56,8 +65,9 @@ func NewBaseLive(url *url.URL) BaseLive {
 		requestSession = requests.NewSession(client)
 	}
 
-	// 先生成 LiveId
-	liveId := genLiveId(url)
+	if liveId == "" {
+		liveId = genLiveId(url)
+	}
 
 	// 创建直播间专属的 logger（使用默认 64KB 缓冲区，并绑定 roomID）
 	logger := livelogger.NewWithRoomID(0, logrus.Fields{
@@ -70,6 +80,7 @@ func NewBaseLive(url *url.URL) BaseLive {
 		LiveId:         liveId,
 		RequestSession: requestSession,
 		Logger:         logger,
+		options:        new(atomic.Pointer[live.Options]),
 	}
 }
 
@@ -87,12 +98,28 @@ func (a *BaseLive) UpdateLiveOptionsbyConfig(ctx context.Context, room *configs.
 	opts = append(opts, live.WithQuality(room.Quality))
 	opts = append(opts, live.WithAudioOnly(room.AudioOnly))
 	opts = append(opts, live.WithNickName(room.NickName))
-	a.Options = live.MustNewOptions(opts...)
+	nextOptions := live.MustNewOptions(opts...)
+	if a.options == nil {
+		a.SetOptions(nextOptions)
+		return nil
+	}
+	for {
+		previousOptions := a.options.Load()
+		if !live.IsForcedAuthRefresh(ctx) {
+			nextOptions.RetainRecordingVersion(previousOptions, a.Url)
+		}
+		if a.options.CompareAndSwap(previousOptions, nextOptions) {
+			break
+		}
+	}
 	return
 }
 
 func (a *BaseLive) SetLiveIdByString(value string) {
 	a.LiveId = genLiveIdByString(value)
+	if a.Logger != nil {
+		a.Logger.SetRoomID(string(a.LiveId))
+	}
 }
 
 func (a *BaseLive) GetLiveId() types.LiveID {
@@ -112,7 +139,19 @@ func (a *BaseLive) SetLastStartTime(time time.Time) {
 }
 
 func (a *BaseLive) GetOptions() *live.Options {
-	return a.Options
+	if a.options == nil {
+		return nil
+	}
+	return a.options.Load()
+}
+
+// SetOptions 原子替换房间选项。传入的 Options 在发布后必须视为不可变快照；
+// CookieJar 自身支持并发访问，可继续通过其方法更新 cookie 内容。
+func (a *BaseLive) SetOptions(options *live.Options) {
+	if a.options == nil {
+		a.options = new(atomic.Pointer[live.Options])
+	}
+	a.options.Store(options)
 }
 
 // GetLogger 返回直播间专属的日志记录器

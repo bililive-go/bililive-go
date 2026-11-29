@@ -3,26 +3,55 @@ package douyin
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/bililive-go/bililive-go/src/live"
+	"github.com/bililive-go/bililive-go/src/tools"
 )
-
-const btoolsRequestTimeout = 20 * time.Second
 
 var btoolsConsts = struct {
 	port      int
 	authToken string
 }{
-	port:      18110,
-	authToken: "Basic YTph",
+	port:      tools.BToolsPort,
+	authToken: tools.BToolsAuthToken,
 }
 
-var btoolsHTTPClient = &http.Client{
-	Timeout: btoolsRequestTimeout,
+// btoolsClient 访问本地 bililive-tools 服务的专用客户端。
+//
+// 不能用 http.DefaultClient：它没有超时，本地服务一旦卡住（而不是报错），
+// 调用方会永久阻塞，直播间轮询 goroutine 会不断堆积。
+// 这里的请求全部打到 127.0.0.1，正常应在毫秒级返回，给 15 秒已经非常宽松。
+var btoolsClient = &http.Client{
+	Timeout: 15 * time.Second,
+}
+
+// doBToolsRequest 向本地 bililive-tools 服务发起一次带鉴权的 GET 请求。
+// 返回的 body 已经读取完毕并关闭，调用方直接解析即可。
+func doBToolsRequest(endpoint string) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", btoolsConsts.authToken)
+
+	resp, err := btoolsClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		// 读掉 body 才能让连接回到连接池复用，否则每次失败都会新建一条 TCP 连接，
+		// 大量直播间同时失败时会迅速耗尽本地端口
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, fmt.Errorf("请求失败: %s", resp.Status)
+	}
+
+	return io.ReadAll(resp.Body)
 }
 
 type ChannelInfo struct {
@@ -46,7 +75,7 @@ type streamInfoResp struct {
 func NewBtoolsLive(live *Live) btoolsLive {
 	return btoolsLive{
 		Live:     live,
-		roomId:   extractRoomIDFromURL(live.GetRawUrl()),
+		roomId:   "",
 		hostName: "",
 		roomName: "",
 	}
@@ -76,10 +105,13 @@ func (l *btoolsLive) updateChannelInfo() (err error) {
 }
 
 func (l *btoolsLive) fetchChannelInfo() (channelInfo ChannelInfo, err error) {
-	// 使用自定义请求以便添加认证Header
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d/bgo/channel-info?url=%s", btoolsConsts.port, url.QueryEscape(l.Url.String()))
-	err = fetchBtoolsJSON(endpoint, &channelInfo)
-	return channelInfo, err
+	body, err := doBToolsRequest(endpoint)
+	if err != nil {
+		return
+	}
+	err = json.Unmarshal(body, &channelInfo)
+	return
 }
 
 func (l *btoolsLive) fetchLiveInfo() (liveInfo liveInfoResp, err error) {
@@ -91,8 +123,14 @@ func (l *btoolsLive) fetchLiveInfo() (liveInfo liveInfoResp, err error) {
 	}
 
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d/bgo/live-info?platform=douyin&roomId=%s", btoolsConsts.port, url.QueryEscape(l.roomId))
-	err = fetchBtoolsJSON(endpoint, &liveInfo)
-	return liveInfo, err
+	body, err := doBToolsRequest(endpoint)
+	if err != nil {
+		return liveInfo, err
+	}
+	if err = json.Unmarshal(body, &liveInfo); err != nil {
+		return liveInfo, err
+	}
+	return liveInfo, nil
 }
 
 func (l *btoolsLive) fetchStreamInfo() (streamInfo streamInfoResp, err error) {
@@ -104,8 +142,14 @@ func (l *btoolsLive) fetchStreamInfo() (streamInfo streamInfoResp, err error) {
 	}
 
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d/bgo/stream-info?platform=douyin&roomId=%s", btoolsConsts.port, url.QueryEscape(l.roomId))
-	err = fetchBtoolsJSON(endpoint, &streamInfo)
-	return streamInfo, err
+	body, err := doBToolsRequest(endpoint)
+	if err != nil {
+		return streamInfo, err
+	}
+	if err = json.Unmarshal(body, &streamInfo); err != nil {
+		return streamInfo, err
+	}
+	return streamInfo, nil
 }
 
 func (l *btoolsLive) GetInfo() (info *live.Info, err error) {
@@ -140,17 +184,9 @@ func (l *btoolsLive) GetStreamInfos() (us []*live.StreamUrlInfo, err error) {
 	if err != nil {
 		return
 	}
-	if strings.TrimSpace(streamInfo.Stream) == "" {
-		err = fmt.Errorf("无法获取直播流地址")
-		return
-	}
 	u, parseErr := url.Parse(streamInfo.Stream)
 	if parseErr != nil {
 		err = parseErr
-		return
-	}
-	if u.Scheme == "" || u.Host == "" {
-		err = fmt.Errorf("直播流地址无效: %q", streamInfo.Stream)
 		return
 	}
 
@@ -159,41 +195,4 @@ func (l *btoolsLive) GetStreamInfos() (us []*live.StreamUrlInfo, err error) {
 			Url: u,
 		},
 	}, nil
-}
-
-func fetchBtoolsJSON(endpoint string, out interface{}) error {
-	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", btoolsConsts.authToken)
-
-	resp, err := btoolsHTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("请求失败: %s", resp.Status)
-	}
-
-	return json.NewDecoder(resp.Body).Decode(out)
-}
-
-func extractRoomIDFromURL(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	if u.Hostname() != domain {
-		return ""
-	}
-	roomID := strings.Trim(strings.Split(strings.Trim(u.Path, "/"), "/")[0], " ")
-	for _, r := range roomID {
-		if r < '0' || r > '9' {
-			return ""
-		}
-	}
-	return roomID
 }
