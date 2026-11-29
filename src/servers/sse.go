@@ -11,6 +11,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/pipeline"
 	"github.com/bililive-go/bililive-go/src/pkg/events"
+	"github.com/bililive-go/bililive-go/src/recorders"
 	"github.com/bililive-go/bililive-go/src/tools"
 	"github.com/bililive-go/bililive-go/src/types"
 )
@@ -136,9 +137,9 @@ func (h *SSEHub) BroadcastCritical(msg SSEMessage) {
 	}
 }
 
-// BroadcastLiveUpdate 广播直播间状态更新
+// BroadcastLiveUpdate 广播直播间状态更新（关键事件，避免被高频弹幕/日志挤丢导致界面停留在旧状态）
 func (h *SSEHub) BroadcastLiveUpdate(roomID types.LiveID, data interface{}) {
-	h.Broadcast(SSEMessage{
+	h.BroadcastCritical(SSEMessage{
 		Type:   SSEEventLiveUpdate,
 		RoomID: string(roomID),
 		Data:   data,
@@ -446,8 +447,9 @@ func RegisterSSEEventListeners(inst *instance.Instance) {
 		"LiveEnd",
 		"RoomNameChanged",
 		"RoomInitializingFinished",
-		"RecorderStart", // 录制开始
-		"RecorderStop",  // 录制结束
+		recorders.RecorderStart,                 // 录制开始（创建录制器，进入录制准备中）
+		recorders.RecorderRecordingStateChanged, // 录制实际状态切换（录制准备中 <-> 录制中）
+		recorders.RecorderStop,                  // 录制结束
 	}
 
 	for _, eventType := range eventTypes {

@@ -15,6 +15,7 @@ import { useNavigate, NavigateFunction } from "react-router-dom";
 import EditCookieDialog from "../edit-cookie/index";
 import { RoomConfigForm } from "../config-info";
 import { StreamAttributes } from '../../types/stream';
+import { formatForceRefreshError } from './refresh-error';
 
 const api = new API();
 const { Text } = Typography;
@@ -1564,13 +1565,13 @@ class LiveList extends React.Component<Props, IState> {
                 }));
 
                 try {
-                    const result = await api.forceRefreshLive(liveId) as { success?: boolean; message?: string };
+                    const result = await api.forceRefreshLive(liveId) as { success?: boolean; message?: string; err_msg?: string };
                     if (result.success) {
                         message.success('强制刷新成功');
                         // 重新加载详细信息（会更新倒计时和状态）
                         component.loadRoomDetail(liveId);
                     } else {
-                        message.error(result.message || '强制刷新失败');
+                        message.error(formatForceRefreshError(result));
                         // 恢复状态
                         component.setState(prevState => ({
                             refreshStatus: {
@@ -1580,7 +1581,7 @@ class LiveList extends React.Component<Props, IState> {
                         }));
                     }
                 } catch (error) {
-                    message.error('强制刷新失败');
+                    message.error(formatForceRefreshError(error));
                     // 恢复状态
                     component.setState(prevState => ({
                         refreshStatus: {

@@ -841,12 +841,19 @@ func (r *recorder) tryRecord(ctx context.Context) {
 
 	// 设置当前录制文件路径
 	r.setCurrentFilePath(fileName)
+	stopRecordingWatch := r.watchRecordingActive(ctx)
 
 	r.getLogger().Debugln("Start ParseLiveStream(" + url.String() + ", " + fileName + ")")
 	err = r.parser.ParseLiveStream(ctx, streamInfo, r.Live, fileName)
 
+	becameRecording := stopRecordingWatch()
 	// 清除当前录制文件路径
 	r.setCurrentFilePath("")
+	// 本次拉流曾实际写入数据、且录制器并未停止时（流中断即将进入重试），
+	// 通知前端从「录制中」切回「录制准备中」；若正在关闭则由 RecorderStop 负责通知。
+	if becameRecording && !r.isStopped() && ctx.Err() == nil && r.ed != nil {
+		r.ed.DispatchEvent(events.NewEvent(RecorderRecordingStateChanged, r.Live))
+	}
 
 	// 停止弹幕录制
 	r.currentFileLock.RLock()
@@ -1669,6 +1676,80 @@ func (r *recorder) Start(ctx context.Context) error {
 
 func (r *recorder) StartTime() time.Time {
 	return r.startTime
+}
+
+// recordingStatePollInterval 轮询输出文件是否已写入首字节的间隔，
+// 用于在 IsRecording() 由 false 变为 true 时及时通知前端从「录制准备中」切换为「录制中」。
+var recordingStatePollInterval = 500 * time.Millisecond
+
+func (r *recorder) isStopped() bool {
+	return atomic.LoadUint32(&r.state) == stopped
+}
+
+// watchRecordingActive 在单次 ParseLiveStream 期间轮询输出文件是否已实际写入数据。
+// 一旦 IsRecording() 首次变为 true，立刻派发 RecorderRecordingStateChanged 事件并退出协程，
+// 对长期录制零持续开销。返回的 stop 函数会确保协程完全退出后再返回，避免与清除文件路径产生竞态。
+func (r *recorder) watchRecordingActive(ctx context.Context) func() bool {
+	watchDone := make(chan struct{})
+	exited := make(chan struct{})
+	var becameRecording atomic.Bool
+
+	checkAndNotify := func() bool {
+		// 若拉流已结束或录制器已停止，不再误发「变为录制中」事件
+		select {
+		case <-watchDone:
+			return true
+		default:
+		}
+		if r.isStopped() || ctx.Err() != nil {
+			return true
+		}
+		if r.IsRecording() {
+			becameRecording.Store(true)
+			if r.ed != nil {
+				r.ed.DispatchEvent(events.NewEvent(RecorderRecordingStateChanged, r.Live))
+			}
+			return true
+		}
+		return false
+	}
+
+	bilisentry.Go(func() {
+		defer close(exited)
+		if checkAndNotify() {
+			return
+		}
+		interval := recordingStatePollInterval
+		if interval <= 0 {
+			interval = 500 * time.Millisecond
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-watchDone:
+				return
+			case <-r.stop:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if checkAndNotify() {
+					return
+				}
+			}
+		}
+	})
+
+	var stopOnce sync.Once
+	return func() bool {
+		stopOnce.Do(func() {
+			close(watchDone)
+		})
+		<-exited
+		return becameRecording.Load()
+	}
 }
 
 // IsRecording 返回当前是否正在实际录制
