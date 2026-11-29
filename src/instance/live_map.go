@@ -105,24 +105,43 @@ func (lm *LiveMap) SetIfAbsent(id types.LiveID, l live.Live) bool {
 	return true
 }
 
-// ReplaceKeyIfCurrent 仅当 oldID 仍指向 expected 时，才原子地删除旧 key 并设置新 key。
-// 用于 InitializingLive 完成初始化后替换 LiveID 的场景，避免已删除房间的迟到回调
-// 把房间重新插回 map。若 newID 已被其他 Live 占用，也会拒绝覆盖。
-func (lm *LiveMap) ReplaceKeyIfCurrent(oldID, newID types.LiveID, expected, replacement live.Live) bool {
+// ReplaceKeyStatus 表示条件替换 LiveMap 键的结果。
+type ReplaceKeyStatus int
+
+const (
+	// ReplaceKeySuccess 条件替换成功。
+	ReplaceKeySuccess ReplaceKeyStatus = iota
+	// ReplaceKeyNotCurrent oldID 不存在或已不再指向 expected（对象已被删除或替换）。
+	ReplaceKeyNotCurrent
+	// ReplaceKeyConflict newID 已被另一个不同的 Live 对象占用（例如别名 URL 解析到同一平台房间）。
+	ReplaceKeyConflict
+)
+
+// ReplaceKeyIfCurrentStatus 仅当 oldID 仍指向 expected 时，才原子地删除旧 key 并设置新 key。
+// 当 newID 已被其他 Live 占用时返回 ReplaceKeyConflict 以及当前占用者，便于调用方妥善处理别名房间冲突。
+func (lm *LiveMap) ReplaceKeyIfCurrentStatus(oldID, newID types.LiveID, expected, replacement live.Live) (ReplaceKeyStatus, live.Live) {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 	current, ok := lm.m[oldID]
 	if !ok || current != expected {
-		return false
+		return ReplaceKeyNotCurrent, nil
 	}
 	if newID != oldID {
-		if _, exists := lm.m[newID]; exists {
-			return false
+		if existing, exists := lm.m[newID]; exists {
+			return ReplaceKeyConflict, existing
 		}
 	}
 	delete(lm.m, oldID)
 	lm.m[newID] = replacement
-	return true
+	return ReplaceKeySuccess, nil
+}
+
+// ReplaceKeyIfCurrent 仅当 oldID 仍指向 expected 时，才原子地删除旧 key 并设置新 key。
+// 用于 InitializingLive 完成初始化后替换 LiveID 的场景，避免已删除房间的迟到回调
+// 把房间重新插回 map。若 newID 已被其他 Live 占用，也会拒绝覆盖。
+func (lm *LiveMap) ReplaceKeyIfCurrent(oldID, newID types.LiveID, expected, replacement live.Live) bool {
+	status, _ := lm.ReplaceKeyIfCurrentStatus(oldID, newID, expected, replacement)
+	return status == ReplaceKeySuccess
 }
 
 // DeleteIfCurrent 仅当 id 仍指向 expected 时才删除，避免删除并发替换后的新对象。
@@ -137,17 +156,23 @@ func (lm *LiveMap) DeleteIfCurrent(id types.LiveID, expected live.Live) bool {
 	return true
 }
 
-// DeleteByRawURL 原子删除所有匹配原始 URL 的 Live，并返回被删除对象供调用方在锁外关闭。
-// 删除房间时 LiveID 可能正从初始化 ID 切换为平台 ID，因此不能只删除调用方最初看到的 key。
-func (lm *LiveMap) DeleteByRawURL(rawURL string) []live.Live {
+// DeleteIfMatches 原子删除所有满足 match 条件的 Live 条目，并返回被删除对象供调用方在锁外释放。
+func (lm *LiveMap) DeleteIfMatches(match func(id types.LiveID, l live.Live) bool) []live.Live {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 	removed := make([]live.Live, 0, 1)
 	for id, current := range lm.m {
-		if current != nil && current.GetRawUrl() == rawURL {
+		if match(id, current) {
 			delete(lm.m, id)
 			removed = append(removed, current)
 		}
 	}
 	return removed
+}
+
+// DeleteByRawURL 原子删除所有匹配原始 URL 的 Live，并返回被删除对象供调用方在锁外关闭。
+func (lm *LiveMap) DeleteByRawURL(rawURL string) []live.Live {
+	return lm.DeleteIfMatches(func(_ types.LiveID, current live.Live) bool {
+		return current != nil && current.GetRawUrl() == rawURL
+	})
 }

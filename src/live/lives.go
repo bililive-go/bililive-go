@@ -16,8 +16,8 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	"github.com/bililive-go/bililive-go/src/pkg/ratelimit"
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/types"
-	"github.com/bluele/gcache"
 )
 
 // SchedulerRefreshCallback 调度器刷新完成的回调函数类型
@@ -57,6 +57,7 @@ func SetPlatformReadinessChecker(checker PlatformReadinessChecker) {
 
 var (
 	m                               = make(map[string]Builder)
+	fallbackBuilders                []FallbackBuilder
 	InitializingLiveBuilderInstance InitializingLiveBuilder
 )
 
@@ -64,13 +65,41 @@ func Register(domain string, b Builder) {
 	m[domain] = b
 }
 
+// RegisterFallback 注册兜底平台构建器。
+// 只有当 URL 的 host 未命中任何已注册平台时，才会按注册顺序依次调用其 Match 方法，
+// 确保既有平台的域名绝不会被兜底构建器劫持。
+func RegisterFallback(b FallbackBuilder) {
+	fallbackBuilders = append(fallbackBuilders, b)
+}
+
 func getBuilder(domain string) (Builder, bool) {
 	builder, ok := m[domain]
 	return builder, ok
 }
 
+func resolveBuilder(u *url.URL) (Builder, bool) {
+	if u == nil {
+		return nil, false
+	}
+	if builder, ok := getBuilder(u.Host); ok {
+		return builder, true
+	}
+	for _, fb := range fallbackBuilders {
+		if fb.Match(u) {
+			return fb, true
+		}
+	}
+	return nil, false
+}
+
 type Builder interface {
 	Build(*url.URL) (Live, error)
+}
+
+// FallbackBuilder 用于按 URL 特征（而非固定域名）兜底匹配的平台构建器（例如自定义 M3U8 直链）。
+type FallbackBuilder interface {
+	Builder
+	Match(*url.URL) bool
 }
 
 type InitializingLiveBuilder interface {
@@ -111,10 +140,11 @@ func (p InitializingFinishedParam) GetLiveId() types.LiveID {
 }
 
 type Options struct {
-	Cookies   *cookiejar.Jar
-	Quality   int
-	AudioOnly bool
-	NickName  string
+	Cookies          *cookiejar.Jar
+	Quality          int
+	AudioOnly        bool
+	NickName         string
+	recordingVersion *byte
 }
 
 func NewOptions(opts ...Option) (*Options, error) {
@@ -122,11 +152,49 @@ func NewOptions(opts ...Option) (*Options, error) {
 	if err != nil {
 		return nil, err
 	}
-	options := &Options{Cookies: cookieJar, Quality: 0}
+	options := &Options{Cookies: cookieJar, Quality: 0, recordingVersion: new(byte)}
 	for _, opt := range opts {
 		opt(options)
 	}
 	return options, nil
+}
+
+func (options *Options) RetainRecordingVersion(previous *Options, roomURL *url.URL) {
+	if previous == nil || previous.recordingVersion == nil || previous.AudioOnly != options.AudioOnly || previous.Quality != options.Quality || previous.Cookies == nil || options.Cookies == nil {
+		options.recordingVersion = new(byte)
+		return
+	}
+	previousCookies := previous.Cookies.Cookies(roomURL)
+	nextCookies := options.Cookies.Cookies(roomURL)
+	if len(previousCookies) != len(nextCookies) {
+		options.recordingVersion = new(byte)
+		return
+	}
+	for index := range previousCookies {
+		if previousCookies[index].Name != nextCookies[index].Name || previousCookies[index].Value != nextCookies[index].Value {
+			options.recordingVersion = new(byte)
+			return
+		}
+	}
+	options.recordingVersion = previous.recordingVersion
+}
+
+func SameRecordingOptions(first, second *Options) bool {
+	if first == second {
+		return true
+	}
+	return first != nil && second != nil && first.recordingVersion != nil && first.recordingVersion == second.recordingVersion
+}
+
+type forcedAuthRefreshKey struct{}
+
+func WithForcedAuthRefresh(ctx context.Context) context.Context {
+	return context.WithValue(ctx, forcedAuthRefreshKey{}, true)
+}
+
+func IsForcedAuthRefresh(ctx context.Context) bool {
+	forced, _ := ctx.Value(forcedAuthRefreshKey{}).(bool)
+	return forced
 }
 
 func MustNewOptions(opts ...Option) *Options {
@@ -230,6 +298,20 @@ type Live interface {
 // 此时不应该发起请求，也不应该按「获取失败」来对待（不是平台或网络的问题）。
 var ErrPlatformToolsNotReady = errors.New("平台依赖的工具尚未就绪")
 
+// DeferredStreamResolver 由"每一路清晰度都要单独申请一次播放凭证"的平台实现（目前只有 Soop）。
+// 每次录制实际只用一路，而面板需要的是完整候选清单（清晰度名、分辨率、码率、选择属性），
+// 并不需要每一路的可播放地址：先只读元信息列出候选，选中之后再只解析被选中的那一路，
+// 取流请求量就不再随清晰度档数成倍增长。
+// 包装类型（WrappedLive、InitializingLive）必须显式转发这两个方法，
+// 否则类型断言走不到平台实现，录制路径会一直退回全量解析。
+type DeferredStreamResolver interface {
+	// ListStreamCandidates 列出当前可录的清晰度候选，只填元信息，Url 一律为空。
+	ListStreamCandidates() ([]*StreamUrlInfo, error)
+	// ResolveStreamCandidate 只解析传入这一路的播放地址并就地写回。
+	// 平台不支持、该档已不在候选中或凭证申请失败时返回错误，调用方应换下一档或回退 GetStreamInfos。
+	ResolveStreamCandidate(candidate *StreamUrlInfo) error
+}
+
 const (
 	// defaultInterval 没有配置轮询间隔时使用的默认值
 	defaultInterval = 30 * time.Second
@@ -280,9 +362,13 @@ type SchedulerStatusProvider interface {
 
 type WrappedLive struct {
 	Live
-	cache gcache.Cache
-	// requestMu 串行化同一直播间的直接刷新与调度刷新，并保护缓存的读改写顺序。
+	cache simplecache.Cache[Live, *Info]
+	// requestMu 只串行化同一直播间的直接刷新与调度刷新。
 	requestMu sync.Mutex
+	// cacheMu 只保护缓存的短时读改写。录制器更新展示用流列表时不能等待 requestMu
+	// 覆盖的平台许可排队和网络请求，否则会延迟真正的录制启动。
+	cacheMu       sync.Mutex
+	cacheDisabled bool
 
 	// 请求调度相关字段
 	mu                  sync.Mutex
@@ -292,15 +378,24 @@ type WrappedLive struct {
 	waitingForTool      bool          // 是否正在等待平台依赖的外部工具就绪
 	schedulerOnce       sync.Once     // 确保调度器只启动一次
 	schedulerStarted    bool          // 调度器是否已启动
+	closeOnce           sync.Once     // 确保 Close 并发幂等，防止重复关闭 schedulerStop panic
 	schedulerStop       chan struct{} // 停止调度器的信号
 	schedulerCtx        context.Context
 	schedulerCancel     context.CancelFunc
+	// handedOffFrom 记录初始化交接前的旧 Live（外层 InitializingLive 包装器），
+	// 供删除房间时按对象血缘精准匹配，避免误删并发重新添加的同 URL 新房间。
+	handedOffFrom Live
 }
 
 // NewWrappedLive 创建一个带有缓存功能的 Live 包装器
 // 外部包可以使用此函数将原始 Live 对象包装为支持缓存的 WrappedLive
 // ctx 用于控制调度器的生命周期，当 ctx 被取消时调度器会停止
-func NewWrappedLive(ctx context.Context, live Live, cache gcache.Cache) Live {
+func NewWrappedLive(ctx context.Context, live Live, cache simplecache.Cache[Live, *Info]) Live {
+	return NewWrappedLiveFrom(ctx, live, cache, nil)
+}
+
+// NewWrappedLiveFrom 创建带有缓存功能的 Live 包装器，并记录其初始化交接来源 previous。
+func NewWrappedLiveFrom(ctx context.Context, live Live, cache simplecache.Cache[Live, *Info], previous Live) Live {
 	schedulerCtx, schedulerCancel := context.WithCancel(ctx)
 	return &WrappedLive{
 		Live:            live,
@@ -308,19 +403,163 @@ func NewWrappedLive(ctx context.Context, live Live, cache gcache.Cache) Live {
 		schedulerStop:   make(chan struct{}),
 		schedulerCtx:    schedulerCtx,
 		schedulerCancel: schedulerCancel,
+		handedOffFrom:   previous,
 	}
 }
 
-// Close 停止请求调度器，释放相关资源
-func (w *WrappedLive) Close() {
-	w.schedulerCancel()
-	// 使用 select 避免重复 close panic
-	select {
-	case <-w.schedulerStop:
-		// 已经关闭
-	default:
-		close(w.schedulerStop)
+// IsHandedOffFrom 判断 candidate 是否是 target 本身，或由 target 初始化交接产生的新 WrappedLive。
+func IsHandedOffFrom(candidate, target Live) bool {
+	if candidate == nil || target == nil {
+		return false
 	}
+	if candidate == target {
+		return true
+	}
+	if wrapped, ok := candidate.(*WrappedLive); ok {
+		return wrapped.handedOffFrom == target
+	}
+	return false
+}
+
+// RoomOptionsControlAudioMode 判断平台的音频模式是否由房间选项控制。
+// 猫耳等纯音频平台的 Info.AudioOnly 由平台自身决定，不能套用房间选项的默认值。
+func RoomOptionsControlAudioMode(platformKey string) bool {
+	return platformKey == "bilibili" || platformKey == "sooplive" || platformKey == configs.PlatformKeyM3U8
+}
+
+func (w *WrappedLive) roomOptionsControlAudioMode() bool {
+	return RoomOptionsControlAudioMode(configs.GetPlatformKeyFromUrl(w.GetRawUrl()))
+}
+
+// CacheEvictor 表示可永久停用后续缓存写入并清理自身共享缓存条目的对象。
+// EvictCache 一经调用不可恢复，仅应在对象生命周期结束（初始化交接完成、删除房间或失败回滚丢弃）时使用。
+type CacheEvictor interface {
+	EvictCache()
+}
+
+// EvictLiveCache 清理指定 Live 的共享缓存条目；若实现了 CacheEvictor，则同时永久禁止其后续写回缓存。
+func EvictLiveCache(cache simplecache.Cache[Live, *Info], l Live) {
+	if l == nil {
+		return
+	}
+	if evictor, ok := l.(CacheEvictor); ok {
+		evictor.EvictCache()
+	}
+	if cache != nil {
+		cache.Remove(l)
+	}
+}
+
+// EvictCache 永久禁用本包装器后续对共享缓存的写入并立即清理已有条目。
+// 该操作不可恢复，仅用于包装器生命周期结束（初始化交接、删除房间或降级丢弃），
+// 防止在途 GetInfo() 返回后把已废弃的旧包装器重新写回无上限缓存。
+func (w *WrappedLive) EvictCache() {
+	w.cacheMu.Lock()
+	w.cacheDisabled = true
+	if w.cache != nil {
+		w.cache.Remove(w)
+	}
+	inner := w.Live
+	w.cacheMu.Unlock()
+
+	if innerEvictor, ok := inner.(CacheEvictor); ok {
+		innerEvictor.EvictCache()
+	}
+}
+
+func (w *WrappedLive) updateCachedInfo(update func(*Info)) {
+	if w.cache == nil {
+		return
+	}
+	w.cacheMu.Lock()
+	defer w.cacheMu.Unlock()
+	if w.cacheDisabled {
+		return
+	}
+
+	info, err := w.cache.Get(w)
+	if err != nil || info == nil {
+		return
+	}
+	updated := *info
+	update(&updated)
+	w.cache.Set(w, &updated)
+}
+
+func (w *WrappedLive) setCachedInfo(info *Info) {
+	if w.cache == nil {
+		return
+	}
+	w.cacheMu.Lock()
+	defer w.cacheMu.Unlock()
+	if w.cacheDisabled {
+		return
+	}
+
+	updated := *info
+	// GetInfo 可能在房间选项更新前已经按旧快照构造结果。选项本身已经原子替换，
+	// 整体提交缓存时再按当前快照校正，保存接口就无需等待覆盖网络请求的 requestMu。
+	if w.roomOptionsControlAudioMode() {
+		if options := w.GetOptions(); options != nil {
+			updated.AudioOnly = options.AudioOnly
+		}
+	}
+	// 平台刷新和初始化注入不负责可用流列表；若录制器在请求期间已经写入了更新的列表，
+	// 整体提交 Info 时必须保留它，避免短时 cacheMu 只解决阻塞却造成字段丢失。
+	if current, err := w.cache.Get(w); err == nil && current != nil &&
+		current.AvailableStreamsUpdatedAt > 0 && current.AvailableStreamsUpdatedAt >= updated.AvailableStreamsUpdatedAt {
+		updated.AvailableStreams = current.AvailableStreams
+		updated.AvailableStreamsUpdatedAt = current.AvailableStreamsUpdatedAt
+	}
+	w.cache.Set(w, &updated)
+}
+
+// UpdateLiveOptionsbyConfig 先原子替换底层选项，再通过短时 cacheMu 修正已有缓存。
+// GetInfo 提交整份缓存时也会按当前选项校正 AudioOnly，因此这里不必等待包含平台排队
+// 和网络请求的 requestMu，HTTP 保存接口不会被慢轮询长时间拖住。
+func (w *WrappedLive) UpdateLiveOptionsbyConfig(ctx context.Context, room *configs.LiveRoom) error {
+	if err := w.Live.UpdateLiveOptionsbyConfig(ctx, room); err != nil {
+		return err
+	}
+
+	// 只有支持由房间选项控制音频模式的平台（如 Bilibili/SOOP/自定义 M3U8）的 Info.AudioOnly
+	// 来自房间选项；猫耳等平台的音频属性由平台自身决定，不能在保存昵称等设置时被房间的默认值覆盖。
+	if !w.roomOptionsControlAudioMode() {
+		return nil
+	}
+	audioOnly := room.AudioOnly
+	if options := w.GetOptions(); options != nil {
+		audioOnly = options.AudioOnly
+	}
+	w.updateCachedInfo(func(info *Info) {
+		// 录制任务可能仍持有旧 Info；复制后替换，确保当前文件不中途切换格式。
+		info.AudioOnly = audioOnly
+	})
+	return nil
+}
+
+// UpdateCachedAvailableStreams 把录制器探测到的可用流合并进最新缓存。
+// 录制器可能仍持有一次录制开始时读取的旧 Info，不能直接把旧对象整体写回；否则会把
+// UpdateLiveOptionsbyConfig 刚更新的 AudioOnly 等字段覆盖掉。这里只使用短时 cacheMu，
+// 不等待 GetInfo 覆盖的平台排队和网络请求。
+func (w *WrappedLive) UpdateCachedAvailableStreams(streams []*AvailableStreamInfo, updatedAt int64) error {
+	w.updateCachedInfo(func(info *Info) {
+		info.AvailableStreams = streams
+		info.AvailableStreamsUpdatedAt = updatedAt
+	})
+	return nil
+}
+
+// Close 停止请求调度器，释放相关资源（并发幂等）
+func (w *WrappedLive) Close() {
+	w.closeOnce.Do(func() {
+		if w.schedulerCancel != nil {
+			w.schedulerCancel()
+		}
+		if w.schedulerStop != nil {
+			close(w.schedulerStop)
+		}
+	})
 }
 
 // GetRoomID 返回底层 Live 已解析的数字房间号（如有）。
@@ -335,17 +574,35 @@ func (w *WrappedLive) GetRoomID() string {
 	return ""
 }
 
+// ListStreamCandidates 转发给底层平台实现。包装层不实现这个方法，录制路径的类型断言
+// 就只能看到本对象，永远拿不到"只解析选中的一路"这条省请求的路径。
+func (w *WrappedLive) ListStreamCandidates() ([]*StreamUrlInfo, error) {
+	resolver, ok := w.Live.(DeferredStreamResolver)
+	if !ok {
+		return nil, ErrNotImplemented
+	}
+	return resolver.ListStreamCandidates()
+}
+
+// ResolveStreamCandidate 转发给底层平台实现。
+func (w *WrappedLive) ResolveStreamCandidate(candidate *StreamUrlInfo) error {
+	resolver, ok := w.Live.(DeferredStreamResolver)
+	if !ok {
+		return ErrNotImplemented
+	}
+	return resolver.ResolveStreamCandidate(candidate)
+}
+
 // GetCachedInfo 只读取最近一次缓存，不触发平台请求。
 func (w *WrappedLive) GetCachedInfo() (*Info, bool) {
 	if w.cache == nil {
 		return nil, false
 	}
-	cached, err := w.cache.Get(w)
+	info, err := w.cache.Get(w)
 	if err != nil {
 		return nil, false
 	}
-	info, ok := cached.(*Info)
-	return info, ok && info != nil
+	return info, info != nil
 }
 
 func (w *WrappedLive) GetInfo() (*Info, error) {
@@ -415,7 +672,7 @@ func (w *WrappedLive) GetInfo() (*Info, error) {
 		if !requestFailed {
 			i.LastError = ""
 		}
-		w.cache.Set(w, i)
+		w.setCachedInfo(i)
 	}
 
 	// 发送调度器刷新完成事件，通知前端更新倒计时
@@ -455,31 +712,21 @@ func (w *WrappedLive) SeedInfo(info *Info) error {
 	w.consecutiveFailures = 0
 	w.mu.Unlock()
 
-	info.LastError = ""
-	if w.cache == nil {
-		return nil
-	}
-	return w.cache.Set(w, info)
+	seeded := *info
+	seeded.Live = w
+	seeded.LastError = ""
+	// setCachedInfo 会按底层 Live 的当前选项校正初始化请求携带的旧音频模式。
+	w.setCachedInfo(&seeded)
+	return nil
 }
 
 // cacheLastError 把最近一次的错误信息记录到缓存的直播间信息上。
 // 通过「读出来 → 复制 → 改副本 → 写回」的方式更新，避免修改其他 goroutine
-// 正在读取的 *Info（gcache 只保证自身的并发安全，不保证值对象的）。
+// 正在读取的 *Info（缓存只保证自身的并发安全，不保证值对象的）。
 func (w *WrappedLive) cacheLastError(err error) {
-	if w.cache == nil {
-		return
-	}
-	cached, cacheErr := w.cache.Get(w)
-	if cacheErr != nil {
-		return
-	}
-	info, ok := cached.(*Info)
-	if !ok || info == nil {
-		return
-	}
-	updated := *info
-	updated.LastError = err.Error()
-	w.cache.Set(w, &updated)
+	w.updateCachedInfo(func(info *Info) {
+		info.LastError = err.Error()
+	})
 }
 
 // dispatchSchedulerRefreshEvent 发送调度器刷新完成事件
@@ -782,41 +1029,51 @@ func (w *WrappedLive) acquirePlatformRequest() (release func(), ok bool) {
 	return func() {}, true
 }
 
-func New(ctx context.Context, room *configs.LiveRoom, cache gcache.Cache) (live Live, err error) {
+// newLiveRetryDelay 控制 New() 首次获取信息失败时的重试间隔（默认 1 秒，供测试覆盖加速）。
+var newLiveRetryDelay = 1 * time.Second
+
+func New(ctx context.Context, room *configs.LiveRoom, cache simplecache.Cache[Live, *Info]) (live Live, err error) {
 	url, err := url.Parse(room.Url)
 	if err != nil {
 		return nil, err
 	}
-	builder, ok := getBuilder(url.Host)
+	builder, ok := resolveBuilder(url)
 	if !ok {
 		return nil, errors.New("not support this url")
 	}
-	live, err = builder.Build(url)
-	if err != nil {
-		return
-	}
-	live.UpdateLiveOptionsbyConfig(ctx, room)
-	live = NewWrappedLive(ctx, live, cache)
-	for i := 0; i < 3; i++ {
-		var info *Info
-		if info, err = live.GetInfo(); err == nil {
-			if info.CustomLiveId != "" {
-				live.SetLiveIdByString(info.CustomLiveId)
-			}
-			return
-		}
-		time.Sleep(1 * time.Second)
-	}
-
-	// when room initializaion is failed
-	live, err = InitializingLiveBuilderInstance.Build(live, url)
+	originalLive, err := builder.Build(url)
 	if err != nil {
 		return nil, err
 	}
-	live.UpdateLiveOptionsbyConfig(ctx, room)
-	live = NewWrappedLive(ctx, live, cache)
+	originalLive.UpdateLiveOptionsbyConfig(ctx, room)
+	wrapped := NewWrappedLive(ctx, originalLive, cache)
+	for i := 0; i < 3; i++ {
+		var info *Info
+		if info, err = wrapped.GetInfo(); err == nil {
+			if info.CustomLiveId != "" {
+				wrapped.SetLiveIdByString(info.CustomLiveId)
+			}
+			return wrapped, nil
+		}
+		if newLiveRetryDelay > 0 {
+			time.Sleep(newLiveRetryDelay)
+		}
+	}
+
+	// 首次初始化失败后丢弃试探用的 WrappedLive 并把未包装的 originalLive 交给 InitializingLive，
+	// 避免形成双层 WrappedLive 包装导致内层条目在恢复后写回缓存且删除外层时永久泄漏，同时释放其调度器 context。
+	EvictLiveCache(cache, wrapped)
+	wrapped.Close()
+
+	// when room initializaion is failed
+	initLive, err := InitializingLiveBuilderInstance.Build(originalLive, url)
+	if err != nil {
+		return nil, err
+	}
+	initLive.UpdateLiveOptionsbyConfig(ctx, room)
+	live = NewWrappedLive(ctx, initLive, cache)
 	live.GetInfo() // dummy call to initialize cache inside wrappedLive
-	return
+	return live, nil
 }
 
 // NewInitializing 创建一个初始化状态的 Live 对象
@@ -824,12 +1081,12 @@ func New(ctx context.Context, room *configs.LiveRoom, cache gcache.Cache) (live 
 // 允许快速创建所有直播间，后续由 Listener 在后台异步获取信息
 // onFinished 回调会在 GetInfo() 成功获取真实信息时被调用
 // 注意：回调中的 initializingLive 参数是外层的 WrappedLive，而不是内部的 InitializingLive
-func NewInitializing(ctx context.Context, room *configs.LiveRoom, cache gcache.Cache, onFinished InitializingFinishedCallback) (Live, error) {
+func NewInitializing(ctx context.Context, room *configs.LiveRoom, cache simplecache.Cache[Live, *Info], onFinished InitializingFinishedCallback) (Live, error) {
 	u, err := url.Parse(room.Url)
 	if err != nil {
 		return nil, err
 	}
-	builder, ok := getBuilder(u.Host)
+	builder, ok := resolveBuilder(u)
 	if !ok {
 		return nil, errors.New("not support this url")
 	}

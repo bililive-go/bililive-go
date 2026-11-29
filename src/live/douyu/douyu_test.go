@@ -4,8 +4,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bililive-go/bililive-go/src/live/internal"
 )
@@ -55,5 +57,140 @@ func TestGetEngineWithCryptoJSReturnsErrorAndCanRetry(t *testing.T) {
 	}
 	if got := requests.Load(); got != 2 {
 		t.Fatalf("成功后应使用缓存，期望 2 次请求，实际 %d 次", got)
+	}
+}
+
+func TestLoadCryptoJSDoesNotHoldLockDuringNetworkIOAndDeduplicates(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var reqCount atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		reqCount.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		http.Error(writer, "all down", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	cryptoJSMu.Lock()
+	previousScript := cryptoJS
+	previousURLs := cryptoJSCDNURLs
+	previousTimeout := cryptoJSRequestTimeout
+	cryptoJS = nil
+	cryptoJSCDNURLs = []string{server.URL}
+	cryptoJSRequestTimeout = 5 * time.Second
+	cryptoJSMu.Unlock()
+	t.Cleanup(func() {
+		cryptoJSMu.Lock()
+		cryptoJS = previousScript
+		cryptoJSCDNURLs = previousURLs
+		cryptoJSRequestTimeout = previousTimeout
+		cryptoJSMu.Unlock()
+	})
+
+	parsedURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("解析测试服务器 URL 失败: %v", err)
+	}
+
+	const workers = 5
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			l := &Live{BaseLive: internal.NewBaseLive(parsedURL)}
+			_, errs[idx] = l.loadCryptoJS()
+		}(i)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待发起 CryptoJS CDN 请求超时")
+	}
+
+	// 网络请求进行期间不应持有 cryptoJSMu，应能立即非阻塞获取写锁。
+	if !cryptoJSMu.TryLock() {
+		close(release)
+		t.Fatal("loadCryptoJS 在网络 I/O 期间仍持有 cryptoJSMu")
+	}
+	cachedLen := len(cryptoJS)
+	cryptoJSMu.Unlock()
+	if cachedLen != 0 {
+		close(release)
+		t.Fatalf("网络请求尚未返回时缓存应仍为空，实际长度 %d", cachedLen)
+	}
+
+	// 留短窗口让所有并发 worker 都进入 singleflight，再释放响应。
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	for i, callErr := range errs {
+		if callErr == nil {
+			t.Fatalf("worker %d 应返回错误", i)
+		}
+	}
+	if got := reqCount.Load(); got != 1 {
+		t.Fatalf("并发下载应由 singleflight 合并为 1 次 CDN 请求，实际 %d 次", got)
+	}
+}
+
+func TestLoadCryptoJSTimeoutFallsBackToNextCDN(t *testing.T) {
+	slowDone := make(chan struct{})
+	slowServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-slowDone:
+		}
+	}))
+	defer func() {
+		close(slowDone)
+		slowServer.Close()
+	}()
+
+	fastServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = writer.Write([]byte(`var CryptoJS = { ok: true };`))
+	}))
+	defer fastServer.Close()
+
+	cryptoJSMu.Lock()
+	previousScript := cryptoJS
+	previousURLs := cryptoJSCDNURLs
+	previousTimeout := cryptoJSRequestTimeout
+	cryptoJS = nil
+	cryptoJSCDNURLs = []string{slowServer.URL, fastServer.URL}
+	cryptoJSRequestTimeout = 150 * time.Millisecond
+	cryptoJSMu.Unlock()
+	t.Cleanup(func() {
+		cryptoJSMu.Lock()
+		cryptoJS = previousScript
+		cryptoJSCDNURLs = previousURLs
+		cryptoJSRequestTimeout = previousTimeout
+		cryptoJSMu.Unlock()
+	})
+
+	parsedURL, err := url.Parse(fastServer.URL)
+	if err != nil {
+		t.Fatalf("解析测试服务器 URL 失败: %v", err)
+	}
+	l := &Live{BaseLive: internal.NewBaseLive(parsedURL)}
+
+	start := time.Now()
+	script, err := l.loadCryptoJS()
+	if err != nil {
+		t.Fatalf("首个 CDN 超时后应自动降级到第二个 CDN，实际错误: %v", err)
+	}
+	if string(script) != `var CryptoJS = { ok: true };` {
+		t.Fatalf("返回脚本内容不符: %q", string(script))
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("超时降级耗时过长: %v", elapsed)
 	}
 }

@@ -85,6 +85,69 @@ func TestBeforeSendHookMarksRecoveredPanicHandled(t *testing.T) {
 	}
 }
 
+func TestBeforeSendHookEdgeCases(t *testing.T) {
+	if got := beforeSendHook(nil, nil); got != nil {
+		t.Fatalf("nil event 应返回 nil，实际 %#v", got)
+	}
+
+	event := &sentrysdk.Event{
+		Breadcrumbs: []*sentrysdk.Breadcrumb{
+			nil,
+			{
+				Message: "cookie=secret_val https://live.bilibili.com/12345",
+				Data: map[string]interface{}{
+					"nested": map[string]interface{}{
+						"access_token": "tok-123",
+						"endpoint":     "https://live.bilibili.com/12345?auth=xyz",
+					},
+				},
+			},
+		},
+		Contexts: map[string]sentrysdk.Context{
+			"room": {
+				"nested": map[string]interface{}{
+					"password": "p1",
+					"room_url": "https://www.douyu.com/12345",
+				},
+				"api_key": "k1",
+			},
+		},
+		Request: &sentrysdk.Request{
+			Cookies: "SESSDATA=secret",
+			Data:    `{"token":"abc123","url":"https://live.douyin.com/999"}`,
+			Headers: map[string]string{
+				"Proxy-Authorization": "Basic secret",
+				"X-Forwarded-For":     "203.0.113.1",
+				"Content-Type":        "application/json",
+			},
+		},
+	}
+
+	result := beforeSendHook(event, nil)
+	nestedBreadcrumb := result.Breadcrumbs[1].Data["nested"].(map[string]interface{})
+	if nestedBreadcrumb["access_token"] != "[REDACTED]" {
+		t.Errorf("嵌套 Breadcrumb 敏感字段未脱敏: %#v", nestedBreadcrumb)
+	}
+	assertDoesNotContainURL(t, nestedBreadcrumb["endpoint"].(string))
+
+	nestedCtx := result.Contexts["room"]["nested"].(map[string]interface{})
+	if nestedCtx["password"] != "[REDACTED]" || result.Contexts["room"]["api_key"] != "[REDACTED]" {
+		t.Errorf("嵌套 Contexts 敏感字段未脱敏: %#v", result.Contexts["room"])
+	}
+	assertDoesNotContainURL(t, nestedCtx["room_url"].(string))
+
+	if result.Request.Cookies != "[REDACTED]" {
+		t.Errorf("Request Cookies 未脱敏: %q", result.Request.Cookies)
+	}
+	assertDoesNotContainURL(t, result.Request.Data)
+	if result.Request.Headers["Proxy-Authorization"] != "[REDACTED]" || result.Request.Headers["X-Forwarded-For"] != "[REDACTED]" {
+		t.Errorf("敏感请求头未脱敏: %#v", result.Request.Headers)
+	}
+	if result.Request.Headers["Content-Type"] != "application/json" {
+		t.Errorf("非敏感请求头被误改: %q", result.Request.Headers["Content-Type"])
+	}
+}
+
 func assertDoesNotContainURL(t *testing.T, value string) {
 	t.Helper()
 	if fullURLPattern.MatchString(value) {

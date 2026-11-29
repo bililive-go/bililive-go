@@ -28,6 +28,15 @@ var sensitiveKeywords = []string{
 	"bot_token", "bottoken", "chat_id", "chatid", "sender_password",
 }
 
+// sensitiveKeywordPatterns 预编译敏感键值对正则，避免每次脱敏重复编译。
+var sensitiveKeywordPatterns = func() []*regexp.Regexp {
+	patterns := make([]*regexp.Regexp, 0, len(sensitiveKeywords))
+	for _, keyword := range sensitiveKeywords {
+		patterns = append(patterns, regexp.MustCompile(`(?i)(`+regexp.QuoteMeta(keyword)+`)\s*[=:]\s*[^\s,}"\]]+`))
+	}
+	return patterns
+}()
+
 // 敏感 URL 参数正则表达式
 var sensitiveURLPattern = regexp.MustCompile(`[?&](token|key|secret|password|auth|access_token|session)[=][^&]*`)
 
@@ -182,6 +191,9 @@ func GoWithContext(ctx context.Context, f func(context.Context)) {
 
 // beforeSendHook 在发送事件前清理敏感数据
 func beforeSendHook(event *sentry.Event, hint *sentry.EventHint) *sentry.Event {
+	if event == nil {
+		return nil
+	}
 	// 主机名和 SDK 自动补充的用户字段会识别具体部署，只保留匿名设备 ID。
 	event.ServerName = ""
 	event.User = sentry.User{ID: event.User.ID}
@@ -221,19 +233,9 @@ func beforeSendHook(event *sentry.Event, hint *sentry.EventHint) *sentry.Event {
 		breadcrumb.Data = sanitizeMap(breadcrumb.Data)
 	}
 
-	// 清理 Contexts 数据
+	// 清理 Contexts 数据（复用 sanitizeMap 支持嵌套结构脱敏）
 	for key, ctxData := range event.Contexts {
-		sanitizedCtx := make(map[string]interface{})
-		for k, v := range ctxData {
-			if isSensitiveKey(k) {
-				sanitizedCtx[k] = "[REDACTED]"
-			} else if strVal, ok := v.(string); ok {
-				sanitizedCtx[k] = sanitizeString(strVal)
-			} else {
-				sanitizedCtx[k] = v
-			}
-		}
-		event.Contexts[key] = sanitizedCtx
+		event.Contexts[key] = sanitizeMap(ctxData)
 	}
 
 	// 清理 Tags 中可能的敏感数据
@@ -275,9 +277,8 @@ func sanitizeString(s string) string {
 	result = sensitiveURLPattern.ReplaceAllString(result, "$1=[REDACTED]")
 
 	// 清理可能的敏感键值对
-	for _, keyword := range sensitiveKeywords {
+	for _, pattern := range sensitiveKeywordPatterns {
 		// 匹配 keyword=value 或 keyword: value 格式
-		pattern := regexp.MustCompile(`(?i)(` + regexp.QuoteMeta(keyword) + `)\s*[=:]\s*[^\s,}"\]]+`)
 		result = pattern.ReplaceAllString(result, "$1=[REDACTED]")
 	}
 

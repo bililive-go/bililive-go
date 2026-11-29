@@ -2,6 +2,7 @@ package douyu
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,7 +14,9 @@ import (
 	"time"
 
 	"github.com/hr3lxphr6j/requests"
+	"golang.org/x/sync/singleflight"
 
+	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/live/internal"
 	"github.com/bililive-go/bililive-go/src/pkg/utils"
@@ -50,8 +53,11 @@ func (b *builder) Build(url *url.URL) (live.Live, error) {
 }
 
 var (
-	cryptoJS   []byte
-	cryptoJSMu sync.Mutex
+	cryptoJS          []byte
+	cryptoJSMu        sync.RWMutex
+	cryptoJSLoadGroup singleflight.Group
+	// cryptoJSRequestTimeout 单个 CryptoJS CDN 请求的超时上限，避免挂死连接拖慢降级切换。
+	cryptoJSRequestTimeout = 10 * time.Second
 	// cryptoJSCDNURLs 为可替换变量，便于测试全部 CDN 不可用与后续重试。
 	cryptoJSCDNURLs = []string{
 		"https://cdnjs.cloudflare.com/ajax/libs/crypto-js/3.1.9-1/crypto-js.min.js",
@@ -114,40 +120,71 @@ func render(tmpl *template.Template, data any) (string, error) {
 }
 
 func (l *Live) loadCryptoJS() ([]byte, error) {
-	cryptoJSMu.Lock()
-	defer cryptoJSMu.Unlock()
+	// 快路径：仅短暂持读锁读取内存缓存，绝不持锁跨网络 I/O。
+	cryptoJSMu.RLock()
 	if len(cryptoJS) > 0 {
-		return cryptoJS, nil
+		script := cryptoJS
+		cryptoJSMu.RUnlock()
+		return script, nil
 	}
+	cryptoJSMu.RUnlock()
 
-	var lastErr error
-	for _, cdnURL := range cryptoJSCDNURLs {
-		resp, err := l.RequestSession.Get(cdnURL)
-		if err != nil {
-			lastErr = err
-			continue
+	// 使用 singleflight 合并并发的 CDN 下载，避免多个斗鱼房间同时回退或串行排队阻塞。
+	v, err, _ := cryptoJSLoadGroup.Do("cryptojs", func() (any, error) {
+		cryptoJSMu.RLock()
+		if len(cryptoJS) > 0 {
+			script := cryptoJS
+			cryptoJSMu.RUnlock()
+			return script, nil
 		}
-		if resp.StatusCode != http.StatusOK {
-			_ = resp.Body.Close()
-			lastErr = fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
-			continue
+		cdnURLs := append([]string(nil), cryptoJSCDNURLs...)
+		timeout := cryptoJSRequestTimeout
+		cryptoJSMu.RUnlock()
+
+		var reqOpts []requests.RequestOption
+		if timeout > 0 {
+			reqOpts = append(reqOpts, requests.Timeout(timeout))
 		}
-		body, err := resp.Bytes()
-		if err != nil {
-			lastErr = err
-			continue
+		session := l.RequestSession
+		if session == nil {
+			session = requests.DefaultSession
 		}
-		if len(body) == 0 {
-			lastErr = errors.New("empty response body")
-			continue
+
+		var lastErr error
+		for _, cdnURL := range cdnURLs {
+			resp, reqErr := session.Get(cdnURL, reqOpts...)
+			if reqErr != nil {
+				lastErr = reqErr
+				continue
+			}
+			if resp.StatusCode != http.StatusOK {
+				_ = resp.Body.Close()
+				lastErr = fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+				continue
+			}
+			body, readErr := resp.Bytes()
+			if readErr != nil {
+				lastErr = readErr
+				continue
+			}
+			if len(body) == 0 {
+				lastErr = errors.New("empty response body")
+				continue
+			}
+			cryptoJSMu.Lock()
+			cryptoJS = body
+			cryptoJSMu.Unlock()
+			return body, nil
 		}
-		cryptoJS = body
-		return cryptoJS, nil
+		if lastErr != nil {
+			return nil, fmt.Errorf("failed to load CryptoJS from all configured CDNs: %w", lastErr)
+		}
+		return nil, errors.New("failed to load CryptoJS: no CDN configured")
+	})
+	if err != nil {
+		return nil, err
 	}
-	if lastErr != nil {
-		return nil, fmt.Errorf("failed to load CryptoJS from all configured CDNs: %w", lastErr)
-	}
-	return nil, errors.New("failed to load CryptoJS: no CDN configured")
+	return v.([]byte), nil
 }
 
 func (l *Live) getEngineWithCryptoJS() (*otto.Otto, error) {
@@ -165,6 +202,10 @@ func (l *Live) getEngineWithCryptoJS() (*otto.Otto, error) {
 type Live struct {
 	internal.BaseLive
 	roomID string
+	// did 在 Live 生命周期内固定，避免每次签名都换新设备号触发风控；
+	// 读取自签名路径、重置自配置热更新，故需加锁。
+	didMu sync.Mutex
+	did   string
 }
 
 // GetRoomID 返回已解析的数字房间号（由 fetchRoomID 解析）。
@@ -173,12 +214,145 @@ func (l *Live) GetRoomID() string {
 	return l.roomID
 }
 
+// loginCookieUsable 报告当前这份斗鱼登录 cookie 是否还值得作为"登录态"发出去。
+// 自动续期一旦已不可能把这份 cookie 救回来（见 LoginCookieKnownExpired），就主动停用，
+// 让取流请求回到"从未登录过"那条行为已验证的路径上，而不是继续赌服务端会忽略非法登录字段。
+func loginCookieUsable() bool {
+	cfg := configs.GetCurrentConfig()
+	if cfg == nil {
+		return true
+	}
+	return !LoginCookieKnownExpired(cfg.DouyuAuth.LTP0, cfg.DouyuAuth.LastRenewSuccessAt, time.Now())
+}
+
+// getCookieString 从 Options cookie jar 中读取斗鱼域名的 cookie 字符串（"k1=v1; k2=v2"）。
+// 未配置 cookie、或这份登录态已确凿失效时返回空串，调用方据此决定是否附加 Cookie 头。
+func (l *Live) getCookieString() string {
+	options := l.GetOptions()
+	if options == nil || options.Cookies == nil || !loginCookieUsable() {
+		return ""
+	}
+	cookies := options.Cookies.Cookies(l.Url)
+	parts := make([]string, 0, len(cookies))
+	for _, c := range cookies {
+		parts = append(parts, c.Name+"="+c.Value)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// deviceIDCookieKeys 是斗鱼侧设备标识字段，按优先级排列（cookiejar 返回顺序不稳定，不能"取先命中的"）。
+// 这张表同时供续期写回侧判定设备号该丢还是该补种（见 ApplyDeviceIDPolicy）：
+// "取来签名"与"续期时取舍"必须共用同一处定义，否则加一个字段就要漏改一处。
+var deviceIDCookieKeys = []string{"dy_did", "acf_did", "acf_devid"}
+
+// isDeviceIDCookieKey 报告字段名是否为设备标识字段。
+func isDeviceIDCookieKey(name string) bool {
+	for _, k := range deviceIDCookieKeys {
+		if k == name {
+			return true
+		}
+	}
+	return false
+}
+
+// HasStoredDeviceID 报告这份 cookie 串里是否已有非空的设备标识字段。
+func HasStoredDeviceID(cookie string) bool {
+	fields := configs.ParseCookieFields(cookie)
+	for _, k := range deviceIDCookieKeys {
+		if fields[k] != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// ApplyDeviceIDPolicy 决定一次续期换到的字段里，设备号该丢掉还是该落盘（唯一决策点，返回副本）。
+//   - 现有登录 cookie 里已经有设备号：挡掉换票链这次签发的新值。设备号在扫码那次就定下并长期沿用，
+//     跟着续期轮换等于每 3 天换一台"新设备"，是签名侧最要避免的风控诱因。
+//   - 现有 cookie 里一个设备号都没有（手改配置删掉了整行、或那次扫码未下发）：把新值补种进去。
+//     否则签名侧只能自行生成随机 did，而续期热应用会作废该缓存，实测表现为每次续期换一个设备号——
+//     带着登录 cookie 却每次换设备，比"设备号来自续期"更可疑。补种一次之后即落入上一条分支，自动稳定。
+func ApplyDeviceIDPolicy(storedCookie string, fields map[string]string) map[string]string {
+	hasStored := HasStoredDeviceID(storedCookie)
+	out := make(map[string]string, len(fields))
+	for k, v := range fields {
+		if hasStored && isDeviceIDCookieKey(k) {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// getDID 返回固定的设备号：优先复用用户 cookie 中的斗鱼设备号
+// （扫码链是纯 HTTP、不执行页面 JS，拿不到浏览器用的 dy_did，实际下发的设备号是 acf_devid；
+// 浏览器自己登录时则通常有 dy_did），使签名 did
+// 与登录 cookie 保持一致、更接近浏览器行为；否则生成一次并在该 Live 生命周期内复用。
+// 注意：设备号与"登录态是否还可用"无关（斗鱼侧设备号本身不过期），所以即使登录 cookie 已被
+// 停用（getCookieString 返回空），这里仍延用它——换成一个随机 did 反而更像一台新设备。
+func (l *Live) getDID() string {
+	l.didMu.Lock()
+	defer l.didMu.Unlock()
+	if l.did != "" {
+		return l.did
+	}
+	options := l.GetOptions()
+	if options != nil && options.Cookies != nil {
+		found := make(map[string]string, len(deviceIDCookieKeys))
+		for _, c := range options.Cookies.Cookies(l.Url) {
+			if c.Value != "" {
+				found[c.Name] = c.Value
+			}
+		}
+		for _, name := range deviceIDCookieKeys {
+			if v := found[name]; v != "" {
+				l.did = v
+				return l.did
+			}
+		}
+	}
+	l.did = strings.ReplaceAll(uuid.Must(uuid.NewV4()).String(), "-", "")
+	return l.did
+}
+
+// UpdateLiveOptionsbyConfig 热更新房间选项（重新扫码、自动续期换了 cookie）后作废已缓存的设备号。
+// did 优先复用登录 cookie 里的斗鱼设备号，若一直沿用首次的值，换号之后签名里的 did
+// 仍是上一份登录态的设备号，与新 cookie 不匹配（表现为偶发签名被拒、退回匿名录制）。
+func (l *Live) UpdateLiveOptionsbyConfig(ctx context.Context, room *configs.LiveRoom) error {
+	previousOptions := l.GetOptions()
+	if err := l.BaseLive.UpdateLiveOptionsbyConfig(ctx, room); err != nil {
+		return err
+	}
+	if live.SameRecordingOptions(previousOptions, l.GetOptions()) && !live.IsForcedAuthRefresh(ctx) {
+		return nil
+	}
+	l.didMu.Lock()
+	defer l.didMu.Unlock()
+	l.did = ""
+	return nil
+}
+
+// cookieRequestOption 返回带 Cookie 头的请求选项；无 cookie 时返回 nil，调用方需过滤。
+func (l *Live) cookieRequestOption() requests.RequestOption {
+	if ck := l.getCookieString(); ck != "" {
+		return requests.Header("Cookie", ck)
+	}
+	return nil
+}
+
+func (l *Live) requestOpts(opts ...requests.RequestOption) []requests.RequestOption {
+	if opt := l.cookieRequestOption(); opt != nil {
+		opts = append(opts, opt)
+	}
+	return opts
+}
+
 func (l *Live) fetchRoomID() error {
 	if l.roomID != "" {
 		return nil
 	}
 	var body []byte
-	resp, err := l.RequestSession.Get(l.Url.String(), live.CommonUserAgent)
+	resp, err := l.RequestSession.Get(l.Url.String(), l.requestOpts(live.CommonUserAgent)...)
 	if err != nil {
 		return errors.New("request failed. error: " + err.Error())
 	}
@@ -232,7 +406,7 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 		}
 
 	}
-	resp, err := l.RequestSession.Get(fmt.Sprintf("%s/%s", liveInfoUrl, l.roomID), live.CommonUserAgent)
+	resp, err := l.RequestSession.Get(fmt.Sprintf("%s/%s", liveInfoUrl, l.roomID), l.requestOpts(live.CommonUserAgent)...)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +429,7 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 }
 
 func (l *Live) getSignParams() (map[string]string, error) {
-	resp, err := l.RequestSession.Get(liveEncUrl, live.CommonUserAgent, requests.Query("rids", l.roomID))
+	resp, err := l.RequestSession.Get(liveEncUrl, l.requestOpts(live.CommonUserAgent, requests.Query("rids", l.roomID))...)
 	if err != nil {
 		return nil, err
 	}
@@ -312,7 +486,7 @@ func (l *Live) getSignParams() (map[string]string, error) {
 	if _, err := engine.Eval(jsDebug); err != nil {
 		return nil, err
 	}
-	did := strings.ReplaceAll(uuid.Must(uuid.NewV4()).String(), "-", "")
+	did := l.getDID()
 	ts := time.Now()
 	res, err := engine.Call("ub98484234", nil, l.roomID, did, ts.Unix())
 	if err != nil {
@@ -338,7 +512,7 @@ func (l *Live) getSignParams() (map[string]string, error) {
 	return values, nil
 }
 
-func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
+func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 	if err := l.fetchRoomID(); err != nil {
 		return nil, err
 	}
@@ -348,10 +522,12 @@ func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
 	}
 	resp, err := l.RequestSession.Post(
 		fmt.Sprintf("%s/%s", liveAPIUrl, l.roomID),
-		requests.Form(params),
-		requests.Header("origin", "https://www.douyu.com"),
-		requests.Referer(l.GetRawUrl()),
-		live.CommonUserAgent,
+		l.requestOpts(
+			requests.Form(params),
+			requests.Header("origin", "https://www.douyu.com"),
+			requests.Referer(l.GetRawUrl()),
+			live.CommonUserAgent,
+		)...,
 	)
 	if err != nil {
 		return nil, err
@@ -365,14 +541,57 @@ func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
 		return nil, err
 	}
 	if errorInt := gjson.GetBytes(body, "error").Int(); errorInt != 0 {
-		return nil, fmt.Errorf("GetStreamUrls() failed, error: %d", errorInt)
+		return nil, fmt.Errorf("GetStreamInfos() failed, error: %d", errorInt)
 	}
-	return utils.GenUrls(
+	us, err := utils.GenUrls(
 		fmt.Sprintf("%s/%s",
 			gjson.GetBytes(body, "data.rtmp_url").String(),
 			gjson.GetBytes(body, "data.rtmp_live").String(),
 		),
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	// 下载直播流时同样携带 Cookie/Referer：带登录态 cookie 时斗鱼 CDN 不再
+	// 按约 5 分钟周期性切断匿名流，从而避免一次直播被切成大量碎片分段。
+	headers := map[string]string{
+		"Referer": l.GetRawUrl(),
+	}
+	if ck := l.getCookieString(); ck != "" {
+		headers["Cookie"] = ck
+	}
+
+	for _, u := range us {
+		format := "flv"
+		if strings.Contains(u.Path, "m3u8") {
+			format = "hls"
+		}
+		infos = append(infos, &live.StreamUrlInfo{
+			Url:                  u,
+			Name:                 "原画",
+			Quality:              "原画",
+			Format:               format,
+			HeadersForDownloader: headers,
+			AttributesForStreamSelect: map[string]string{
+				"画质": "原画",
+			},
+		})
+	}
+	return infos, nil
+}
+
+// Deprecated: 使用 GetStreamInfos 代替
+func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
+	infos, err := l.GetStreamInfos()
+	if err != nil {
+		return nil, err
+	}
+	us = make([]*url.URL, 0, len(infos))
+	for _, info := range infos {
+		us = append(us, info.Url)
+	}
+	return us, nil
 }
 
 func (l *Live) GetPlatformCNName() string {

@@ -151,6 +151,53 @@ func TestLiveMap_ReplaceKeyIfCurrent(t *testing.T) {
 	}
 }
 
+func TestLiveMap_ReplaceKeyIfCurrentStatus(t *testing.T) {
+	var lm LiveMap
+	ctrl := gomock.NewController(t)
+	current := livemock.NewMockLive(ctrl)
+	unexpected := livemock.NewMockLive(ctrl)
+	replacement := livemock.NewMockLive(ctrl)
+	occupied := livemock.NewMockLive(ctrl)
+
+	lm.Set("old", current)
+	lm.Set("new", occupied)
+
+	status, existing := lm.ReplaceKeyIfCurrentStatus("old", "new", unexpected, replacement)
+	if status != ReplaceKeyNotCurrent || existing != nil {
+		t.Fatalf("expected 不匹配应返回 ReplaceKeyNotCurrent，实际 (%v, %v)", status, existing)
+	}
+
+	status, existing = lm.ReplaceKeyIfCurrentStatus("old", "new", current, replacement)
+	if status != ReplaceKeyConflict || existing != occupied {
+		t.Fatalf("newID 已占用应返回 ReplaceKeyConflict 与占用对象，实际 (%v, %v)", status, existing)
+	}
+
+	lm.Delete("new")
+	status, existing = lm.ReplaceKeyIfCurrentStatus("old", "new", current, replacement)
+	if status != ReplaceKeySuccess || existing != nil {
+		t.Fatalf("满足条件时应返回 ReplaceKeySuccess，实际 (%v, %v)", status, existing)
+	}
+}
+
+func TestLiveMap_DeleteIfMatches(t *testing.T) {
+	var lm LiveMap
+	ctrl := gomock.NewController(t)
+	target := livemock.NewMockLive(ctrl)
+	other := livemock.NewMockLive(ctrl)
+	lm.Set("a", target)
+	lm.Set("b", other)
+
+	removed := lm.DeleteIfMatches(func(_ types.LiveID, candidate live.Live) bool {
+		return candidate == target
+	})
+	if len(removed) != 1 || removed[0] != target {
+		t.Fatalf("应仅删除匹配对象，实际 %#v", removed)
+	}
+	if lm.Has("a") || !lm.Has("b") {
+		t.Fatal("DeleteIfMatches 删除了错误的条目")
+	}
+}
+
 func TestLiveMap_DeleteByRawURL(t *testing.T) {
 	var lm LiveMap
 	ctrl := gomock.NewController(t)
