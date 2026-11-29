@@ -134,7 +134,92 @@ var (
 		cmd.Stderr = utils.NewDebugControlledWriter(os.Stderr)
 		return cmd.Run()
 	}
+
+	// closeAndWaitTimeout 是 CloseAndWait 等待 run() 退出的兜底超时。
+	// 正常情况下 parser.Stop() 会快速终止录制（FFmpeg 最长 3s 后强杀），
+	// 该兜底上限用于防止异常挂死的底层进程永久锁死关闭屏障、同房间重启与优雅更新。
+	closeAndWaitTimeout = 30 * time.Second
+
+	customCmdInFlightMu    sync.Mutex
+	customCmdInFlightPaths = make(map[string]int)
 )
+
+func normalizePostProcessPath(path string) string {
+	cleaned := filepath.Clean(path)
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = filepath.Clean(abs)
+	}
+	if runtime.GOOS == "windows" {
+		cleaned = strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+// acquireCustomCmdPath 在关闭屏障解除前登记正在由后台 custom_commandline 处理的文件路径，
+// 返回幂等的释放函数。
+func acquireCustomCmdPath(path string) func() {
+	key := normalizePostProcessPath(path)
+	customCmdInFlightMu.Lock()
+	customCmdInFlightPaths[key]++
+	customCmdInFlightMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			customCmdInFlightMu.Lock()
+			if customCmdInFlightPaths[key] <= 1 {
+				delete(customCmdInFlightPaths, key)
+			} else {
+				customCmdInFlightPaths[key]--
+			}
+			customCmdInFlightMu.Unlock()
+		})
+	}
+}
+
+// resolveAvailableOutputFileName 检查目标输出路径是否正被异步 custom_commandline 占用。
+// 若未被占用则原样返回；若正被后台后处理占用，则为新一轮录制分配带数字后缀的独占路径，
+// 防止新 parser 覆盖旧文件或旧命令执行 DeleteFlvAfterConvert 时误删新录制文件。
+func resolveAvailableOutputFileName(fileName string) string {
+	customCmdInFlightMu.Lock()
+	defer customCmdInFlightMu.Unlock()
+
+	key := normalizePostProcessPath(fileName)
+	if customCmdInFlightPaths[key] == 0 {
+		return fileName
+	}
+
+	ext := filepath.Ext(fileName)
+	base := strings.TrimSuffix(fileName, ext)
+	for i := 1; ; i++ {
+		candidate := fmt.Sprintf("%s_%d%s", base, i, ext)
+		candKey := normalizePostProcessPath(candidate)
+		if customCmdInFlightPaths[candKey] > 0 {
+			continue
+		}
+		if _, err := os.Stat(candidate); err == nil {
+			continue
+		}
+		return candidate
+	}
+}
+
+func cloneLiveInfoForPostProcess(info *live.Info) *live.Info {
+	if info == nil {
+		return nil
+	}
+	cloned := *info
+	if len(info.AvailableStreams) > 0 {
+		cloned.AvailableStreams = make([]*live.AvailableStreamInfo, len(info.AvailableStreams))
+		for i, s := range info.AvailableStreams {
+			if s != nil {
+				sCopy := *s
+				cloned.AvailableStreams[i] = &sCopy
+			}
+		}
+	}
+	return &cloned
+}
 
 // videoExtensions 用于匹配弹幕文件对应的视频文件
 var videoExtensions = []string{".flv", ".mkv", ".ts", ".mp4"}
@@ -620,6 +705,9 @@ func (r *recorder) tryRecordWithPostProcessContext(ctx, postProcessCtx context.C
 		fileName = replaceFileExt(fileName, ".aac")
 	}
 
+	// 若同一输出路径正被旧轮次的异步 custom_commandline 处理，自动分配独占路径避免读写/删除冲突。
+	fileName = resolveAvailableOutputFileName(fileName)
+
 	if err = mkdir(outputPath); err != nil {
 		r.getLogger().WithError(err).Errorf("failed to create output path[%s]", outputPath)
 		return
@@ -909,12 +997,18 @@ func (r *recorder) tryRecordWithPostProcessContext(ctx, postProcessCtx context.C
 		}
 
 		// custom_commandline 为用户自定义外部命令，耗时无边界且可能永不退出；
-		// 放到应用级 context 控制的后台协程执行，避免阻塞 CloseAndWait / CloseForRestart
-		// 以及同房间的重启或重新监控。
-		infoSnapshot := *info
+		// 先在同步阶段登记文件路径占用（确保早于关闭屏障解除，新一轮录制会自动分配独占路径），
+		// 再放到应用级 context 控制的后台协程执行，避免阻塞 CloseAndWait / CloseForRestart。
+		infoSnapshot := cloneLiveInfoForPostProcess(info)
 		deleteFlv := resolvedConfig.OnRecordFinished.DeleteFlvAfterConvert
-		bilisentry.GoWithContext(postProcessCtx, func(cmdCtx context.Context) {
-			r.runCustomCommandline(cmdCtx, customTmpl, cmdStr, fileName, &infoSnapshot, deleteFlv)
+		releasePath := acquireCustomCmdPath(fileName)
+		cmdBaseCtx := postProcessCtx
+		if inst := instance.GetInstance(postProcessCtx); inst != nil && inst.Ctx != nil {
+			cmdBaseCtx = inst.Ctx
+		}
+		bilisentry.GoWithContext(cmdBaseCtx, func(cmdCtx context.Context) {
+			defer releasePath()
+			r.runCustomCommandline(cmdCtx, customTmpl, cmdStr, fileName, infoSnapshot, deleteFlv)
 		})
 	} else {
 		// 使用新的 Pipeline 系统处理后处理任务
@@ -1047,7 +1141,7 @@ func (r *recorder) runCustomCommandline(
 	bash := ""
 	var args []string
 	switch runtime.GOOS {
-	case "linux":
+	case "linux", "darwin":
 		bash = "sh"
 		args = []string{"-c"}
 	case "windows":
@@ -1723,10 +1817,34 @@ func (r *recorder) IsRecording() bool {
 }
 
 func (r *recorder) Close() {
-	if !atomic.CompareAndSwapUint32(&r.state, running, stopped) {
-		return
+	for {
+		state := atomic.LoadUint32(&r.state)
+		if state == stopped {
+			return
+		}
+		if state == begin {
+			// 尚未启动过 run()，直接标记 stopped 并关闭 stop/done，
+			// 避免后续 Start() 再启动或 CloseAndWait() 无限等待。
+			if atomic.CompareAndSwapUint32(&r.state, begin, stopped) {
+				if r.stop != nil {
+					close(r.stop)
+				}
+				if r.done != nil {
+					close(r.done)
+				}
+				return
+			}
+			continue
+		}
+		// pending 与 running 状态均允许平滑切换到 stopped，
+		// 避免 Close() 落在 Start() 的 pending 窗口时被忽略。
+		if atomic.CompareAndSwapUint32(&r.state, state, stopped) {
+			break
+		}
 	}
-	close(r.stop)
+	if r.stop != nil {
+		close(r.stop)
+	}
 	if p := r.getParser(); p != nil {
 		if err := p.Stop(); err != nil {
 			r.getLogger().WithError(err).Warn("failed to end recorder")
@@ -1745,7 +1863,21 @@ func (r *recorder) Close() {
 
 func (r *recorder) CloseAndWait() {
 	r.Close()
-	<-r.done
+	if r.done == nil {
+		return
+	}
+	timeout := closeAndWaitTimeout
+	if timeout <= 0 {
+		<-r.done
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-r.done:
+	case <-timer.C:
+		r.getLogger().Warnf("等待录制器退出超时（%s），继续解除关闭屏障以避免阻塞", timeout)
+	}
 }
 
 func (r *recorder) CloseForRestart() []notify.RecordingFileDetail {

@@ -116,10 +116,29 @@ func (l *listener) CloseSync() {
 }
 
 func (l *listener) close(syncEvent bool) {
-	if !atomic.CompareAndSwapUint32(&l.state, running, stopped) {
-		return
+	for {
+		state := atomic.LoadUint32(&l.state)
+		if state == stopped {
+			return
+		}
+		if state == begin {
+			if atomic.CompareAndSwapUint32(&l.state, begin, stopped) {
+				if l.runCancel != nil {
+					l.runCancel()
+				}
+				close(l.stop)
+				return
+			}
+			continue
+		}
+		// pending 与 running 均可平滑切到 stopped，避免 Close/CloseSync 落在 Start() 的 pending 窗口被忽略。
+		if atomic.CompareAndSwapUint32(&l.state, state, stopped) {
+			break
+		}
 	}
-	l.runCancel() // 先取消等待并标记停止，禁止并发请求结果继续发布事件
+	if l.runCancel != nil {
+		l.runCancel() // 先取消等待并标记停止，禁止并发请求结果继续发布事件
+	}
 	close(l.stop)
 	event := events.NewEventWithSource(ListenStop, l.Live, l)
 	if syncEvent {

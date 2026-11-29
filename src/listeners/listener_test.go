@@ -168,6 +168,21 @@ func TestListenerCloseSyncWaitsForStopHandlers(t *testing.T) {
 	assert.True(t, l.isStopped())
 }
 
+func TestListenerCloseSyncWorksInPendingState(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ed := evtmock.NewMockDispatcher(ctrl)
+	ctx := context.WithValue(context.Background(), instance.Key, &instance.Instance{EventDispatcher: ed})
+	live := livemock.NewMockLive(ctrl)
+	l := NewListener(ctx, live).(*listener)
+	atomic.StoreUint32(&l.state, pending)
+	ed.EXPECT().DispatchEventSync(events.NewEventWithSource(ListenStop, live, l))
+
+	l.CloseSync()
+	assert.True(t, l.isStopped())
+}
+
 func TestRoomNameSplitUsesRoomOverride(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	cfg := configs.NewConfig()
