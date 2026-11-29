@@ -82,16 +82,15 @@ func (s *State) Save(path string) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
+			_ = tmpFile.Close()
 			_ = os.Remove(tmpPath)
 		}
 	}()
 
 	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
 		return err
 	}
 	if err := tmpFile.Sync(); err != nil {
-		_ = tmpFile.Close()
 		return err
 	}
 	if err := tmpFile.Close(); err != nil {
@@ -177,7 +176,7 @@ func Check(appDataPath, currentVersion, currentExePath string) (*CheckResult, er
 					currentVersion, state.ActiveVersion)
 			} else {
 				// 当前版本比记录的活动版本更高，接管主导权并更新状态文件
-				fmt.Fprintf(os.Stderr, "[Launcher.Check] 当前版本(%q) > 活动版本(%q)，接管主导权\n",
+				fmt.Fprintf(os.Stderr, "[Launcher.Check] 当前版本(%q) > 活动版本(%q)，接管主导权并清除旧备份\n",
 					currentVersion, state.ActiveVersion)
 				nextState := *state
 				nextState.ActiveVersion = strings.TrimSpace(currentVersion)
