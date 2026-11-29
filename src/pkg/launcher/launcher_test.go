@@ -755,4 +755,68 @@ func TestCheck_ExplicitRollbackDoesNotTakeOver(t *testing.T) {
 			t.Fatalf("旧版目标丢失降级时不应覆盖原状态: got=%+v", persisted)
 		}
 	})
+
+	t.Run("通过符号链接运行的主动回滚也能正确识别为同一文件", func(t *testing.T) {
+		appDataDir := t.TempDir()
+		oldBin := filepath.Join(appDataDir, "versions", "v0.7.0", "bgo")
+		realCurrentExe := filepath.Join(t.TempDir(), "bgo-v0.8.0-real")
+		symlinkExe := filepath.Join(t.TempDir(), "bgo-link")
+		writeTestBinary(t, oldBin)
+		writeTestBinary(t, realCurrentExe)
+		if err := os.Symlink(realCurrentExe, symlinkExe); err != nil {
+			t.Skipf("当前环境不支持创建符号链接，跳过测试: %v", err)
+		}
+
+		writeLauncherState(t, appDataDir, &State{
+			ActiveVersion:    "v0.7.0",
+			ActiveBinaryPath: oldBin,
+			BackupVersion:    "v0.8.0",
+			BackupBinaryPath: realCurrentExe,
+			StartupTimeout:   120,
+			MaxRetries:       3,
+		})
+
+		res, err := Check(appDataDir, "v0.8.0", symlinkExe)
+		if err != nil {
+			t.Fatalf("符号链接主动回滚不应返回错误: %v", err)
+		}
+		if !res.ShouldBeLauncher {
+			t.Fatalf("符号链接指向同一回滚备份文件时应进入 launcher 模式")
+		}
+	})
+
+	t.Run("备份路径指向另一已删除文件时同版本号新入口应正常接管", func(t *testing.T) {
+		appDataDir := t.TempDir()
+		oldBin := filepath.Join(appDataDir, "versions", "v0.7.0", "bgo")
+		deletedBackupBin := filepath.Join(t.TempDir(), "deleted-v0.8.0")
+		currentExe := filepath.Join(t.TempDir(), "new-install-v0.8.0")
+		writeTestBinary(t, oldBin)
+		writeTestBinary(t, currentExe)
+
+		statePath := writeLauncherState(t, appDataDir, &State{
+			ActiveVersion:    "v0.7.0",
+			ActiveBinaryPath: oldBin,
+			BackupVersion:    "v0.8.0",
+			BackupBinaryPath: deletedBackupBin,
+			StartupTimeout:   120,
+			MaxRetries:       3,
+		})
+
+		res, err := Check(appDataDir, "v0.8.0", currentExe)
+		if err != nil {
+			t.Fatalf("新路径高版本接管不应返回错误: %v", err)
+		}
+		if res.ShouldBeLauncher {
+			t.Fatalf("备份文件已删除且与当前可执行路径不同时应正常接管")
+		}
+
+		persisted, err := LoadState(statePath)
+		if err != nil {
+			t.Fatalf("加载持久化状态失败: %v", err)
+		}
+		if persisted.ActiveVersion != "v0.8.0" || persisted.ActiveBinaryPath != currentExe ||
+			persisted.BackupVersion != "" || persisted.BackupBinaryPath != "" {
+			t.Fatalf("接管后状态不正确: got=%+v", persisted)
+		}
+	})
 }

@@ -90,14 +90,14 @@ func (s *State) Save(path string) error {
 	if _, err := tmpFile.Write(data); err != nil {
 		return err
 	}
+	if err := tmpFile.Chmod(0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "[Launcher.State.Save] 警告：设置状态文件权限失败（忽略）: %v\n", err)
+	}
 	if err := tmpFile.Sync(); err != nil {
 		return err
 	}
 	if err := tmpFile.Close(); err != nil {
 		return err
-	}
-	if err := os.Chmod(tmpPath, 0644); err != nil {
-		fmt.Fprintf(os.Stderr, "[Launcher.State.Save] 警告：设置状态文件权限失败（忽略）: %v\n", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		return err
@@ -269,8 +269,15 @@ func isExplicitRollback(appDataPath, currentExePath string, currVer *semver.Vers
 	return sameFile(currentExePath, backupPath)
 }
 
-// sameFile 检查两个路径是否指向同一个文件
+// sameFile 检查两个路径是否指向同一个文件。
+// 优先使用 os.SameFile 以正确处理符号链接及大小写不敏感文件系统，
+// 任一路径无法 Stat 时回退到绝对路径比较。
 func sameFile(path1, path2 string) bool {
+	if info1, err1 := os.Stat(path1); err1 == nil {
+		if info2, err2 := os.Stat(path2); err2 == nil {
+			return os.SameFile(info1, info2)
+		}
+	}
 	abs1, err1 := filepath.Abs(path1)
 	abs2, err2 := filepath.Abs(path2)
 	if err1 != nil || err2 != nil {
