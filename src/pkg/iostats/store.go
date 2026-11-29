@@ -370,6 +370,7 @@ func (s *SQLiteStore) queryGlobalIOStats(ctx context.Context, query IOStatsQuery
 
 	// 全局查询中，仅单一全局序列（COALESCE(live_id, '') = ''，如 network_download / disk_system_io）保留 total_bytes；
 	// 跨直播间聚合类型各自维护独立会话的累计计数器，直接 SUM 会导致不同流叠加且在停播时骤降，因此置 0。
+	// 注：跨直播间速度求和按相同 timestamp 分组，依赖 Collector 同一采集批次写入统一时间戳。
 	rawQuery := strings.Builder{}
 	rawQuery.WriteString(`SELECT timestamp, stat_type, '' AS live_id, '' AS platform, speed,
 		CASE WHEN COALESCE(live_id, '') = '' THEN total_bytes ELSE 0 END AS total_bytes
@@ -428,7 +429,7 @@ func (s *SQLiteStore) queryIOStatsFromRaw(ctx context.Context, rawQuery string, 
 				SELECT bucket_timestamp AS timestamp, stat_type, live_id, platform, total_bytes,
 					ROW_NUMBER() OVER (
 						PARTITION BY bucket_timestamp, stat_type, live_id, platform
-						ORDER BY timestamp DESC
+						ORDER BY bucketed.timestamp DESC
 					) AS row_num
 				FROM bucketed
 			)
