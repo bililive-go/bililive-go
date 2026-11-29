@@ -442,6 +442,57 @@ func TestRecorderCloseAndWaitTimesOutWhenRunStuck(t *testing.T) {
 	}
 }
 
+func TestRecorderCloseForRestartWaitsPastCloseAndWaitTimeout(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	liveMock := livemock.NewMockLive(ctrl)
+	ed := eventsmock.NewMockDispatcher(ctrl)
+	liveMock.EXPECT().GetLogger().Return(livelogger.New(0, nil)).AnyTimes()
+	ed.EXPECT().DispatchEvent(events.NewEvent(RecorderStop, liveMock))
+
+	backupTimeout := closeAndWaitTimeout
+	closeAndWaitTimeout = 15 * time.Millisecond
+	t.Cleanup(func() { closeAndWaitTimeout = backupTimeout })
+
+	r := &recorder{
+		Live:       liveMock,
+		ed:         ed,
+		state:      running,
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
+		parserLock: new(sync.RWMutex),
+		pipelineState: &pipelineSharedState{
+			sourceNames: make(map[string]bool),
+		},
+	}
+
+	resultCh := make(chan []notify.RecordingFileDetail, 1)
+	go func() {
+		resultCh <- r.CloseForRestart()
+	}()
+
+	<-r.stop
+	// 超过 closeAndWaitTimeout 后，只要 r.done 尚未关闭，CloseForRestart 仍不能提前返回。
+	select {
+	case <-resultCh:
+		t.Fatal("r.done 未关闭前 CloseForRestart 不应受 CloseAndWait 超时影响而提前返回")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// 模拟旧 run() 较晚完成最后一个文件累积后退出。
+	r.recordedFilesMu.Lock()
+	r.recordedFiles = append(r.recordedFiles, notify.RecordingFileDetail{Name: "late-segment.flv", Size: 1024})
+	r.recordedFilesMu.Unlock()
+	close(r.done)
+
+	select {
+	case files := <-resultCh:
+		require.Len(t, files, 1)
+		assert.Equal(t, "late-segment.flv", files[0].Name)
+	case <-time.After(time.Second):
+		t.Fatal("r.done 关闭后 CloseForRestart 未及时返回")
+	}
+}
+
 type parserInstalledAfterClose struct {
 	stopped bool
 }

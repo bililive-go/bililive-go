@@ -1887,7 +1887,12 @@ func (r *recorder) CloseForRestart() []notify.RecordingFileDetail {
 	r.pipelineState.mu.Lock()
 	r.pipelineState.suppressSummary = true
 	r.pipelineState.mu.Unlock()
-	r.CloseAndWait() // 等待 run() 完全退出，确保最后一个文件已累积
+	// CloseForRestart 在新 recorder 已接管且锁已释放后收尾，不占用 closing 屏障；
+	// 必须等待 run() 真正退出（<-r.done），避免受 CloseAndWait 兜底超时影响而漏转最后一个录制文件。
+	r.Close()
+	if r.done != nil {
+		<-r.done
+	}
 	r.recordedFilesMu.Lock()
 	defer r.recordedFilesMu.Unlock()
 	r.getLogger().Infof("分段重启：携带 %d 个累积文件传递给新 recorder", len(r.recordedFiles))
