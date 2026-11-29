@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -116,6 +119,182 @@ func TestGetSoopLiveAuthConfigDoesNotExposeSavedPassword(t *testing.T) {
 	assert.Equal(t, true, data["has_saved_credentials"])
 	_, exists := data["password"]
 	assert.False(t, exists)
+}
+
+func waitForPinChangeSSE(t *testing.T, ch <-chan SSEMessage) SSEMessage {
+	t.Helper()
+	select {
+	case msg := <-ch:
+		return msg
+	case <-time.After(time.Second):
+		t.Fatal("等待 pin_change SSE 广播超时")
+		return SSEMessage{}
+	}
+}
+
+func TestUpdateRoomConfigByIDUpdatesPinnedState(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
+
+	cfg := configs.NewConfig()
+	cfg.File = ""
+	cfg.LiveRooms = []configs.LiveRoom{{
+		Url:    "https://example.com/room",
+		LiveId: types.LiveID("test-room"),
+	}}
+	cfg.RefreshLiveRoomIndexCache()
+	configs.SetCurrentConfig(cfg)
+
+	sseCh := make(chan SSEMessage, 4)
+	GetSSEHub().AddClient(sseCh)
+	t.Cleanup(func() { GetSSEHub().RemoveClient(sseCh) })
+
+	request := httptest.NewRequest(
+		"PATCH",
+		"/api/config/rooms/id/test-room",
+		bytes.NewBufferString(`{"pinned":true}`),
+	)
+	inst := &instance.Instance{Ctx: context.Background()}
+	request = request.WithContext(context.WithValue(request.Context(), instance.Key, inst))
+	request = mux.SetURLVars(request, map[string]string{"id": "test-room"})
+	recorder := httptest.NewRecorder()
+
+	updateRoomConfigById(recorder, request)
+
+	assert.Equal(t, 200, recorder.Code)
+	room, err := configs.GetCurrentConfig().GetLiveRoomByUrl("https://example.com/room")
+	assert.NoError(t, err)
+	assert.True(t, room.Pinned)
+
+	msg := waitForPinChangeSSE(t, sseCh)
+	assert.Equal(t, SSEEventListChange, msg.Type)
+	assert.Equal(t, "test-room", msg.RoomID)
+	payload, ok := msg.Data.(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "pin_change", payload["change_type"])
+	inner, ok := payload["data"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "test-room", inner["live_id"])
+	assert.Equal(t, true, inner["pinned"])
+}
+
+func TestUpdateRoomConfigByIDSupportsCustomLiveIDWithoutConfigLiveID(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
+
+	const roomURL = "https://www.douyu.com/123456"
+	const customLiveID types.LiveID = "custom-douyu-live-id"
+
+	cfg := configs.NewConfig()
+	cfg.File = ""
+	// 模拟新建/初始化交接期间配置中尚未回填 CustomLiveId 的场景
+	cfg.LiveRooms = []configs.LiveRoom{{
+		Url: roomURL,
+	}}
+	cfg.RefreshLiveRoomIndexCache()
+	configs.SetCurrentConfig(cfg)
+
+	ctrl := gomock.NewController(t)
+	liveObj := livemock.NewMockLive(ctrl)
+	liveObj.EXPECT().GetLiveId().Return(customLiveID).AnyTimes()
+	liveObj.EXPECT().GetRawUrl().Return(roomURL).AnyTimes()
+	liveObj.EXPECT().UpdateLiveOptionsbyConfig(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+	inst := &instance.Instance{Ctx: context.Background()}
+	inst.Lives.Set(customLiveID, liveObj)
+
+	sseCh := make(chan SSEMessage, 4)
+	GetSSEHub().AddClient(sseCh)
+	t.Cleanup(func() { GetSSEHub().RemoveClient(sseCh) })
+
+	request := httptest.NewRequest(
+		"PATCH",
+		"/api/config/rooms/id/"+string(customLiveID),
+		bytes.NewBufferString(`{"pinned":true}`),
+	)
+	request = request.WithContext(context.WithValue(request.Context(), instance.Key, inst))
+	request = mux.SetURLVars(request, map[string]string{"id": string(customLiveID)})
+	recorder := httptest.NewRecorder()
+
+	updateRoomConfigById(recorder, request)
+
+	require.Equal(t, 200, recorder.Code, recorder.Body.String())
+	room, err := configs.GetCurrentConfig().GetLiveRoomByUrl(roomURL)
+	require.NoError(t, err)
+	assert.True(t, room.Pinned)
+
+	msg := waitForPinChangeSSE(t, sseCh)
+	assert.Equal(t, SSEEventListChange, msg.Type)
+	assert.Equal(t, string(customLiveID), msg.RoomID)
+	payload, ok := msg.Data.(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "pin_change", payload["change_type"])
+	inner, ok := payload["data"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, string(customLiveID), inner["live_id"])
+	assert.Equal(t, true, inner["pinned"])
+}
+
+func TestUpdateRoomConfigByURLUpdatesPinnedAndBroadcastsSSE(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
+
+	const roomURL = "https://www.douyu.com/999999"
+	const customLiveID types.LiveID = "custom-url-room-id"
+
+	cfg := configs.NewConfig()
+	cfg.File = ""
+	cfg.LiveRooms = []configs.LiveRoom{{
+		Url: roomURL,
+	}}
+	cfg.RefreshLiveRoomIndexCache()
+	configs.SetCurrentConfig(cfg)
+
+	ctrl := gomock.NewController(t)
+	liveObj := livemock.NewMockLive(ctrl)
+	liveObj.EXPECT().GetLiveId().Return(customLiveID).AnyTimes()
+	liveObj.EXPECT().GetRawUrl().Return(roomURL).AnyTimes()
+	liveObj.EXPECT().UpdateLiveOptionsbyConfig(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+	inst := &instance.Instance{Ctx: context.Background()}
+	inst.Lives.Set(customLiveID, liveObj)
+
+	sseCh := make(chan SSEMessage, 4)
+	GetSSEHub().AddClient(sseCh)
+	t.Cleanup(func() { GetSSEHub().RemoveClient(sseCh) })
+
+	for _, pinned := range []bool{true, false} {
+		body := `{"pinned":false}`
+		if pinned {
+			body = `{"pinned":true}`
+		}
+		request := httptest.NewRequest(
+			"PATCH",
+			"/api/config/rooms/"+url.QueryEscape(roomURL),
+			bytes.NewBufferString(body),
+		)
+		request = request.WithContext(context.WithValue(request.Context(), instance.Key, inst))
+		request = mux.SetURLVars(request, map[string]string{"url": url.QueryEscape(roomURL)})
+		recorder := httptest.NewRecorder()
+
+		updateRoomConfig(recorder, request)
+
+		require.Equal(t, 200, recorder.Code, recorder.Body.String())
+		room, err := configs.GetCurrentConfig().GetLiveRoomByUrl(roomURL)
+		require.NoError(t, err)
+		assert.Equal(t, pinned, room.Pinned)
+
+		msg := waitForPinChangeSSE(t, sseCh)
+		assert.Equal(t, SSEEventListChange, msg.Type)
+		assert.Equal(t, string(customLiveID), msg.RoomID)
+		payload, ok := msg.Data.(map[string]interface{})
+		require.True(t, ok)
+		assert.Equal(t, "pin_change", payload["change_type"])
+		inner, ok := payload["data"].(map[string]interface{})
+		require.True(t, ok)
+		assert.Equal(t, string(customLiveID), inner["live_id"])
+		assert.Equal(t, pinned, inner["pinned"])
+	}
 }
 
 func TestGetPlatformStatsReportsDisabledRateLimit(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/ratelimit"
 	"github.com/bililive-go/bililive-go/src/types"
 	"github.com/stretchr/testify/assert"
+	"gopkg.in/yaml.v3"
 )
 
 func TestNewConfig(t *testing.T) {
@@ -184,6 +185,32 @@ live_rooms:
 	assert.Equal(t, "./", resolved.OutPutPath)
 }
 
+func TestLiveRoomPinnedConfigCompatibility(t *testing.T) {
+	configYAML := `
+rpc:
+  enable: true
+  bind: :8080
+interval: 30
+out_put_path: ./
+live_rooms:
+- url: https://live.bilibili.com/100
+  is_listening: true
+  pinned: true
+- url: https://live.bilibili.com/200
+  is_listening: true
+`
+
+	cfg, err := NewConfigWithBytes([]byte(configYAML))
+	assert.NoError(t, err)
+	assert.True(t, cfg.LiveRooms[0].Pinned)
+	assert.False(t, cfg.LiveRooms[1].Pinned)
+
+	encoded, err := yaml.Marshal(cfg.LiveRooms)
+	assert.NoError(t, err)
+	assert.Contains(t, string(encoded), "pinned: true")
+	assert.NotContains(t, string(encoded), "pinned: false")
+}
+
 func TestGetPlatformKeyFromUrl(t *testing.T) {
 	tests := []struct {
 		url      string
@@ -300,6 +327,16 @@ func TestNewConfigPostProcessDedupesNormalizedRooms(t *testing.T) {
 	newConfigPostProcess(cfg)
 	assert.Len(t, cfg.LiveRooms, 1)
 	assert.True(t, cfg.LiveRooms[0].NotifyOnly)
+
+	// pinned 任一为真时保留置顶状态，避免去重合并丢失置顶
+	cfg = &Config{LiveRooms: []LiveRoom{
+		{Url: "https://m.douyu.com/456", IsListening: true},
+		{Url: "https://www.douyu.com/456", IsListening: true, Pinned: true},
+	}}
+	newConfigPostProcess(cfg)
+	assert.Len(t, cfg.LiveRooms, 1)
+	assert.Equal(t, "https://www.douyu.com/456", cfg.LiveRooms[0].Url)
+	assert.True(t, cfg.LiveRooms[0].Pinned)
 }
 
 func TestHierarchicalConfigFromExistingConfig(t *testing.T) {

@@ -124,9 +124,11 @@ func parseInfo(ctx context.Context, l live.Live) *live.Info {
 
 	// 设置 NotifyOnly 状态
 	info.NotifyOnly = false
+	info.Pinned = false
 	if cfg := configs.GetCurrentConfig(); cfg != nil {
 		if room, err := cfg.GetLiveRoomByUrl(l.GetRawUrl()); err == nil {
 			info.NotifyOnly = room.NotifyOnly
+			info.Pinned = room.Pinned
 		}
 	}
 
@@ -2415,12 +2417,25 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 	inst := instance.GetInstance(r.Context())
 
 	_, err = configs.UpdateWithRetry(func(c *configs.Config) error {
-		// 查找直播间（先按 LiveId，回退按 URL 计算的 hash）
+		// 查找直播间（先按 LiveId，再通过运行态 inst.Lives 按 ID 反查 URL，最后回退按 URL 计算的 hash）
 		roomIdx := -1
 		for i, room := range c.LiveRooms {
 			if string(room.LiveId) == liveId {
 				roomIdx = i
 				break
+			}
+		}
+		// 对使用 CustomLiveId 的平台（如斗鱼/YY/花椒），或配置中的 LiveId 尚未回填/刚完成初始化交接时，
+		// 通过运行态 inst.Lives 反查 RawUrl 以精准匹配配置项。
+		if roomIdx == -1 && inst != nil {
+			if liveObj, ok := inst.Lives.Get(types.LiveID(liveId)); ok && liveObj != nil {
+				rawURL := liveObj.GetRawUrl()
+				for i, room := range c.LiveRooms {
+					if room.Url == rawURL {
+						roomIdx = i
+						break
+					}
+				}
 			}
 		}
 		// LiveId 可能未初始化（yaml:"-"），回退按 URL 计算 hash 匹配
@@ -2452,6 +2467,9 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 		}
 		if isListening, ok := updates["is_listening"].(bool); ok {
 			room.IsListening = isListening
+		}
+		if pinned, ok := updates["pinned"].(bool); ok {
+			room.Pinned = pinned
 		}
 		if quality, ok := updates["quality"].(float64); ok {
 			room.Quality = int(quality)
@@ -2529,6 +2547,14 @@ func updateRoomConfigById(writer http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+
+	if pinned, ok := updates["pinned"].(bool); ok {
+		broadcastLiveID := resolveRoomLiveID(inst, &updatedRoom, originalURL, types.LiveID(liveId))
+		GetSSEHub().BroadcastListChange(broadcastLiveID, "pin_change", map[string]interface{}{
+			"live_id": string(broadcastLiveID),
+			"pinned":  pinned,
+		})
 	}
 
 	writeJSON(writer, commonResp{
@@ -2866,6 +2892,35 @@ func findRoomLive(inst *instance.Instance, room *configs.LiveRoom, originalURL s
 	return liveObj
 }
 
+func resolveRoomLiveID(inst *instance.Instance, room *configs.LiveRoom, originalURL string, fallback types.LiveID) types.LiveID {
+	if inst != nil && room != nil {
+		if liveObj := findRoomLive(inst, room, originalURL); liveObj != nil {
+			if id := liveObj.GetLiveId(); id != "" {
+				return id
+			}
+		}
+	}
+	if room != nil && room.LiveId != "" {
+		return room.LiveId
+	}
+	if fallback != "" {
+		return fallback
+	}
+	candidateURLs := []string{originalURL}
+	if room != nil && room.Url != "" {
+		candidateURLs = []string{room.Url, originalURL}
+	}
+	for _, candidateURL := range candidateURLs {
+		if candidateURL == "" {
+			continue
+		}
+		if parsedURL, err := url.Parse(candidateURL); err == nil {
+			return types.LiveID(utils.GetMd5String([]byte(parsedURL.Host + parsedURL.Path)))
+		}
+	}
+	return ""
+}
+
 // applyRoomLiveOptions 在配置提交成功后同步现有 Live，录制参数由下一次录制采用。
 func applyRoomLiveOptions(ctx context.Context, room *configs.LiveRoom, originalURL string) error {
 	unlock := lockRoomLiveOptions(room, originalURL)
@@ -2948,6 +3003,9 @@ func updateRoomConfig(writer http.ResponseWriter, r *http.Request) {
 		if audioOnly, ok := updates["audio_only"].(bool); ok {
 			room.AudioOnly = audioOnly
 		}
+		if pinned, ok := updates["pinned"].(bool); ok {
+			room.Pinned = pinned
+		}
 		if notifyOnly, ok := updates["notify_only"].(bool); ok {
 			room.NotifyOnly = notifyOnly
 		}
@@ -2990,6 +3048,15 @@ func updateRoomConfig(writer http.ResponseWriter, r *http.Request) {
 			ErrMsg: "直播间配置已保存，但应用运行时选项失败: " + err.Error(),
 		})
 		return
+	}
+
+	if pinned, ok := updates["pinned"].(bool); ok {
+		inst := instance.GetInstance(r.Context())
+		broadcastLiveID := resolveRoomLiveID(inst, &updatedRoom, decodedUrl, "")
+		GetSSEHub().BroadcastListChange(broadcastLiveID, "pin_change", map[string]interface{}{
+			"live_id": string(broadcastLiveID),
+			"pinned":  pinned,
+		})
 	}
 
 	writeJSON(writer, commonResp{

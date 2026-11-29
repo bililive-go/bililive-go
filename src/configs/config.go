@@ -1070,6 +1070,7 @@ type LiveRoom struct {
 	Url         string       `yaml:"url" json:"url"`
 	IsListening bool         `yaml:"is_listening" json:"is_listening"`
 	LiveId      types.LiveID `yaml:"-" json:"live_id,omitempty"`
+	Pinned      bool         `yaml:"pinned,omitempty" json:"pinned,omitempty"`
 	Quality     int          `yaml:"quality,omitempty" json:"quality,omitempty"`
 	AudioOnly   bool         `yaml:"audio_only,omitempty" json:"audio_only,omitempty"`
 	NickName    string       `yaml:"nick_name,omitempty" json:"nick_name,omitempty"`
@@ -1291,6 +1292,7 @@ func mergeDuplicatedRoom(keep *LiveRoom, dropped LiveRoom) (adopted, conflicted 
 		keep.NotifyOnly = false
 	}
 	// 值类型字段：零值即"这条写法没设置"
+	mergeRoomValue("pinned", &keep.Pinned, dropped.Pinned, &adopted, &conflicted)
 	mergeRoomValue("quality", &keep.Quality, dropped.Quality, &adopted, &conflicted)
 	mergeRoomValue("audio_only", &keep.AudioOnly, dropped.AudioOnly, &adopted, &conflicted)
 	mergeRoomValue("nick_name", &keep.NickName, dropped.NickName, &adopted, &conflicted)
