@@ -155,17 +155,21 @@ func TestTryRecordStopsBeforeCreatingInvalidOutputPath(t *testing.T) {
 	}
 }
 
-func TestTryRecordValidationMatchesEffectiveParserAndFixFlv(t *testing.T) {
+func TestTryRecordValidationMatchesEffectiveParserAndPostProcessing(t *testing.T) {
 	tests := []struct {
 		name              string
 		downloaderType    configs.DownloaderType
 		bililiveAvailable bool
 		fixFlvAtFirst     bool
+		convertToMp4      bool
+		burnSubtitles     bool
+		saveCover         bool
+		danmakuEnable     bool
 		customCommandline string
 		streamURL         string
 		streamFormat      string
 		audioOnly         bool
-		wantSuffix        string
+		wantSuffixes      []string
 	}{
 		{
 			name:              "录播姬生效且启用默认FLV修复时校验分段与修复双重后缀",
@@ -173,7 +177,7 @@ func TestTryRecordValidationMatchesEffectiveParserAndFixFlv(t *testing.T) {
 			bililiveAvailable: true,
 			fixFlvAtFirst:     true,
 			streamURL:         "https://example.com/stream.flv",
-			wantSuffix:        "recording_PART000.fix_p001.flv",
+			wantSuffixes:      []string{"recording_PART000.flv", "recording_PART000.fix_p001.flv"},
 		},
 		{
 			name:              "配置录播姬但工具不可用回退FFmpeg时不追加PART000但保留修复后缀",
@@ -181,15 +185,16 @@ func TestTryRecordValidationMatchesEffectiveParserAndFixFlv(t *testing.T) {
 			bililiveAvailable: false,
 			fixFlvAtFirst:     true,
 			streamURL:         "https://example.com/stream.flv",
-			wantSuffix:        "recording.fix_p001.flv",
+			wantSuffixes:      []string{"recording.flv", "recording.fix_p001.flv"},
 		},
 		{
-			name:              "配置录播姬但遇到HLS流回退FFmpeg时不追加PART000也不追加修复后缀",
+			name:              "配置录播姬但遇到HLS流回退FFmpeg且启用ConvertToMp4时校验MP4转换临时文件",
 			downloaderType:    configs.DownloaderBililiveRecorder,
 			bililiveAvailable: true,
 			fixFlvAtFirst:     true,
+			convertToMp4:      true,
 			streamURL:         "https://example.com/live.m3u8",
-			wantSuffix:        "recording.ts",
+			wantSuffixes:      []string{"recording.ts", ".converting_recording.mp4"},
 		},
 		{
 			name:              "FFmpeg下载FLV且禁用FixFlvAtFirst时仅校验原始路径",
@@ -197,16 +202,17 @@ func TestTryRecordValidationMatchesEffectiveParserAndFixFlv(t *testing.T) {
 			bililiveAvailable: false,
 			fixFlvAtFirst:     false,
 			streamURL:         "https://example.com/stream.flv",
-			wantSuffix:        "recording.flv",
+			wantSuffixes:      []string{"recording.flv"},
 		},
 		{
-			name:              "配置自定义后处理命令时不走Pipeline修复不追加fix_p001",
+			name:              "配置自定义后处理命令时不走Pipeline修复或转码",
 			downloaderType:    configs.DownloaderFFmpeg,
 			bililiveAvailable: false,
 			fixFlvAtFirst:     true,
+			convertToMp4:      true,
 			customCommandline: "echo {{ .FileName }}",
 			streamURL:         "https://example.com/stream.flv",
-			wantSuffix:        "recording.flv",
+			wantSuffixes:      []string{"recording.flv"},
 		},
 	}
 
@@ -221,14 +227,21 @@ func TestTryRecordValidationMatchesEffectiveParserAndFixFlv(t *testing.T) {
 			cfg.OutputTmpl = `recording.flv`
 			cfg.Feature.DownloaderType = tt.downloaderType
 			cfg.OnRecordFinished.FixFlvAtFirst = tt.fixFlvAtFirst
+			cfg.OnRecordFinished.ConvertToMp4 = tt.convertToMp4
+			cfg.OnRecordFinished.BurnSubtitles = tt.burnSubtitles
+			cfg.OnRecordFinished.SaveCover = tt.saveCover
 			cfg.OnRecordFinished.CustomCommandline = tt.customCommandline
+			cfg.DanmakuEnable = tt.danmakuEnable
 			configs.SetCurrentConfig(cfg)
 
-			validatedPath := ""
+			var validatedPaths []string
 			mkdirCalled := false
 			validateOutputFilePath = func(path string) error {
-				validatedPath = path
-				return errors.New("模拟路径校验拦截")
+				validatedPaths = append(validatedPaths, path)
+				if len(validatedPaths) == len(tt.wantSuffixes) {
+					return errors.New("模拟最后候选路径校验拦截")
+				}
+				return nil
 			}
 			mkdir = func(string) error {
 				mkdirCalled = true
@@ -265,77 +278,109 @@ func TestTryRecordValidationMatchesEffectiveParserAndFixFlv(t *testing.T) {
 			if mkdirCalled {
 				t.Fatal("路径校验失败后不应创建输出目录")
 			}
-			if !strings.HasSuffix(validatedPath, tt.wantSuffix) {
-				t.Fatalf("待校验路径期望以后缀 %q 结尾，实际为 %q", tt.wantSuffix, validatedPath)
+			if len(validatedPaths) != len(tt.wantSuffixes) {
+				t.Fatalf("校验候选路径数量期望 %d（%v），实际为 %d（%v）", len(tt.wantSuffixes), tt.wantSuffixes, len(validatedPaths), validatedPaths)
+			}
+			for i, wantSuffix := range tt.wantSuffixes {
+				if !strings.HasSuffix(validatedPaths[i], wantSuffix) {
+					t.Fatalf("第 %d 条待校验路径期望以后缀 %q 结尾，实际为 %q", i, wantSuffix, validatedPaths[i])
+				}
 			}
 		})
 	}
 }
 
-func TestCandidateOutputFilePathForValidation(t *testing.T) {
+func TestCandidateOutputFilePathsForValidation(t *testing.T) {
 	tests := []struct {
 		name             string
 		fileName         string
 		effectiveParser  string
 		onRecordFinished configs.OnRecordFinished
-		want             string
+		danmakuEnable    bool
+		want             []string
 	}{
 		{
 			name:             "FFmpeg 默认开启 FixFlvAtFirst 预留 fix_p001 后缀",
-			fileName:         "recording.flv",
+			fileName:         "/out/recording.flv",
 			effectiveParser:  ffmpeg.Name,
 			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true},
-			want:             "recording.fix_p001.flv",
+			want:             []string{"/out/recording.flv", "/out/recording.fix_p001.flv"},
 		},
 		{
 			name:             "Native 关闭 FixFlvAtFirst 保持原始路径",
-			fileName:         "recording.flv",
+			fileName:         "/out/recording.flv",
 			effectiveParser:  flv.Name,
 			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: false},
-			want:             "recording.flv",
+			want:             []string{"/out/recording.flv"},
 		},
 		{
 			name:             "录播姬开启 FixFlvAtFirst 同时预留 PART000 与 fix_p001",
-			fileName:         "recording.flv",
+			fileName:         "/out/recording.flv",
 			effectiveParser:  bililive_recorder.Name,
 			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true},
-			want:             "recording_PART000.fix_p001.flv",
+			want:             []string{"/out/recording_PART000.flv", "/out/recording_PART000.fix_p001.flv"},
 		},
 		{
 			name:             "录播姬关闭 FixFlvAtFirst 仅预留 PART000",
-			fileName:         "recording.flv",
+			fileName:         "/out/recording.flv",
 			effectiveParser:  bililive_recorder.Name,
 			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: false},
-			want:             "recording_PART000.flv",
+			want:             []string{"/out/recording_PART000.flv"},
 		},
 		{
-			name:             "FFmpeg 处理 TS 不预留 fix_p001",
-			fileName:         "recording.ts",
+			name:             "HLS 启用 ConvertToMp4 校验 .converting_ 临时路径",
+			fileName:         "/out/recording.ts",
 			effectiveParser:  ffmpeg.Name,
-			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true},
-			want:             "recording.ts",
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true, ConvertToMp4: true},
+			want:             []string{"/out/recording.ts", "/out/.converting_recording.mp4"},
 		},
 		{
-			name:             "FFmpeg 处理 AAC 不预留 fix_p001",
-			fileName:         "recording.aac",
+			name:             "FLV 同时启用 FixFlvAtFirst 与 ConvertToMp4 覆盖修复与多段转码临时路径",
+			fileName:         "/out/recording.flv",
 			effectiveParser:  ffmpeg.Name,
-			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true},
-			want:             "recording.aac",
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true, ConvertToMp4: true},
+			want:             []string{"/out/recording.flv", "/out/recording.fix_p001.flv", "/out/.converting_recording001.mp4"},
 		},
 		{
-			name:             "配置自定义命令行时不预留 fix_p001",
-			fileName:         "recording.flv",
+			name:             "HLS 启用弹幕、转码、烧录与封面提取覆盖全部内置产物",
+			fileName:         "/out/recording.ts",
 			effectiveParser:  ffmpeg.Name,
-			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true, CustomCommandline: "echo ok"},
-			want:             "recording.flv",
+			onRecordFinished: configs.OnRecordFinished{ConvertToMp4: true, BurnSubtitles: true, SaveCover: true},
+			danmakuEnable:    true,
+			want: []string{
+				"/out/recording.ts",
+				"/out/recording.ass",
+				"/out/.converting_recording.mp4",
+				"/out/.burning_recording.mkv",
+				"/out/recording.jpg",
+			},
+		},
+		{
+			name:             "MKV 输入启用字幕烧录覆盖 .burning_*.burned.mkv",
+			fileName:         "/out/recording.mkv",
+			effectiveParser:  ffmpeg.Name,
+			onRecordFinished: configs.OnRecordFinished{BurnSubtitles: true},
+			want:             []string{"/out/recording.mkv", "/out/.burning_recording.burned.mkv"},
+		},
+		{
+			name:             "配置自定义命令行时不预留内置 Pipeline 产物路径",
+			fileName:         "/out/recording.flv",
+			effectiveParser:  ffmpeg.Name,
+			onRecordFinished: configs.OnRecordFinished{FixFlvAtFirst: true, ConvertToMp4: true, CustomCommandline: "echo ok"},
+			want:             []string{"/out/recording.flv"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := candidateOutputFilePathForValidation(tt.fileName, tt.effectiveParser, tt.onRecordFinished)
-			if got != tt.want {
-				t.Fatalf("候选校验路径期望 %q，实际为 %q", tt.want, got)
+			got := candidateOutputFilePathsForValidation(tt.fileName, tt.effectiveParser, tt.onRecordFinished, tt.danmakuEnable)
+			if len(got) != len(tt.want) {
+				t.Fatalf("候选校验路径数量期望 %d（%v），实际为 %d（%v）", len(tt.want), tt.want, len(got), got)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Fatalf("第 %d 条候选校验路径期望 %q，实际为 %q", i, tt.want[i], got[i])
+				}
 			}
 		})
 	}

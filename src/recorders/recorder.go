@@ -52,8 +52,12 @@ const (
 const (
 	soopRetryWarnInterval       = time.Minute
 	bililiveRecorderPart0Suffix = "_PART000"
-	// FixFlvByBililiveRecorder 会生成 base.fix_p001.flv 等修复产物，需一并纳入路径长度校验。
-	fixFlvOutputSuffix = ".fix_p001"
+	// FixFlvByBililiveRecorder 会生成 base.fix_p001.flv 等修复产物，多段重命名后为 base001.flv。
+	fixFlvOutputSuffix         = ".fix_p001"
+	fixFlvMultiPartIndexSuffix = "001"
+	convertMp4TempPrefix       = ".converting_"
+	burnSubtitlesTempPrefix    = ".burning_"
+	burnSubtitlesOutputSuffix  = ".burned"
 )
 
 // fastFailThreshold 判断一次尝试是否真的拉到了流：解析持续时间短于它就按"秒退"处理。
@@ -237,6 +241,11 @@ func appendFileNameSuffix(fileName, suffix string) string {
 	return strings.TrimSuffix(fileName, extension) + suffix + extension
 }
 
+func prependFileNamePrefix(fileName, prefix string) string {
+	dir, base := filepath.Split(fileName)
+	return dir + prefix + base
+}
+
 func bililiveRecorderPart0FileName(fileName string) string {
 	return appendFileNameSuffix(fileName, bililiveRecorderPart0Suffix)
 }
@@ -245,22 +254,83 @@ func fixFlvOutputFileName(fileName string) string {
 	return appendFileNameSuffix(fileName, fixFlvOutputSuffix)
 }
 
-// candidateOutputFilePathForValidation 计算本次录制及默认后处理实际可能生成的最长候选文件路径，
-// 供 Windows 兼容路径长度校验使用。
-func candidateOutputFilePathForValidation(fileName, effectiveParserName string, onRecordFinished configs.OnRecordFinished) string {
-	pathToValidate := fileName
+// candidateOutputFilePathsForValidation 计算本次录制及内置后处理 Pipeline 实际可能生成的
+// 候选输出与临时文件路径列表，供 Windows 兼容路径长度校验逐一检查。
+// 当配置了 legacy CustomCommandline 时，自定义命令产物路径由用户脚本决定，不在静态校验范围内。
+func candidateOutputFilePathsForValidation(
+	fileName string,
+	effectiveParserName string,
+	onRecordFinished configs.OnRecordFinished,
+	danmakuEnable bool,
+) []string {
+	recordedPath := fileName
 	if effectiveParserName == bililive_recorder.Name {
 		// 仅在实际使用 BililiveRecorder 解析器时，首个落盘文件才会追加 _PART000。
-		pathToValidate = bililiveRecorderPart0FileName(pathToValidate)
+		recordedPath = bililiveRecorderPart0FileName(recordedPath)
 	}
-	// 未配置自定义后处理命令且启用 FixFlvAtFirst 时，Pipeline 的 fix_flv 阶段会对 .flv 文件
-	// 生成 base.fix_p001.flv（录播姬模式下由于不会提前去掉 _PART000，会生成 base_PART000.fix_p001.flv）。
-	if onRecordFinished.CustomCommandline == "" &&
-		onRecordFinished.FixFlvAtFirst &&
-		strings.EqualFold(filepath.Ext(pathToValidate), ".flv") {
-		pathToValidate = fixFlvOutputFileName(pathToValidate)
+
+	candidates := make([]string, 0, 5)
+	seen := make(map[string]struct{}, 5)
+	addCandidate := func(path string) {
+		if path == "" {
+			return
+		}
+		if _, exists := seen[path]; exists {
+			return
+		}
+		seen[path] = struct{}{}
+		candidates = append(candidates, path)
 	}
-	return pathToValidate
+
+	addCandidate(recordedPath)
+
+	if danmakuEnable {
+		// 弹幕录制会基于原始 fileName 生成同名 .ass 文件（如 .ts -> .ass 会多 1 个字符）。
+		addCandidate(replaceFileExt(fileName, ".ass"))
+	}
+
+	if onRecordFinished.CustomCommandline != "" {
+		return candidates
+	}
+
+	// 按 pipeline.ConvertLegacyConfig 的实际执行顺序推导各内置阶段的临时/输出文件路径。
+	pipelineInputPath := recordedPath
+	if onRecordFinished.FixFlvAtFirst && strings.EqualFold(filepath.Ext(pipelineInputPath), ".flv") {
+		addCandidate(fixFlvOutputFileName(pipelineInputPath))
+		// 若 FLV 修复拆分为多个分段，tools.FixFlvByBililiveRecorder 会去掉 ".fix_p" 形成 base001.flv
+		// 再传给后续转换/烧录阶段，此处按最坏分段命名继续推导后续产物路径。
+		pipelineInputPath = appendFileNameSuffix(pipelineInputPath, fixFlvMultiPartIndexSuffix)
+	}
+
+	if onRecordFinished.ConvertToMp4 && !strings.EqualFold(filepath.Ext(pipelineInputPath), ".mp4") {
+		mp4Path := replaceFileExt(pipelineInputPath, ".mp4")
+		addCandidate(prependFileNamePrefix(mp4Path, convertMp4TempPrefix))
+		pipelineInputPath = mp4Path
+	}
+
+	if onRecordFinished.BurnSubtitles {
+		mkvPath := replaceFileExt(pipelineInputPath, ".mkv")
+		if strings.EqualFold(filepath.Ext(pipelineInputPath), ".mkv") {
+			mkvPath = appendFileNameSuffix(mkvPath, burnSubtitlesOutputSuffix)
+		}
+		addCandidate(prependFileNamePrefix(mkvPath, burnSubtitlesTempPrefix))
+		pipelineInputPath = mkvPath
+	}
+
+	if onRecordFinished.SaveCover {
+		addCandidate(replaceFileExt(pipelineInputPath, ".jpg"))
+	}
+
+	return candidates
+}
+
+func validateOutputFilePaths(paths []string) error {
+	for _, path := range paths {
+		if err := validateOutputFilePath(path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // resolveParserName 根据下载器类型返回实际使用的 parser 名称
@@ -641,8 +711,13 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	originalURL := url
 	isFLV := isStreamFLV(streamInfo.Format, originalURL)
 	effectiveParserName := resolveParserName(downloaderType, isFLV, nil)
-	pathToValidate := candidateOutputFilePathForValidation(fileName, effectiveParserName, resolvedConfig.OnRecordFinished)
-	if err = validateOutputFilePath(pathToValidate); err != nil {
+	pathsToValidate := candidateOutputFilePathsForValidation(
+		fileName,
+		effectiveParserName,
+		resolvedConfig.OnRecordFinished,
+		resolvedConfig.DanmakuEnable,
+	)
+	if err = validateOutputFilePaths(pathsToValidate); err != nil {
 		if r.setRecordingError(err) {
 			r.getLogger().WithError(err).Error("输出文件路径不兼容 Windows，已取消本次录制")
 		} else {
