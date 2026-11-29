@@ -28,9 +28,9 @@ type stubListenerManager struct {
 	listening map[types.LiveID]bool
 }
 
-func (m *stubListenerManager) Start(context.Context) error                    { return nil }
-func (m *stubListenerManager) Close(context.Context)                          {}
-func (m *stubListenerManager) AddListener(context.Context, live.Live) error   { return nil }
+func (m *stubListenerManager) Start(context.Context) error                        { return nil }
+func (m *stubListenerManager) Close(context.Context)                              {}
+func (m *stubListenerManager) AddListener(context.Context, live.Live) error       { return nil }
 func (m *stubListenerManager) RemoveListener(context.Context, types.LiveID) error { return nil }
 func (m *stubListenerManager) GetListener(context.Context, types.LiveID) (listeners.Listener, error) {
 	return nil, listeners.ErrListenerNotExist
@@ -52,11 +52,11 @@ type stubRecorderManager struct {
 	recordersMap map[types.LiveID]recorders.Recorder
 }
 
-func (m *stubRecorderManager) Start(context.Context) error                   { return nil }
-func (m *stubRecorderManager) Close(context.Context)                         {}
-func (m *stubRecorderManager) AddRecorder(context.Context, live.Live) error  { return nil }
+func (m *stubRecorderManager) Start(context.Context) error                        { return nil }
+func (m *stubRecorderManager) Close(context.Context)                              {}
+func (m *stubRecorderManager) AddRecorder(context.Context, live.Live) error       { return nil }
 func (m *stubRecorderManager) RemoveRecorder(context.Context, types.LiveID) error { return nil }
-func (m *stubRecorderManager) RestartRecorder(context.Context, live.Live) error { return nil }
+func (m *stubRecorderManager) RestartRecorder(context.Context, live.Live) error   { return nil }
 func (m *stubRecorderManager) GetRecorder(_ context.Context, id types.LiveID) (recorders.Recorder, error) {
 	if rec, ok := m.recordersMap[id]; ok {
 		return rec, nil
@@ -225,7 +225,7 @@ func TestBuildBaseLiveInfoDistinguishesInitializingAndFailure(t *testing.T) {
 		assert.Equal(t, "", cached.HostName, "不应修改缓存中的原对象")
 	})
 
-	t.Run("缓存命中且Initializing为true且名称为空时回填数据库历史名", func(t *testing.T) {
+	t.Run("缓存命中且Initializing为true且名称为空或仅为URL时回填数据库历史名", func(t *testing.T) {
 		const rawURL = "https://live.bilibili.com/20004"
 		inst := &instance.Instance{
 			Ctx:   context.Background(),
@@ -235,7 +235,7 @@ func TestBuildBaseLiveInfoDistinguishesInitializingAndFailure(t *testing.T) {
 		cached := &live.Info{
 			Live:         wrapped,
 			HostName:     "",
-			RoomName:     "",
+			RoomName:     rawURL,
 			Status:       false,
 			Initializing: true,
 		}
@@ -246,7 +246,7 @@ func TestBuildBaseLiveInfoDistinguishesInitializingAndFailure(t *testing.T) {
 		assert.Equal(t, "历史主播B", info.HostName)
 		assert.Equal(t, "历史标题B", info.RoomName)
 		assert.Equal(t, "", cached.HostName)
-		assert.Equal(t, "", cached.RoomName)
+		assert.Equal(t, rawURL, cached.RoomName)
 	})
 
 	t.Run("缓存命中且Initializing为false且HostName为空时显示获取失败", func(t *testing.T) {

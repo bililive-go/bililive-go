@@ -68,7 +68,8 @@ func buildBaseLiveInfo(inst *instance.Instance, l live.Live) *live.Info {
 		info.Live = l
 	}
 
-	if info.Initializing && (info.HostName == "" || info.RoomName == "") {
+	rawURL := l.GetRawUrl()
+	if info.Initializing && (info.HostName == "" || info.RoomName == "" || info.RoomName == rawURL) {
 		// 尝试从 InitializingLive 获取数据库缓存的历史名称
 		target := l
 		if wrapped, ok := l.(*live.WrappedLive); ok {
@@ -79,7 +80,7 @@ func buildBaseLiveInfo(inst *instance.Instance, l live.Live) *live.Info {
 			if info.HostName == "" && h != "" {
 				info.HostName = h
 			}
-			if info.RoomName == "" && r != "" {
+			if (info.RoomName == "" || info.RoomName == rawURL) && r != "" {
 				info.RoomName = r
 			}
 		}
@@ -93,7 +94,7 @@ func buildBaseLiveInfo(inst *instance.Instance, l live.Live) *live.Info {
 		}
 	}
 	if info.RoomName == "" {
-		info.RoomName = l.GetRawUrl()
+		info.RoomName = rawURL
 	}
 
 	return info
