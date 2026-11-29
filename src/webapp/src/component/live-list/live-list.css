@@ -1,4 +1,4 @@
-@media(max-device-width: 768px) {
+@media (max-width: 768px) {
     .item-pad {
         padding: 8px;
     }
@@ -8,7 +8,7 @@
         text-overflow: ellipsis;
     }
 }
-@media(max-device-width: 1920px) {
+@media (max-width: 1920px) {
     .item-pad {
         padding: 8px;
     }
