@@ -15,7 +15,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/pipeline"
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
 	"github.com/bililive-go/bililive-go/src/pkg/utils"
-	"github.com/sirupsen/logrus"
+	"github.com/bililive-go/bililive-go/src/tools"
 )
 
 // BurnSubtitlesStage 弹幕字幕烧录阶段
@@ -59,6 +59,13 @@ func (s *BurnSubtitlesStage) Execute(ctx *pipeline.PipelineContext, input []pipe
 
 	ffmpegPath := ctx.FFmpegPath
 	if ffmpegPath == "" {
+		// FFmpeg 可能仍在后台异步下载（首次启动场景），等待其就绪后再查找，
+		// 避免短直播录制结束时后处理任务因 FFmpeg 未下载完成而失败。
+		// 等待被中断（如 pipeline ctx 取消）时立即退出，不再启动烧录子进程
+		if waitErr := tools.WaitFFmpegAsyncInitDone(ctx.Ctx, nil); waitErr != nil {
+			s.logs = fmt.Sprintf("等待 FFmpeg 就绪被中断: %s", waitErr.Error())
+			return nil, waitErr
+		}
 		var err error
 		ffmpegPath, err = utils.GetFFmpegPath(ctx.Ctx)
 		if err != nil {
@@ -72,6 +79,13 @@ func (s *BurnSubtitlesStage) Execute(ctx *pipeline.PipelineContext, input []pipe
 	for _, file := range input {
 		// 只处理视频文件
 		if file.Type != pipeline.FileTypeVideo {
+			output = append(output, file)
+			continue
+		}
+
+		// 跳过已标记待删除的文件（如 ConvertMp4 阶段标记的原始 FLV），
+		// 但仍将其透传到 output，保证 Executor 的延迟删除机制正常工作。
+		if file.Deletable {
 			output = append(output, file)
 			continue
 		}
@@ -189,27 +203,24 @@ func (s *BurnSubtitlesStage) Execute(ctx *pipeline.PipelineContext, input []pipe
 			SourcePath: file.Path,
 		})
 
-		// 可选：删除 ASS 文件
+		// 可选：标记 ASS 文件为可删除（由 Executor 在管道全部成功后统一删除）
 		if s.deleteAss {
-			if err := os.Remove(assPath); err != nil {
-				logrus.WithError(err).WithField("file", assPath).Warn("failed to delete ASS file")
-				s.logs += fmt.Sprintf("删除 ASS 文件失败: %s\n", assPath)
-			} else {
-				s.logs += fmt.Sprintf("已删除 ASS 文件: %s\n", assPath)
-				ctx.Logger.Infof("已删除 ASS 文件: %s", assPath)
-			}
+			output = append(output, pipeline.FileInfo{
+				Path:      assPath,
+				Type:      pipeline.FileTypeOther,
+				Deletable: true,
+			})
+			s.logs += fmt.Sprintf("已标记 ASS 文件待删除: %s\n", assPath)
+			ctx.Logger.Infof("已标记 ASS 文件待删除: %s", assPath)
 		}
 
-		// 可选：删除源视频文件
+		// 可选：标记源视频文件为可删除（由 Executor 在管道全部成功后统一删除）
 		if s.deleteSource && file.Path != outputPath {
-			if err := os.Remove(file.Path); err != nil {
-				logrus.WithError(err).WithField("file", file.Path).Warn("failed to delete source video file")
-				s.logs += fmt.Sprintf("删除源视频文件失败: %s\n", file.Path)
-			} else {
-				s.logs += fmt.Sprintf("已删除源视频文件: %s\n", file.Path)
-				ctx.Logger.Infof("已删除源视频文件: %s", file.Path)
-			}
+			file.Deletable = true
+			s.logs += fmt.Sprintf("已标记源视频文件待删除: %s\n", file.Path)
+			ctx.Logger.Infof("已标记源视频文件待删除: %s", file.Path)
 		}
+		output = append(output, file)
 
 		s.logs += fmt.Sprintf("字幕烧录完成: %s -> %s\n", filepath.Base(file.Path), filepath.Base(outputPath))
 		ctx.Logger.Infof("字幕烧录完成: %s", outputPath)

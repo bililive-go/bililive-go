@@ -41,6 +41,16 @@ class API {
     }
 
     /**
+     * 批量添加直播间
+     * @param urls URL列表
+     * @param listen 是否立即监听
+     * @param batchId 客户端生成的批次ID（可选，用于SSE进度追踪）
+     */
+    batchAddRooms(urls: string[], listen: boolean = true, notifyOnly: boolean = false, batchId?: string) {
+        return utils.requestPost(`${BASE_URL}/lives/batch`, { urls, listen, notify_only: notifyOnly, batch_id: batchId });
+    }
+
+    /**
      * 删除直播间
      * @param id 直播间id
      */
@@ -62,6 +72,22 @@ class API {
      */
     stopRecord(id: string) {
         return utils.requestGet(`${BASE_URL}/lives/${id}/stop`);
+    }
+
+    /**
+     * 直接启动录制（绕过 Listener，适用于 NotifyOnly 房间）
+     * @param liveId 直播间ID
+     */
+    startRecordDirect(liveId: string) {
+        return utils.requestPost(`${BASE_URL}/lives/${liveId}/startRecord`, {});
+    }
+
+    /**
+     * 直接停止录制
+     * @param liveId 直播间ID
+     */
+    stopRecordDirect(liveId: string) {
+        return utils.requestPost(`${BASE_URL}/lives/${liveId}/stopRecord`, {});
     }
 
     /**
@@ -142,6 +168,22 @@ class API {
      */
     batchBurnFiles(paths: string[]) {
         return utils.requestPost(`${BASE_URL}/pipeline/batch-burn`, { paths });
+    }
+
+    /**
+     * 上传单个文件到云盘
+     * @param path 文件路径
+     */
+    uploadFile(path: string) {
+        return utils.requestPost(`${BASE_URL}/file/upload`, { path });
+    }
+
+    /**
+     * 批量上传文件到云盘
+     * @param paths 文件路径列表
+     */
+    batchUploadFiles(paths: string[]) {
+        return utils.requestPost(`${BASE_URL}/batch/file/upload`, { paths });
     }
 
     /**
@@ -319,6 +361,28 @@ class API {
     }
 
     /**
+     * 获取斗鱼扫码登录二维码（后端代理）
+     */
+    getDouyuQRCode() {
+        return utils.requestGet(`${BASE_URL}/douyu/qrcode`);
+    }
+
+    /**
+     * 轮询斗鱼扫码登录状态；确认成功后后端自动保存 Cookie
+     * @param code 二维码会话 code
+     */
+    pollDouyuQRCode(code: string) {
+        return utils.requestGet(`${BASE_URL}/douyu/qrcode/poll?code=${encodeURIComponent(code)}`);
+    }
+
+    /**
+     * 获取斗鱼登录 Cookie 的自动续期健康状态（不含任何凭证原文）
+     */
+    getDouyuAuthStatus() {
+        return utils.requestGet(`${BASE_URL}/douyu/auth/status`);
+    }
+
+    /**
      * 获取 SoopLive 已保存的账号密码配置
      */
     getSoopLiveAuth() {
@@ -390,6 +454,20 @@ class API {
      */
     getUpdateStatus() {
         return utils.requestGet(`${BASE_URL}/update/status`);
+    }
+
+    /**
+     * 获取 FFmpeg 就绪状态
+     */
+    getFFmpegStatus() {
+        return utils.requestGet(`${BASE_URL}/ffmpeg/status`);
+    }
+
+    /**
+     * 重新触发 FFmpeg 检测/下载（用于下载失败或未找到后手动重试）
+     */
+    retryFFmpeg() {
+        return utils.requestPost(`${BASE_URL}/ffmpeg/retry`);
     }
 
     /**

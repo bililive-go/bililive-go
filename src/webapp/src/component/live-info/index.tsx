@@ -113,6 +113,8 @@ Is In Container: ${inContainer ? "是" : "否"}${extra}${launcherInfo}
                     borderBottom: '1px solid #e8e8e8',
                     marginBottom: 16,
                     display: 'flex',
+                    flexWrap: 'wrap',
+                    gap: '8px',
                     justifyContent: 'space-between',
                     alignItems: 'center'
                 }}>
@@ -121,12 +123,16 @@ Is In Container: ${inContainer ? "是" : "否"}${extra}${launcherInfo}
                         <span style={{ fontSize: '14px', color: 'rgba(0,0,0,0.45)' }}>System Info</span>
                     </div>
                 </div>
-                <Descriptions bordered>
+                <Descriptions
+                    bordered
+                    column={{ xs: 1, sm: 1, md: 2, lg: 3, xl: 3, xxl: 4 }}
+                    styles={{ content: { wordBreak: 'break-all' } }}
+                >
                     <Descriptions.Item label="App Name">{this.state.appName}</Descriptions.Item>
                     <Descriptions.Item label="App Version">{this.state.appVersion}</Descriptions.Item>
                     <Descriptions.Item label="Build Time">{this.state.buildTime}</Descriptions.Item>
                     <Descriptions.Item label="BGO PID">{this.state.pid}</Descriptions.Item>
-                    <Descriptions.Item label="BGO Path" span={2}>{this.state.bgoExePath || "-"}</Descriptions.Item>
+                    <Descriptions.Item label="BGO Path" span={{ xs: 1, sm: 1, md: 2, lg: 2, xl: 2, xxl: 2 }}>{this.state.bgoExePath || "-"}</Descriptions.Item>
                     <Descriptions.Item label="Platform">{this.state.platform}</Descriptions.Item>
                     <Descriptions.Item label="Go Version">{this.state.goVersion}</Descriptions.Item>
                     <Descriptions.Item label="Git Hash">{this.state.gitHash}</Descriptions.Item>
