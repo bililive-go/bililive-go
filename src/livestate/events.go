@@ -4,8 +4,8 @@ import (
 	"github.com/bililive-go/bililive-go/src/listeners"
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/pkg/events"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/recorders"
-	"github.com/bluele/gcache"
 	"github.com/sirupsen/logrus"
 )
 
@@ -14,7 +14,7 @@ import (
 //   - ed: 事件分发器
 //   - manager: LiveStateManager 实例
 //   - cache: 缓存实例，用于获取直播间信息
-func RegisterEventListeners(ed events.Dispatcher, manager *Manager, cache gcache.Cache) {
+func RegisterEventListeners(ed events.Dispatcher, manager *Manager, cache simplecache.Cache[live.Live, *live.Info]) {
 	if manager == nil {
 		logrus.Debug("LiveStateManager 未初始化，跳过事件监听器注册")
 		return
@@ -36,11 +36,9 @@ func RegisterEventListeners(ed events.Dispatcher, manager *Manager, cache gcache
 
 		// 尝试从缓存获取更多信息
 		if cache != nil {
-			if info, err := cache.Get(l); err == nil {
-				if liveInfo, ok := info.(*live.Info); ok {
-					hostName = liveInfo.HostName
-					roomName = liveInfo.RoomName
-				}
+			if liveInfo, err := cache.Get(l); err == nil && liveInfo != nil {
+				hostName = liveInfo.HostName
+				roomName = liveInfo.RoomName
 			}
 		}
 
