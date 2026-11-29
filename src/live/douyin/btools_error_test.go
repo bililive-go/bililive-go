@@ -26,6 +26,8 @@ func TestBToolsErrorClassification(t *testing.T) {
 		{"旧版房间解析失败", `{"error":"No room match found in HTML"}`, "BGO_UPSTREAM", "parse", 0},
 		{"临时补丁繁忙", `{"error":"BGO_BALANCE_BUSY: queue full"}`, "BGO_BALANCE_BUSY", "", 0},
 		{"临时补丁上游错误", `{"error":"BGO_BALANCE_UPSTREAM"}`, "BGO_BALANCE_UPSTREAM", "", 0},
+		{"临时补丁上游错误含HTTP状态", `{"error":"BGO_BALANCE_UPSTREAM: Request failed with status code 444"}`, "BGO_BALANCE_UPSTREAM", "", 0},
+		{"临时补丁上游错误含HTML解析失败", `{"error":"BGO_BALANCE_UPSTREAM: No match found in HTML"}`, "BGO_BALANCE_UPSTREAM", "", 0},
 		{"结构化繁忙", `{"code":"BGO_BALANCE_BUSY"}`, "BGO_BALANCE_BUSY", "", 0},
 		{"结构化网络错误", `{"code":"BGO_BALANCE_UPSTREAM","kind":"network"}`, "BGO_BALANCE_UPSTREAM", "network", 0},
 		{"结构化上游超时", `{"code":"BGO_UPSTREAM","kind":"timeout"}`, "BGO_UPSTREAM", "timeout", 0},

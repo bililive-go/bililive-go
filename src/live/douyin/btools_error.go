@@ -64,6 +64,7 @@ func readBToolsError(resp *http.Response) error {
 		return result
 	}
 	// code/kind/api 均使用白名单，未经处理的 message 不参与输出。
+	// 若 biliLive-tools 新增诊断枚举，需同步更新下方白名单，否则将静默降级为仅保留 HTTP 状态码。
 	switch payload.Code {
 	case "BGO_BALANCE_BUSY", "BGO_BALANCE_COOLDOWN", "BGO_BALANCE_UPSTREAM", "BGO_UPSTREAM", "BGO_REQUEST_TIMEOUT", "BGO_REQUEST_CANCELED":
 		result.Code = payload.Code
@@ -88,17 +89,25 @@ func readBToolsError(resp *http.Response) error {
 			result.Code = "BGO_BALANCE_COOLDOWN"
 		case strings.Contains(payload.Error, "BGO_BALANCE_BUSY"):
 			result.Code = "BGO_BALANCE_BUSY"
-		case strings.Contains(payload.Error, "No match found in HTML"), strings.Contains(payload.Error, "No room match found in HTML"):
-			result.Code = "BGO_UPSTREAM"
-			result.Kind = "parse"
-		case btoolsLegacyHTTPStatus.MatchString(payload.Error):
-			result.Code = "BGO_UPSTREAM"
-			result.Kind = "http"
-			match := btoolsLegacyHTTPStatus.FindStringSubmatch(payload.Error)[1]
-			// 正则限定为三位十进制数字，无需接受任意上游内容。
-			result.UpstreamStatus = int(match[0]-'0')*100 + int(match[1]-'0')*10 + int(match[2]-'0')
 		case strings.Contains(payload.Error, "BGO_BALANCE_UPSTREAM"):
 			result.Code = "BGO_BALANCE_UPSTREAM"
+		case strings.Contains(payload.Error, "No match found in HTML"), strings.Contains(payload.Error, "No room match found in HTML"):
+			result.Code = "BGO_UPSTREAM"
+			if result.Kind == "" {
+				result.Kind = "parse"
+			}
+		default:
+			if match := btoolsLegacyHTTPStatus.FindStringSubmatch(payload.Error); match != nil {
+				result.Code = "BGO_UPSTREAM"
+				if result.Kind == "" {
+					result.Kind = "http"
+				}
+				if result.UpstreamStatus == 0 {
+					status := match[1]
+					// 正则限定为三位十进制数字，无需接受任意上游内容。
+					result.UpstreamStatus = int(status[0]-'0')*100 + int(status[1]-'0')*10 + int(status[2]-'0')
+				}
+			}
 		}
 	}
 	return result
