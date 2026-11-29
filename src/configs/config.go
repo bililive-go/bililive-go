@@ -468,6 +468,7 @@ type Notify struct {
 	Ntfy                 Ntfy     `yaml:"ntfy" json:"ntfy"`
 	Bark                 Bark     `yaml:"bark" json:"bark"`
 	WxPusher             WxPusher `yaml:"wxpusher" json:"wxpusher"`
+	Gotify               Gotify   `yaml:"gotify" json:"gotify"`
 }
 
 type Telegram struct {
@@ -646,6 +647,14 @@ type DouyuAuth struct {
 	// 用途：网络类失败默认只静默退避，但若距上次成功已超过主站 cookie 的整个有效期，
 	// 说明"临时错误"实际已让登录态彻底过期，必须升级为失效提醒，否则会长期匿名录制却毫无提示。
 	LastRenewSuccessAt int64 `yaml:"last_renew_success_at,omitempty" json:"last_renew_success_at,omitempty"`
+}
+
+// Gotify 推送通知配置
+type Gotify struct {
+	Enable    bool   `yaml:"enable" json:"enable"`
+	ServerURL string `yaml:"serverURL" json:"serverURL"` // Gotify 服务器地址
+	Token     string `yaml:"token" json:"token"`         // Gotify 应用 Token
+	Priority  int    `yaml:"priority" json:"priority"`   // 消息优先级 (0-10，默认为 5)
 }
 
 // Config content all config info.
@@ -1178,6 +1187,12 @@ var defaultConfig = Config{
 			AppToken: "",
 			UIDs:     []string{},
 		},
+		Gotify: Gotify{
+			Enable:    false,
+			ServerURL: "",
+			Token:     "",
+			Priority:  5,
+		},
 	},
 	AppDataPath:        "",
 	ReadOnlyToolFolder: "",
@@ -1669,6 +1684,9 @@ func CloneForLog(cfg *Config) *Config {
 	}
 	if cp.Notify.WxPusher.AppToken != "" {
 		cp.Notify.WxPusher.AppToken = LogSecretMask
+	}
+	if cp.Notify.Gotify.Token != "" {
+		cp.Notify.Gotify.Token = LogSecretMask
 	}
 	if cp.OpenList.Password != "" {
 		cp.OpenList.Password = LogSecretMask

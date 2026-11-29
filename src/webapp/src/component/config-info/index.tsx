@@ -140,6 +140,17 @@ interface EffectiveConfig {
       icon: string;
       level: string;
     };
+    wxpusher?: {
+      enable: boolean;
+      appToken: string;
+      uids: string[];
+    };
+    gotify?: {
+      enable: boolean;
+      serverURL: string;
+      token: string;
+      priority: number;
+    };
   };
   app_data_path: string;
   actual_app_data_path: string;
@@ -878,8 +889,21 @@ const NotifySettings: React.FC<{
 
   const handleSave = async () => {
     try {
+      const values = form.getFieldsValue();
+      if (values?.gotify?.enable) {
+        const serverURL = (values.gotify.serverURL || '').trim();
+        const token = (values.gotify.token || '').trim();
+        if (!serverURL || !/^https?:\/\/.+/i.test(serverURL)) {
+          message.error('启用 Gotify 通知时，服务器地址必须以 http:// 或 https:// 开头');
+          return;
+        }
+        if (!token) {
+          message.error('启用 Gotify 通知时，应用 Token 不能为空');
+          return;
+        }
+      }
       const updates = {
-        notify: form.getFieldsValue(),
+        notify: values,
       };
       await onUpdate(updates);
       message.success('通知设置已保存');
@@ -1023,6 +1047,30 @@ const NotifySettings: React.FC<{
           <ConfigField label="接收者 UID" description="接收消息的用户 UID 列表（格式 UID_xxxx，输入后按回车添加）">
             <Form.Item name={['wxpusher', 'uids']} noStyle>
               <Select mode="tags" placeholder="输入 UID 后按回车添加" style={{ width: 400 }} />
+            </Form.Item>
+          </ConfigField>
+        </Card>
+
+        {/* Gotify 通知 */}
+        <Card title={<><BellOutlined /> Gotify 推送</>} size="small" style={{ marginBottom: 16 }}>
+          <ConfigField label="启用" description="开启后会在直播开始/结束、录制摘要及系统告警时发送 Gotify 推送通知">
+            <Form.Item name={['gotify', 'enable']} valuePropName="checked" noStyle>
+              <Switch />
+            </Form.Item>
+          </ConfigField>
+          <ConfigField label="服务器地址" description="自托管 Gotify 服务器地址（仅支持 http:// 或 https://）">
+            <Form.Item name={['gotify', 'serverURL']} noStyle>
+              <Input placeholder="http://192.168.1.100:8080" style={{ width: 350 }} />
+            </Form.Item>
+          </ConfigField>
+          <ConfigField label="应用 Token" description="在 Gotify 后台创建应用后获取的 Token（通过 X-Gotify-Key 请求头发送）">
+            <Form.Item name={['gotify', 'token']} noStyle>
+              <Input.Password placeholder="请输入 Gotify 应用 Token" style={{ width: 350 }} />
+            </Form.Item>
+          </ConfigField>
+          <ConfigField label="消息优先级" description="范围 0-10，数值越大优先级越高，默认为 5">
+            <Form.Item name={['gotify', 'priority']} noStyle>
+              <InputNumber min={0} max={10} precision={0} style={{ width: 150 }} />
             </Form.Item>
           </ConfigField>
         </Card>
