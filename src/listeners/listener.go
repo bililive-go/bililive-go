@@ -72,7 +72,7 @@ func (l *listener) start(initialInfo *live.Info) error {
 	}
 	defer atomic.CompareAndSwapUint32(&l.state, pending, running)
 
-	l.ed.DispatchEvent(events.NewEvent(ListenStart, l.Live))
+	l.ed.DispatchEvent(events.NewEventWithSource(ListenStart, l.Live, l))
 
 	// 首次信息获取放到后台执行。调用方 manager.AddListener 全程持有管理器的全局锁，
 	// 而 refresh 是一次真实的网络请求，还要排队等待平台访问频率限制；
@@ -100,23 +100,47 @@ func (l *listener) isStopped() bool {
 	}
 }
 
+// IsClosed 供事件处理器判断事件是否来自已经关闭的 listener 实例。
+func (l *listener) IsClosed() bool {
+	return l.isStopped()
+}
+
 func (l *listener) Close() {
 	l.close(false)
 }
 
-// CloseSync 同步完成 ListenStop 的所有处理器，仅用于初始化 listener 的交接路径。
-// 普通关闭仍保持异步，避免改变其他调用方的延迟语义。
+// CloseSync 同步完成 ListenStop 的所有处理器，用于调用方必须等待下游状态清理
+// 完成后才能继续的 listener 交接路径。
 func (l *listener) CloseSync() {
 	l.close(true)
 }
 
 func (l *listener) close(syncEvent bool) {
-	if !atomic.CompareAndSwapUint32(&l.state, running, stopped) {
-		return
+	for {
+		state := atomic.LoadUint32(&l.state)
+		if state == stopped {
+			return
+		}
+		if state == begin {
+			if atomic.CompareAndSwapUint32(&l.state, begin, stopped) {
+				if l.runCancel != nil {
+					l.runCancel()
+				}
+				close(l.stop)
+				return
+			}
+			continue
+		}
+		// pending 与 running 均可平滑切到 stopped，避免 Close/CloseSync 落在 Start() 的 pending 窗口被忽略。
+		if atomic.CompareAndSwapUint32(&l.state, state, stopped) {
+			break
+		}
 	}
-	l.runCancel() // 先取消等待并标记停止，禁止并发请求结果继续发布事件
+	if l.runCancel != nil {
+		l.runCancel() // 先取消等待并标记停止，禁止并发请求结果继续发布事件
+	}
 	close(l.stop)
-	event := events.NewEvent(ListenStop, l.Live)
+	event := events.NewEventWithSource(ListenStop, l.Live, l)
 	if syncEvent {
 		l.ed.DispatchEventSync(event)
 	} else {
@@ -244,7 +268,7 @@ func (l *listener) processInfo(info *live.Info) {
 		logInfo = "Room name was changed"
 	}
 	if isStatusChanged {
-		l.ed.DispatchEvent(events.NewEvent(evtTyp, l.Live))
+		l.ed.DispatchEvent(events.NewEventWithSource(evtTyp, l.Live, l))
 		applog.GetLogger().WithFields(fields).Info(logInfo)
 	}
 }
