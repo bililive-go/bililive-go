@@ -8,6 +8,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/consts"
 	"github.com/bililive-go/bililive-go/src/notify/bark"
 	"github.com/bililive-go/bililive-go/src/notify/email"
+	"github.com/bililive-go/bililive-go/src/notify/gotify"
 	"github.com/bililive-go/bililive-go/src/notify/ntfy"
 	"github.com/bililive-go/bililive-go/src/notify/telegram"
 	"github.com/bililive-go/bililive-go/src/notify/wxpusher"
@@ -22,7 +23,7 @@ type RecordingFileDetail struct {
 }
 
 // SendNotification 发送统一通知函数
-// 检测用户是否开启了telegram和email通知服务，然后分别发送通知
+// 检测用户是否开启了 Telegram、Email、Ntfy、Bark、WxPusher、Gotify 通知服务，然后分别发送通知
 // 参数: logger(LiveLogger), hostName(主播姓名), platform(直播平台), liveURL(直播地址), status(直播状态: consts.LiveStatusStart/consts.LiveStatusStop), notifyOnly(是否为仅提醒模式)
 func SendNotification(logger *livelogger.LiveLogger, hostName, platform, liveURL, status string, notifyOnly ...bool) error {
 	// 获取当前配置
@@ -179,6 +180,21 @@ func SendNotification(logger *livelogger.LiveLogger, hostName, platform, liveURL
 			body,
 		); err != nil {
 			logger.WithError(err).Error("Failed to send WxPusher message")
+		}
+	}
+
+	// Gotify 通知
+	if cfg.Notify.Gotify.Enable {
+		gotifyTitle := fmt.Sprintf("%s - %s", hostInfo, platform)
+		gotifyMessage := fmt.Sprintf("主播：%s\n平台：%s\n直播地址：%s", hostInfo, platform, liveURL)
+		if err := gotify.SendMessage(
+			cfg.Notify.Gotify.ServerURL,
+			cfg.Notify.Gotify.Token,
+			gotifyTitle,
+			gotifyMessage,
+			cfg.Notify.Gotify.Priority,
+		); err != nil {
+			logger.WithError(err).Error("Failed to send Gotify message")
 		}
 	}
 
@@ -386,7 +402,7 @@ func SendPipelineRecordingSummary(
 }
 
 // SendSystemAlert 发送一条"系统级"告警（非房间开播/下播事件），
-// 走用户已配置的全部通知渠道（Telegram/Email/Bark/ntfy/wxpusher）。
+// 走用户已配置的全部通知渠道（Telegram/Email/Bark/WxPusher/Gotify）。
 // 未配置任何渠道时静默无操作。用于如"斗鱼登录失效需重新扫码"这类全局提醒。
 func SendSystemAlert(title, body string) {
 	cfg := configs.GetCurrentConfig()
@@ -443,6 +459,19 @@ func sendToAllChannels(cfg *configs.Config, logger *livelogger.LiveLogger, title
 			body,
 		); err != nil {
 			logger.WithError(err).Error("Failed to send recording summary via WxPusher")
+		}
+	}
+
+	// Gotify
+	if cfg.Notify.Gotify.Enable {
+		if err := gotify.SendMessage(
+			cfg.Notify.Gotify.ServerURL,
+			cfg.Notify.Gotify.Token,
+			title,
+			body,
+			cfg.Notify.Gotify.Priority,
+		); err != nil {
+			logger.WithError(err).Error("Failed to send notification via Gotify")
 		}
 	}
 }

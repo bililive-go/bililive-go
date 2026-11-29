@@ -37,7 +37,7 @@ func DecorateConfigNode(node *yaml.Node) {
 	if notifyNode != nil {
 		setFieldComment(notifyNode, "send_recording_summary",
 			`# 录制结束后是否推送录制文件摘要（文件数量、文件名、大小）
-# 需要至少开启一个通知渠道（Telegram/Email/Bark）才会生效`, "")
+# 需要至少开启一个通知渠道（Telegram/Email/Bark/WxPusher/Gotify）才会生效`, "")
 		telegram := findNode(notifyNode, "telegram")
 		if telegram != nil {
 			setFieldComment(telegram, "enable", "# 是否开启Telegram通知", "")
@@ -63,6 +63,13 @@ func DecorateConfigNode(node *yaml.Node) {
 			setFieldComment(barkNode, "group", "# 通知分组名称（可选）", "")
 			setFieldComment(barkNode, "icon", "# 自定义图标URL（可选）", "")
 			setFieldComment(barkNode, "level", "# 通知级别（可选）: active/timeSensitive/passive/critical", "")
+		}
+		gotifyNode := findNode(notifyNode, "gotify")
+		if gotifyNode != nil {
+			setFieldComment(gotifyNode, "enable", "# 是否开启Gotify通知", "")
+			setFieldComment(gotifyNode, "serverURL", "# Gotify服务器地址 (例如: http://192.168.1.100:8080)", "")
+			setFieldComment(gotifyNode, "token", "# Gotify应用Token", "")
+			setFieldComment(gotifyNode, "priority", "# 消息优先级 (0-10，默认为5)", "")
 		}
 	}
 

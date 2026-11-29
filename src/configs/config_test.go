@@ -1,6 +1,7 @@
 package configs
 
 import (
+	"encoding/json"
 	"os"
 	"sync"
 	"testing"
@@ -445,6 +446,86 @@ func TestBarkConfig_DefaultValues(t *testing.T) {
 	assert.Equal(t, "", cfg.Notify.Bark.Sound)
 	assert.Equal(t, "", cfg.Notify.Bark.Icon)
 	assert.Equal(t, "", cfg.Notify.Bark.Level)
+}
+
+func TestGotifyConfig_Load(t *testing.T) {
+	gotifyConfigYaml := `
+rpc:
+  enable: true
+  bind: :8080
+interval: 20
+out_put_path: ./
+notify:
+  gotify:
+    enable: true
+    serverURL: "https://gotify.example.com"
+    token: "test_gotify_token"
+    priority: 8
+`
+	cfg, err := NewConfigWithBytes([]byte(gotifyConfigYaml))
+	assert.NoError(t, err)
+	assert.True(t, cfg.Notify.Gotify.Enable)
+	assert.Equal(t, "https://gotify.example.com", cfg.Notify.Gotify.ServerURL)
+	assert.Equal(t, "test_gotify_token", cfg.Notify.Gotify.Token)
+	assert.Equal(t, 8, cfg.Notify.Gotify.Priority)
+}
+
+func TestGotifyConfig_BackwardCompatibility(t *testing.T) {
+	// 旧配置文件没有 gotify 字段，应正常加载且使用默认值
+	oldConfigYaml := `
+rpc:
+  enable: true
+  bind: :8080
+interval: 30
+out_put_path: ./
+notify:
+  telegram:
+    enable: false
+  email:
+    enable: false
+`
+	cfg, err := NewConfigWithBytes([]byte(oldConfigYaml))
+	assert.NoError(t, err)
+	assert.False(t, cfg.Notify.Gotify.Enable)
+	assert.Equal(t, "", cfg.Notify.Gotify.ServerURL)
+	assert.Equal(t, "", cfg.Notify.Gotify.Token)
+	assert.Equal(t, 5, cfg.Notify.Gotify.Priority)
+
+	// 配置文件包含 gotify 段但省略 priority 字段时，也应保持默认值 5
+	partialGotifyYaml := `
+rpc:
+  enable: true
+  bind: :8080
+interval: 30
+out_put_path: ./
+notify:
+  gotify:
+    enable: true
+    serverURL: "https://gotify.example.com"
+    token: "app-token"
+`
+	partialCfg, err := NewConfigWithBytes([]byte(partialGotifyYaml))
+	assert.NoError(t, err)
+	assert.True(t, partialCfg.Notify.Gotify.Enable)
+	assert.Equal(t, 5, partialCfg.Notify.Gotify.Priority)
+}
+
+func TestGotifyConfig_DefaultValuesAndJSON(t *testing.T) {
+	cfg := NewConfig()
+	assert.False(t, cfg.Notify.Gotify.Enable)
+	assert.Equal(t, "", cfg.Notify.Gotify.ServerURL)
+	assert.Equal(t, "", cfg.Notify.Gotify.Token)
+	assert.Equal(t, 5, cfg.Notify.Gotify.Priority)
+
+	cfg.Notify.Gotify = Gotify{
+		Enable:    true,
+		ServerURL: "http://127.0.0.1:8080",
+		Token:     "app-token",
+		Priority:  7,
+	}
+	data, err := json.Marshal(cfg.Notify)
+	assert.NoError(t, err)
+	assert.Contains(t, string(data), `"gotify":{"enable":true,"serverURL":"http://127.0.0.1:8080","token":"app-token","priority":7}`)
 }
 
 func TestSoopLiveAuth_LoadAndSet(t *testing.T) {

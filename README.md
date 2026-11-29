@@ -190,11 +190,16 @@ https://github.com/bililive-go/bililive-go/wiki/Install-Linux
 
 ### docker
 
-使用 https://hub.docker.com/r/chigusa/bililive-go 镜像创建容器运行。
+使用 https://hub.docker.com/r/chigusa/bililive-go 镜像创建容器运行，也可使用 GHCR 镜像 `ghcr.io/bililive-go/bililive-go`。
 
 例如：
 ```
 docker run --restart=always -v ~/config.yml:/etc/bililive-go/config.yml -v ~/Videos:/srv/bililive -p 8080:8080 -d chigusa/bililive-go
+```
+
+如果无法访问 Docker Hub，可使用 GHCR 镜像：
+```
+docker run --restart=always -v ~/config.yml:/etc/bililive-go/config.yml -v ~/Videos:/srv/bililive -p 8080:8080 -d ghcr.io/bililive-go/bililive-go
 ```
 
 ### docker compose
@@ -296,6 +301,12 @@ cp .vscode/tasks.example.json .vscode/tasks.json
 > 模板更新时，可对比 `.example.json` 的变更手动合并。
 
 详细的调试配置说明见 [test/README.md](test/README.md)。
+
+### 仓库级 AI Skills
+
+Claude Code 与 Codex 可使用仓库内的 Skills 辅助执行特定开发流程：
+
+- [本地自动升级测试 Skill](.agents/skills/test-local-update/SKILL.md) — 启动 Mock 版本 API，提供本机二进制或已有升级包，并验证主程序、Launcher、容器或 NAS 的自动升级流程。
 
 ### 构建命令
 

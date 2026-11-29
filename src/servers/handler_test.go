@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
@@ -353,4 +354,102 @@ func TestFfmpegReconnectConfigUpdates(t *testing.T) {
 	require.NoError(t, applyOverridableConfigUpdates(&room.OverridableConfig, feature(map[string]interface{}{"ffmpeg_reconnect": true})))
 	require.NotNil(t, room.Feature)
 	require.True(t, cfg.ResolveConfigForRoom(&room, "bilibili").Feature.FfmpegReconnect, "房间级覆盖应生效")
+}
+
+func TestGotifyConfigUpdatesValidation(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
+
+	cfg := configs.NewConfig()
+	cfg.File = filepath.Join(t.TempDir(), "config.yml")
+	configs.SetCurrentConfig(cfg)
+	require.NoError(t, cfg.Marshal())
+
+	sendPatch := func(payload map[string]interface{}) *httptest.ResponseRecorder {
+		body, err := json.Marshal(payload)
+		require.NoError(t, err)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPatch, "/api/config", bytes.NewReader(body))
+		updateConfig(rec, req)
+		return rec
+	}
+
+	// 1. 越界优先级应返回 400 且不修改原配置
+	rec := sendPatch(map[string]interface{}{
+		"notify": map[string]interface{}{
+			"gotify": map[string]interface{}{
+				"priority": 11,
+			},
+		},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, 5, configs.GetCurrentConfig().Notify.Gotify.Priority)
+
+	// 2. 非整数优先级应返回 400
+	rec = sendPatch(map[string]interface{}{
+		"notify": map[string]interface{}{
+			"gotify": map[string]interface{}{
+				"priority": 3.5,
+			},
+		},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// 3. 启用时非法 URL 应返回 400
+	rec = sendPatch(map[string]interface{}{
+		"notify": map[string]interface{}{
+			"gotify": map[string]interface{}{
+				"enable":    true,
+				"serverURL": "ftp://gotify.example.com",
+				"token":     "app-token",
+				"priority":  6,
+			},
+		},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.False(t, configs.GetCurrentConfig().Notify.Gotify.Enable)
+
+	// 4. 启用时缺少 Token 应返回 400
+	rec = sendPatch(map[string]interface{}{
+		"notify": map[string]interface{}{
+			"gotify": map[string]interface{}{
+				"enable":    true,
+				"serverURL": "https://gotify.example.com",
+				"token":     "   ",
+				"priority":  6,
+			},
+		},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// 5. 合法配置应保存成功（自动去除首尾空白）
+	rec = sendPatch(map[string]interface{}{
+		"notify": map[string]interface{}{
+			"gotify": map[string]interface{}{
+				"enable":    true,
+				"serverURL": " https://gotify.example.com/ ",
+				"token":     " secret-token ",
+				"priority":  8,
+			},
+		},
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
+	updated := configs.GetCurrentConfig().Notify.Gotify
+	assert.True(t, updated.Enable)
+	assert.Equal(t, "https://gotify.example.com/", updated.ServerURL)
+	assert.Equal(t, "secret-token", updated.Token)
+	assert.Equal(t, 8, updated.Priority)
+
+	// 6. 关闭时清空地址与 Token 应允许保存
+	rec = sendPatch(map[string]interface{}{
+		"notify": map[string]interface{}{
+			"gotify": map[string]interface{}{
+				"enable":    false,
+				"serverURL": "",
+				"token":     "",
+			},
+		},
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.False(t, configs.GetCurrentConfig().Notify.Gotify.Enable)
 }
