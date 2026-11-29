@@ -145,19 +145,28 @@ func TestTryRecordNativeHTTPOutput(t *testing.T) {
 			if requests.Load() == 0 || !headersOK.Load() {
 				t.Fatalf("未带预期请求头读取本地流: 请求数=%d，请求头正确=%v", requests.Load(), headersOK.Load())
 			}
-			output, err := os.ReadFile(filepath.Join(cfg.OutPutPath, "recording.flv"))
-			if err != nil {
-				t.Fatalf("读取真实录制输出失败: %v", err)
-			}
-			if !bytes.Equal(output, tt.want) {
-				t.Fatalf("落盘内容不符合预期: 得到 %x，期望 %x", output, tt.want)
+			outputPath := filepath.Join(cfg.OutPutPath, "recording.flv")
+			if len(tt.want) == 0 {
+				if stat, statErr := os.Stat(outputPath); statErr == nil {
+					t.Fatalf("非法输入产生的空文件应被清理，但文件仍存在（大小 %d 字节）", stat.Size())
+				} else if !os.IsNotExist(statErr) {
+					t.Fatalf("检查录制输出文件状态失败: %v", statErr)
+				}
+			} else {
+				output, err := os.ReadFile(outputPath)
+				if err != nil {
+					t.Fatalf("读取真实录制输出失败: %v", err)
+				}
+				if !bytes.Equal(output, tt.want) {
+					t.Fatalf("落盘内容不符合预期: 得到 %x，期望 %x", output, tt.want)
+				}
+				if tt.name != tests[0].name && bytes.Equal(output, completeOutput) {
+					t.Fatal("截断或非法流不应被当成完整输出")
+				}
 			}
 			logs := logger.GetLogs()
 			if !strings.Contains(logs, "failed to parse live stream") || !strings.Contains(logs, tt.wantError) {
 				t.Fatalf("断流或非法输入应报告实际 parser 错误 %q，日志: %s", tt.wantError, logs)
-			}
-			if tt.name != tests[0].name && bytes.Equal(output, completeOutput) {
-				t.Fatal("截断或非法流不应被当成完整输出")
 			}
 		})
 	}

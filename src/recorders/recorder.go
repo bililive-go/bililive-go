@@ -871,6 +871,9 @@ func (r *recorder) tryRecord(ctx context.Context) {
 
 	if err != nil {
 		r.getLogger().WithError(err).Error("failed to parse live stream")
+		// 先清理 0 字节视频文件，再清理无对应视频文件的残留弹幕，
+		// 避免 0 字节视频文件被误判为“存在对应视频文件”从而阻碍孤立 .ass 清理。
+		removeEmptyFile(fileName)
 		// 视频流快速失败时（如 404），清理没有对应视频文件的残留弹幕
 		if elapsed := time.Since(r.startTime); elapsed < fastFailThreshold {
 			cleanupOrphanedDanmakuFiles(dmFile)
