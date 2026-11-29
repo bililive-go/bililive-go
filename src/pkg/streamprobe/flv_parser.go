@@ -55,7 +55,8 @@ var (
 )
 
 // parseFLVHeader 解析 FLV 文件头（9 字节）
-// 返回头部的原始字节数据
+// 返回头部的原始字节数据。签名不符（ErrNotFLV）时同样返回已读出的字节：
+// 它们已经从流里消耗掉了，调用方要原样透传就必须拿回来。
 func parseFLVHeader(r io.Reader) ([]byte, error) {
 	header := make([]byte, flvHeaderSize)
 	if _, err := io.ReadFull(r, header); err != nil {
@@ -64,7 +65,7 @@ func parseFLVHeader(r io.Reader) ([]byte, error) {
 
 	// 验证 FLV 签名 "FLV"
 	if header[0] != 'F' || header[1] != 'L' || header[2] != 'V' {
-		return nil, ErrNotFLV
+		return header, ErrNotFLV
 	}
 
 	return header, nil
@@ -103,7 +104,8 @@ func parseFLVStreamInfo(r io.Reader, maxTags int) (*StreamHeaderInfo, []byte, er
 	// 解析 FLV 头
 	headerData, err := parseFLVHeader(r)
 	if err != nil {
-		return nil, nil, err
+		// 不是 FLV 时把已消耗的字节交还调用方，由它决定是否原样透传
+		return nil, headerData, err
 	}
 
 	// 收集所有已读取的数据（用于后续转发）

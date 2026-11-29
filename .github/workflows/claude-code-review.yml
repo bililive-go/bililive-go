@@ -3,23 +3,27 @@ name: Claude Code Review
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
-    # Optional: Only run on specific file changes
-    # paths:
-    #   - "src/**/*.ts"
-    #   - "src/**/*.tsx"
-    #   - "src/**/*.js"
-    #   - "src/**/*.jsx"
+
+# 同一 PR 推送新提交时取消前一次尚未跑完的审查
+concurrency:
+  group: claude-code-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   claude-review:
-    # 跳过来自 Fork 仓库的 PR，因为 GitHub 安全机制不允许 Fork PR 获取 OIDC Token
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    # 跳过来自 Fork 仓库的 PR（GitHub 安全机制不允许 Fork PR 获取 OIDC Token）、
+    # Bot（如 dependabot[bot]）创建或触发的 PR，以及尚未就绪的 Draft PR
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.type != 'Bot' &&
+      !endsWith(github.actor, '[bot]') &&
+      !github.event.pull_request.draft
 
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
-      issues: read
+      pull-requests: write
+      issues: write
       id-token: write
 
     steps:
@@ -33,9 +37,24 @@ jobs:
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
-          plugins: 'code-review@claude-code-plugins'
-          prompt: '/code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }}'
-          # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
-          # or https://code.claude.com/docs/en/cli-reference for available options
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+            HEAD SHA: ${{ github.event.pull_request.head.sha }}
 
+            请对这个 Pull Request 进行高信噪比的代码审查，并**全程使用简体中文**输出评审意见。
+
+            审查重点（仅关注高置信度、真实有价值的问题，忽略纯粹的代码风格挑刺）：
+            1. 逻辑 Bug、边界条件遗漏、错误吞没或空指针风险；
+            2. 并发竞争、死锁、资源/句柄/Goroutine 泄漏；
+            3. 安全与隐私风险（如凭据/Cookie 跨域名泄露、路径穿越、命令注入等）；
+            4. 回归风险、与项目既有架构/规范（见仓库根目录 `AGENTS.md`）明显冲突的实现；
+            5. 关键路径是否缺少必要的单元测试覆盖。
+
+            输出与评论要求：
+            - PR 分支已检出在当前工作目录，可直接使用 `gh pr view`、`gh pr diff` 和本地文件查看上下文。
+            - 如果这是一个后续增量推送（此前 PR 已有你的评论），请重点复核最新提交（`HEAD SHA`）是否已修复之前的问题，以及增量改动是否引入新问题，避免重复发表已解决或重复的评论。
+            - 对具体代码行的问题，优先使用 `mcp__github_inline_comment__create_inline_comment`（务必传 `confirmed: true`）在对应行发表行内评论，并标注严重级别（P1 阻塞 / P2 建议修复）。
+            - 最后务必使用 `gh pr comment` 发表一条简洁的中文总评（注明所审查的短提交哈希、总结发现的问题列表；若未发现需要修复的问题，明确给出「无阻塞/待修问题，建议通过」结论）。
+          claude_args: |
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr list:*)"

@@ -11,13 +11,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bluele/gcache"
-
 	_ "github.com/bililive-go/bililive-go/src/cmd/bililive/internal"
 	"github.com/bililive-go/bililive-go/src/cmd/bililive/internal/flag"
 	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/consts"
 	"github.com/bililive-go/bililive-go/src/instance"
+	"github.com/bililive-go/bililive-go/src/interfaces"
 	"github.com/bililive-go/bililive-go/src/listeners"
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/livestate"
@@ -33,8 +32,8 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/memwatch"
 	"github.com/bililive-go/bililive-go/src/pkg/metadata"
 	"github.com/bililive-go/bililive-go/src/pkg/openlist"
-	"github.com/bililive-go/bililive-go/src/pkg/ratelimit"
 	bilisentryPkg "github.com/bililive-go/bililive-go/src/pkg/sentry"
+	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/pkg/telemetry"
 	"github.com/bililive-go/bililive-go/src/pkg/update"
 	"github.com/bililive-go/bililive-go/src/recorders"
@@ -192,6 +191,9 @@ func main() {
 	// 捕获主 goroutine 的 panic
 	defer bilisentryPkg.Recover()
 
+	// 解析命令行参数
+	flag.Parse()
+
 	// 如果提供了 --sync-built-in-tools-to-path，则进行同步（下载容器内置工具并清理其他版本/其他工具）后退出
 	if flag.SyncBuiltInToolsToPath != nil && *flag.SyncBuiltInToolsToPath != "" {
 		if err := tools.SyncBuiltInTools(*flag.SyncBuiltInToolsToPath); err != nil {
@@ -253,9 +255,7 @@ func main() {
 	telemetry.Init(consts.AppVersion, telemetryEnabled)
 
 	inst := new(instance.Instance)
-	// TODO: Replace gcache with hashmap.
-	// LRU seems not necessary here.
-	inst.Cache = gcache.New(4096).LRU().Build()
+	inst.Cache = simplecache.New[live.Live, *live.Info]()
 
 	// 创建可取消的根 context，所有 goroutine 都应该使用派生自此 context 的子 context
 	// 这样可以通过取消根 context 来优雅地关闭所有 goroutine
@@ -277,7 +277,11 @@ func main() {
 		logger.Debugf("flag: %s used.", os.Args)
 	}
 	logger.Debugf("%+v", consts.GetAppInfo())
-	logger.Debugf("%+v", configs.GetCurrentConfig())
+	logger.Debugf("%+v", configs.CloneForLog(configs.GetCurrentConfig()))
+
+	// 提前声明信号通道，以便后续 OnShutdownRequest 闭包可以引用它
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
 
 	// 初始化更新管理器并尝试连接到启动器（如果由启动器启动）
 	var updateManager *update.Manager
@@ -315,7 +319,14 @@ func main() {
 				logger.Infof("收到启动器关闭请求，优雅期 %d 秒", gracePeriod)
 				// 发送关闭确认
 				updateManager.AckShutdown()
-				// 触发主程序关闭
+				// 触发完整关闭流程（包括 tools.Cleanup），而非仅 rootCancel。
+				// 确保 bililive-tools 等子进程在 Launcher 超时重启时被正确清理，
+				// 避免端口占用导致下次启动失败（issue #1129）。
+				select {
+				case c <- syscall.SIGTERM:
+				default:
+				}
+				// 立即取消 context，确保关闭请求即时生效（即使关闭 goroutine 尚未启动也能中断初始化流程）
 				rootCancel()
 			})
 		}
@@ -329,6 +340,8 @@ func main() {
 
 	// 如果启用了云上传功能，初始化 OpenList 管理器
 	var openlistManager *openlist.Manager
+	// 串行化 OpenList 生命周期操作，防止快速 enable/disable 导致服务泄漏
+	var openlistLifecycleMu sync.Mutex
 	if config.OnRecordFinished.CloudUpload.Enable {
 		// 获取 OpenList 数据目录
 		openlistDataPath := config.OpenList.DataPath
@@ -347,6 +360,9 @@ func main() {
 		bilisentryPkg.Go(func() {
 			if err := openlistManager.Start(rootCtx); err != nil {
 				logger.WithError(err).Error("启动 OpenList 失败，云上传功能将不可用")
+				// 启动失败时清除全局指针（CAS：仅当仍为当前实例时才清除，避免误清新 Manager）
+				openlist.ClearGlobalManagerIf(openlistManager)
+				openlistManager = nil
 			}
 		})
 
@@ -355,6 +371,113 @@ func main() {
 
 		logger.Info("云上传功能已启用")
 	}
+
+	// 注册配置更新回调：当用户通过 Web UI 首次启用云上传时，自动创建并启动 OpenList Manager
+	configs.RegisterAfterUpdate(func(oldCfg, newCfg *configs.Config) {
+		if newCfg == nil {
+			return
+		}
+		wasEnabled := oldCfg != nil && oldCfg.OnRecordFinished.CloudUpload.Enable
+		isEnabled := newCfg.OnRecordFinished.CloudUpload.Enable
+
+		// 关闭云上传：停止 OpenList 进程
+		if wasEnabled && !isEnabled {
+			openlistLifecycleMu.Lock()
+			defer openlistLifecycleMu.Unlock()
+			if mgr := openlist.GetGlobalManager(); mgr != nil {
+				logger.Info("检测到云上传已关闭，正在停止 OpenList...")
+				mgr.Stop()
+				servers.SetOpenListManager(nil)
+				openlistManager = nil
+			}
+			return
+		}
+
+		// 开启云上传：启动 OpenList 进程
+		if wasEnabled || !isEnabled {
+			// 云上传保持启用：检查是否需要重建 Manager（端口或数据目录变更）
+			if wasEnabled && isEnabled {
+				if mgr := openlist.GetGlobalManager(); mgr != nil {
+					// 解析新的配置值
+					newPort := newCfg.OpenList.Port
+					if newPort == 0 {
+						newPort = 5244
+					}
+					newDataPath := newCfg.OpenList.DataPath
+					if newDataPath == "" {
+						newDataPath = filepath.Join(newCfg.AppDataPath, "openlist")
+					}
+					// 与 Manager 当前值比较
+					if mgr.GetPort() != newPort || mgr.GetDataPath() != newDataPath {
+						logger.Infof("检测到 OpenList 配置变更（端口: %d→%d, 数据目录: %s→%s），正在重建 Manager...",
+							mgr.GetPort(), newPort, mgr.GetDataPath(), newDataPath)
+						openlistLifecycleMu.Lock()
+						mgr.Stop()
+						servers.SetOpenListManager(nil)
+						// 创建新 Manager 并启动
+						newMgr := openlist.NewManager(newDataPath, newPort)
+						servers.SetOpenListManager(newMgr)
+						openlistManager = newMgr
+						openlistLifecycleMu.Unlock()
+						bilisentryPkg.Go(func() {
+							if err := newMgr.Start(rootCtx); err != nil {
+								logger.WithError(err).Error("重建 OpenList 失败")
+								openlistLifecycleMu.Lock()
+								// CAS：仅当全局仍为 newMgr 时才清除
+								openlist.ClearGlobalManagerIf(newMgr)
+								openlistManager = nil
+								openlistLifecycleMu.Unlock()
+							}
+						})
+					}
+				}
+			}
+			return
+		}
+
+		openlistLifecycleMu.Lock()
+		// 已有 Manager 则跳过
+		if openlist.GetGlobalManager() != nil {
+			openlistLifecycleMu.Unlock()
+			return
+		}
+
+		logger.Info("检测到云上传已启用，正在初始化 OpenList...")
+
+		openlistDataPath := newCfg.OpenList.DataPath
+		if openlistDataPath == "" {
+			openlistDataPath = filepath.Join(newCfg.AppDataPath, "openlist")
+		}
+		openlistPort := newCfg.OpenList.Port
+		if openlistPort == 0 {
+			openlistPort = 5244
+		}
+
+		mgr := openlist.NewManager(openlistDataPath, openlistPort)
+		// 先设置全局 Manager，让 API 端能立即获取到状态
+		servers.SetOpenListManager(mgr)
+		openlistLifecycleMu.Unlock()
+
+		// 在后台启动 OpenList 进程（需要 rootCtx 生命周期）
+		bilisentryPkg.Go(func() {
+			if err := mgr.Start(rootCtx); err != nil {
+				logger.WithError(err).Error("动态启动 OpenList 失败，云上传功能将不可用")
+				// CAS：仅当全局仍为当前实例时才清除，避免误清新 Manager
+				openlistLifecycleMu.Lock()
+				openlist.ClearGlobalManagerIf(mgr)
+				openlistLifecycleMu.Unlock()
+				return
+			}
+			// Start 完成后复核配置：如果在 waitForReady 期间配置已关闭，立即清理
+			openlistLifecycleMu.Lock()
+			defer openlistLifecycleMu.Unlock()
+			if cfg := configs.GetCurrentConfig(); cfg == nil || !cfg.OnRecordFinished.CloudUpload.Enable {
+				logger.Info("OpenList 启动完成但云上传已关闭，立即停止")
+				mgr.Stop()
+				openlist.ClearGlobalManagerIf(mgr)
+			}
+		})
+	})
 
 	// 初始化 Pipeline 管道管理器
 	pipelineDbPath := filepath.Join(config.AppDataPath, "db", "pipeline.db")
@@ -436,6 +559,15 @@ func main() {
 
 	// 异步检测并（按需）下载 FFmpeg，不阻塞启动流程
 	tools.FFmpegAsyncInit(ctx)
+
+	// 启动斗鱼 cookie 后台自动续期（仅在存有 LTP0 长期凭证时实际发起 safeAuth 换票，
+	// 与 Web RPC 是否启用无关，保证无界面后台录制也能长期保持登录态）
+	servers.StartDouyuCookieKeeper(ctx)
+
+	// 工具链是异步初始化的，WebUI 会先于工具就绪启动。
+	// 注册就绪检查，让依赖外部工具的平台（抖音依赖 bililive-tools）在工具可用之前
+	// 不去请求直播间信息，从而也不会启动录制任务。
+	live.SetPlatformReadinessChecker(tools.PlatformDependenciesReady)
 
 	// 启动 manager
 	if err = lm.Start(ctx); err != nil {
@@ -531,28 +663,223 @@ func main() {
 	// 第一步：立即为所有配置的直播间创建 InitializingLive，让前端可以看到
 	cfg := configs.GetCurrentConfig()
 
-	// 确保所有平台都有最小访问限制（用于控制并行初始化时的请求速度）
-	for _, room := range cfg.LiveRooms {
-		platformKey := configs.GetPlatformKeyFromUrl(room.Url)
-		if platformKey != "" {
-			minInterval := cfg.GetPlatformMinAccessInterval(platformKey)
-			ratelimit.GetGlobalRateLimiter().SetPlatformLimit(platformKey, minInterval)
-		}
-	}
-
-	// 分两批处理：监听中的直播间和非监听的直播间
-	var listeningRooms []live.Live
-	var nonListeningRooms []live.Live
-
 	// 创建初始化完成的回调函数
 	// 当 InitializingLive.GetInfo() 成功获取真实信息时，会自动调用此回调
 	onInitFinished := func(initializingLive live.Live, originalLive live.Live, info *live.Info) {
-		// 触发 RoomInitializingFinished 事件，让 manager 处理后续逻辑
-		ed.DispatchEvent(events.NewEvent(listeners.RoomInitializingFinished, live.InitializingFinishedParam{
+		// 必须等待旧监听器替换完成后再让 InitializingLive.GetInfo 返回。
+		// 否则旧监听器会先派发 LiveStart，而替换过程又会异步派发 ListenStop 和新的
+		// LiveStart，事件执行顺序不确定，可能出现「新 LiveStart 判断录制器已存在，
+		// 随后旧 ListenStop 又删除录制器」并导致直播中但不再录制。
+		ed.DispatchEventSync(events.NewEvent(listeners.RoomInitializingFinished, live.InitializingFinishedParam{
 			InitializingLive: initializingLive,
 			Live:             originalLive,
 			Info:             info,
 		}))
+	}
+
+	roomInitResult := initConfiguredLiveRooms(ctx, inst, cfg, lm, liveStateManager, logger, onInitFinished)
+	listeningRooms := roomInitResult.listeningRooms
+	nonListeningRooms := roomInitResult.nonListeningRooms
+
+	logger.Infof("Created %d live rooms (%d listening, %d not listening)",
+		inst.Lives.Len(), len(listeningRooms), len(nonListeningRooms))
+
+	var shutdownOnce sync.Once
+	shutdownComplete := make(chan struct{})
+	runShutdown := func(reason string) {
+		shutdownOnce.Do(func() {
+			defer close(shutdownComplete)
+			logger.Info(reason)
+			// 取消根 context，这会导致所有派生的 context 被取消
+			// 包括：WrappedLive 的调度器、非监听直播间的初始化循环等
+			rootCancel()
+			// 关闭 HTTP 服务器
+			if cfg := configs.GetCurrentConfig(); cfg != nil && cfg.RPC.Enable && inst.Server != nil {
+				inst.Server.Close(ctx)
+			}
+			// 关闭管理器
+			inst.ListenerManager.Close(ctx)
+			inst.RecorderManager.Close(ctx)
+			// 关闭 Pipeline 管道管理器
+			if inst.PipelineManager != nil {
+				inst.PipelineManager.Close(ctx)
+			}
+			// 等待异步通知 goroutine（如 Telegram/Email 摘要发送）完成
+			// 必须在 PipelineManager.Close 之后——pipeline 回调可能触发最后的通知
+			if rm, ok := inst.RecorderManager.(recorders.Manager); ok {
+				rm.WaitForNotifications()
+			}
+			// 关闭直播间状态管理器
+			if liveStateManager != nil {
+				liveStateManager.Close()
+			}
+			// 停止内存监控器
+			memWatcher.Stop()
+			// 关闭 IO 统计模块
+			if inst.IOStatsModule != nil {
+				inst.IOStatsModule.Close(ctx)
+			}
+			// 关闭 OpenList 管理器
+			if openlistManager != nil {
+				openlistManager.Stop()
+			}
+			// 停止自动更新器
+			servers.StopAutoUpdater()
+			// 终止所有子进程（bililive-tools 等）并关闭 remotetools WebUI。
+			// 在所有关闭路径下执行，确保端口被释放（issue #1129）。
+			tools.Cleanup()
+			logger.Info("Shutdown complete")
+		})
+	}
+
+	if shouldExitWithoutBlocking(cfg, roomInitResult.startedListeners) {
+		// 当 RPC 已禁用且最终没有任何监听任务成功启动时（例如全员不监听，
+		// 或配置的监听房间均因 URL 无效/不支持平台而跳过），主动执行关闭以释放
+		// manager 在 Start 阶段可能预登记的 WaitGroup 计数并清理资源，让进程自然退出。
+		logger.Warn("RPC 服务已禁用且没有成功启动任何监听任务，程序即将退出")
+		signal.Stop(c)
+		runShutdown("No active listening tasks with RPC disabled, closing...")
+	} else {
+		// 在后台为非监听的直播间循环请求信息（结束初始化状态）
+		// 每个直播间启动一个 goroutine，这样不同平台的直播间可以并行
+		// 同一平台的直播间会被平台速率限制自然串行化
+		// 同一直播间的多次请求会被 WrappedLive 的调度器合并
+		var initWg sync.WaitGroup
+		for _, l := range nonListeningRooms {
+			initWg.Add(1)
+			l := l
+			bilisentryPkg.GoWithContext(ctx, func(ctx context.Context) {
+				defer initWg.Done()
+
+				for {
+					// 检查是否已完成初始化
+					if wrappedLive, ok := l.(*live.WrappedLive); ok {
+						if setter, ok := wrappedLive.Live.(live.InitializingLiveSetter); ok {
+							if setter.IsFinished() {
+								// 已完成初始化，退出循环
+								return
+							}
+						}
+					}
+
+					// 使用 GetInfoWithInterval 等待间隔后发送请求
+					// 由于每个直播间有自己的调度器，不同平台的直播间会并行
+					// 同一平台的直播间会被平台速率限制自然串行化
+					// 使用 ctx（派生自 rootCtx），当 rootCancel() 被调用时会自动取消
+					_, err := l.GetInfoWithInterval(ctx)
+					if err != nil {
+						// 如果是 context 取消导致的错误，说明程序正在退出
+						if ctx.Err() != nil {
+							return
+						}
+						logger.WithFields(map[string]any{"url": l.GetRawUrl()}).Warn("failed to initialize non-listening room: " + err.Error())
+						// 继续重试
+						continue
+					}
+
+					// GetInfo 成功后，InitializingLive 会自动触发回调完成初始化
+					// 检查是否真的完成了初始化
+					if wrappedLive, ok := l.(*live.WrappedLive); ok {
+						if setter, ok := wrappedLive.Live.(live.InitializingLiveSetter); ok {
+							if setter.IsFinished() {
+								// 初始化完成，退出循环
+								return
+							}
+						}
+					}
+					// 如果还没完成，继续循环重试
+				}
+			})
+		}
+
+		// 在另一个 goroutine 中等待所有初始化完成
+		bilisentryPkg.Go(func() {
+			initWg.Wait()
+			logger.Info("all non-listening rooms initialized")
+		})
+
+		msgChan := c
+
+		// 注册关闭回调，供更新系统在热重启时触发优雅关闭
+		servers.SetShutdownFunc(func() {
+			select {
+			case c <- os.Interrupt:
+			default:
+			}
+		})
+		bilisentryPkg.Go(func() {
+			<-msgChan
+			runShutdown("Received shutdown signal, closing...")
+		})
+	}
+
+	inst.WaitGroup.Wait()
+	// WaitGroup 只覆盖 Server、ListenerManager 和 RecorderManager。
+	// 收到关闭请求后还必须等待其余模块和 tools.Cleanup() 完成，避免主程序退出后
+	// Launcher 立即启动新版本，与尚未退出的 bililive-tools 等子进程争用端口。
+	select {
+	case <-rootCtx.Done():
+		<-shutdownComplete
+	default:
+	}
+
+	// 检查是否需要就地切换到 launcher 模式
+	// 如果用户在前端点击了"立即更新"，doApplyUpdate 会设置此标志并触发服务关闭
+	// 所有 bgo 服务已关闭（端口释放），但进程仍然存活
+	// 现在重新执行 launcher 检查：launcher-state.json 已经被更新，
+	// shouldRunAsLauncher() 会启动 launcher.Runner 来运行新版本 bgo 子进程
+	// launcher.Runner.Run() 阻塞运行，直到新版本退出后才返回
+	// 这样进程不会退出，Docker 容器不会重启
+	if servers.PendingLauncherTransition() {
+		logger.Infof("====== 版本切换: 所有服务已关闭，正在进入 Launcher 模式 (AppDataPath=%s) ======", configs.GetCurrentConfig().AppDataPath)
+
+		// 如果当前进程是由父 Launcher 启动的（BILILIVE_LAUNCHER=1），
+		// 不能自己再变成 launcher——否则两个 launcher 会争抢同一个 Named Pipe。
+		// 正确做法：直接退出，让父 Launcher 的 Run() 循环重新读取
+		// launcher-state.json 并启动新版本。
+		if os.Getenv("BILILIVE_LAUNCHER") == "1" {
+			logger.Info("由父 Launcher 管理，直接退出，由父 Launcher 启动新版本")
+			return
+		}
+
+		// 独立运行模式（非 launcher 子进程）：自己变成 launcher
+		if shouldRunAsLauncher() {
+			logger.Info("Launcher 模式执行完毕")
+			return
+		}
+		logger.Warn("Launcher 检查未通过，程序即将退出")
+	}
+
+	logger.Info("Bye~")
+}
+
+type initLiveRoomsResult struct {
+	listeningRooms    []live.Live
+	nonListeningRooms []live.Live
+	startedListeners  int
+}
+
+// shouldExitWithoutBlocking 判断在直播间初始化与监听启动完成后，
+// 是否因 RPC 已关闭且不存在任何成功启动的监听任务而应直接退出。
+func shouldExitWithoutBlocking(cfg *configs.Config, startedListeners int) bool {
+	if cfg == nil {
+		return true
+	}
+	return !cfg.RPC.Enable && startedListeners == 0
+}
+
+func initConfiguredLiveRooms(
+	ctx context.Context,
+	inst *instance.Instance,
+	cfg *configs.Config,
+	lm listeners.Manager,
+	liveStateManager *livestate.Manager,
+	logger *interfaces.Logger,
+	onInitFinished live.InitializingFinishedCallback,
+) initLiveRoomsResult {
+	var result initLiveRoomsResult
+	if cfg == nil {
+		return result
 	}
 
 	for index := range cfg.LiveRooms {
@@ -603,158 +930,20 @@ func main() {
 
 		// 分类直播间
 		if room.IsListening {
-			listeningRooms = append(listeningRooms, l)
+			result.listeningRooms = append(result.listeningRooms, l)
 		} else {
-			nonListeningRooms = append(nonListeningRooms, l)
+			result.nonListeningRooms = append(result.nonListeningRooms, l)
 		}
 	}
 
 	// 优先为监听中的直播间添加 Listener（它们会自动调用 GetInfo）
-	for _, l := range listeningRooms {
+	for _, l := range result.listeningRooms {
 		if err := lm.AddListener(ctx, l); err != nil {
 			logger.WithFields(map[string]any{"url": l.GetRawUrl()}).Error(err)
+			continue
 		}
+		result.startedListeners++
 	}
 
-	// 在后台为非监听的直播间循环请求信息（结束初始化状态）
-	// 每个直播间启动一个 goroutine，这样不同平台的直播间可以并行
-	// 同一平台的直播间会被平台速率限制自然串行化
-	// 同一直播间的多次请求会被 WrappedLive 的调度器合并
-	var initWg sync.WaitGroup
-	for _, l := range nonListeningRooms {
-		initWg.Add(1)
-		l := l
-		bilisentryPkg.GoWithContext(ctx, func(ctx context.Context) {
-			defer initWg.Done()
-
-			for {
-				// 检查是否已完成初始化
-				if wrappedLive, ok := l.(*live.WrappedLive); ok {
-					if setter, ok := wrappedLive.Live.(live.InitializingLiveSetter); ok {
-						if setter.IsFinished() {
-							// 已完成初始化，退出循环
-							return
-						}
-					}
-				}
-
-				// 使用 GetInfoWithInterval 等待间隔后发送请求
-				// 由于每个直播间有自己的调度器，不同平台的直播间会并行
-				// 同一平台的直播间会被平台速率限制自然串行化
-				// 使用 ctx（派生自 rootCtx），当 rootCancel() 被调用时会自动取消
-				_, err := l.GetInfoWithInterval(ctx)
-				if err != nil {
-					// 如果是 context 取消导致的错误，说明程序正在退出
-					if ctx.Err() != nil {
-						return
-					}
-					logger.WithFields(map[string]any{"url": l.GetRawUrl()}).Warn("failed to initialize non-listening room: " + err.Error())
-					// 继续重试
-					continue
-				}
-
-				// GetInfo 成功后，InitializingLive 会自动触发回调完成初始化
-				// 检查是否真的完成了初始化
-				if wrappedLive, ok := l.(*live.WrappedLive); ok {
-					if setter, ok := wrappedLive.Live.(live.InitializingLiveSetter); ok {
-						if setter.IsFinished() {
-							// 初始化完成，退出循环
-							return
-						}
-					}
-				}
-				// 如果还没完成，继续循环重试
-			}
-		})
-	}
-
-	// 在另一个 goroutine 中等待所有初始化完成
-	bilisentryPkg.Go(func() {
-		initWg.Wait()
-		logger.Info("all non-listening rooms initialized")
-	})
-
-	logger.Infof("Created %d live rooms (%d listening, %d not listening)",
-		inst.Lives.Len(), len(listeningRooms), len(nonListeningRooms))
-
-	c := make(chan os.Signal, 1)
-	// 使用 os.Interrupt 更跨平台，在 Windows 上 SIGHUP 可能不被支持
-	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-	msgChan := c
-
-	// 注册关闭回调，供更新系统在热重启时触发优雅关闭
-	servers.SetShutdownFunc(func() {
-		c <- os.Interrupt
-	})
-	bilisentryPkg.Go(func() {
-		<-msgChan
-		logger.Info("Received shutdown signal, closing...")
-		// 取消根 context，这会导致所有派生的 context 被取消
-		// 包括：WrappedLive 的调度器、非监听直播间的初始化循环等
-		rootCancel()
-		// 关闭 HTTP 服务器
-		if cfg := configs.GetCurrentConfig(); cfg != nil && cfg.RPC.Enable {
-			inst.Server.Close(ctx)
-		}
-		// 关闭管理器
-		inst.ListenerManager.Close(ctx)
-		inst.RecorderManager.Close(ctx)
-		// 关闭 Pipeline 管道管理器
-		if inst.PipelineManager != nil {
-			inst.PipelineManager.Close(ctx)
-		}
-		// 关闭直播间状态管理器
-		if liveStateManager != nil {
-			liveStateManager.Close()
-		}
-		// 停止内存监控器
-		memWatcher.Stop()
-		// 关闭 IO 统计模块
-		if inst.IOStatsModule != nil {
-			inst.IOStatsModule.Close(ctx)
-		}
-		// 关闭 OpenList 管理器
-		if openlistManager != nil {
-			openlistManager.Stop()
-		}
-		// 停止自动更新器
-		servers.StopAutoUpdater()
-		logger.Info("Shutdown complete")
-	})
-
-	inst.WaitGroup.Wait()
-
-	// 检查是否需要就地切换到 launcher 模式
-	// 如果用户在前端点击了"立即更新"，doApplyUpdate 会设置此标志并触发服务关闭
-	// 所有 bgo 服务已关闭（端口释放），但进程仍然存活
-	// 现在重新执行 launcher 检查：launcher-state.json 已经被更新，
-	// shouldRunAsLauncher() 会启动 launcher.Runner 来运行新版本 bgo 子进程
-	// launcher.Runner.Run() 阻塞运行，直到新版本退出后才返回
-	// 这样进程不会退出，Docker 容器不会重启
-	if servers.PendingLauncherTransition() {
-		logger.Infof("====== 版本切换: 所有服务已关闭，正在进入 Launcher 模式 (AppDataPath=%s) ======", configs.GetCurrentConfig().AppDataPath)
-		// 取消根 context，确保日志文件句柄被关闭（避免新版本清理时文件冲突）
-		rootCancel()
-		// 在进入 launcher 模式前，终止所有子进程（btools、klive 等）并关闭 remotetools WebUI
-		// 确保端口被释放，否则新版本 bgo 启动时会遇到 EADDRINUSE
-		tools.Cleanup()
-
-		// 如果当前进程是由父 Launcher 启动的（BILILIVE_LAUNCHER=1），
-		// 不能自己再变成 launcher——否则两个 launcher 会争抢同一个 Named Pipe。
-		// 正确做法：直接退出，让父 Launcher 的 Run() 循环重新读取
-		// launcher-state.json 并启动新版本。
-		if os.Getenv("BILILIVE_LAUNCHER") == "1" {
-			logger.Info("由父 Launcher 管理，直接退出，由父 Launcher 启动新版本")
-			return
-		}
-
-		// 独立运行模式（非 launcher 子进程）：自己变成 launcher
-		if shouldRunAsLauncher() {
-			logger.Info("Launcher 模式执行完毕")
-			return
-		}
-		logger.Warn("Launcher 检查未通过，程序即将退出")
-	}
-
-	logger.Info("Bye~")
+	return result
 }
