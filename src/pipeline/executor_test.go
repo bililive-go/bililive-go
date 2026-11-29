@@ -514,3 +514,60 @@ func TestExecute_UploadCleanupFollowsOnlyTheReplacedFile(t *testing.T) {
 		})
 	}
 }
+
+func TestExecute_ResumeLegacyCloudUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		deleteAfter  bool
+		uploadTiming string
+		uploadRan    bool
+		wantDelete   bool
+	}{
+		{name: "delete enabled", deleteAfter: true, uploadRan: true, wantDelete: true},
+		{name: "delete disabled", uploadRan: true},
+		{name: "immediate upload", deleteAfter: true, uploadTiming: "immediate", uploadRan: true},
+		{name: "no upload performed", deleteAfter: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			video := createTempFile(t, dir, "recording.mkv")
+			cover := createTempFile(t, dir, "cover.jpg")
+			input := []FileInfo{
+				{Path: video, Type: FileTypeVideo, Metadata: map[string]any{"uploaded": true}},
+				{Path: cover, Type: FileTypeCover, Metadata: map[string]any{"uploaded": true}},
+			}
+			config := &PipelineConfig{Stages: []StageConfig{
+				{Name: StageNameCloudUpload, Options: map[string]any{
+					OptionDeleteAfter:  tc.deleteAfter,
+					OptionUploadTiming: tc.uploadTiming,
+					OptionFileTypes:    []any{string(FileTypeVideo)},
+				}},
+				{Name: "finish"},
+			}}
+			previous := []StageResult{{
+				StageName:   StageNameCloudUpload,
+				Status:      StageStatusCompleted,
+				OutputFiles: input,
+			}}
+			if tc.uploadRan {
+				previous[0].Commands = []string{"upload " + video + " to remote/recording.mkv"}
+			}
+			executor := NewExecutor(logrus.StandardLogger())
+			executor.RegisterStage("finish", func(StageConfig) (Stage, error) {
+				return &mockStage{name: "finish", executeFn: func(_ *PipelineContext, files []FileInfo) ([]FileInfo, error) {
+					return files, nil
+				}}, nil
+			})
+			ctx := &PipelineContext{Ctx: context.Background()}
+			_, err := executor.execute(ctx, config, input, 1, previous, nil, nil)
+			require.NoError(t, err)
+			if tc.wantDelete {
+				assert.NoFileExists(t, video)
+			} else {
+				assert.FileExists(t, video)
+			}
+			assert.FileExists(t, cover)
+			assert.True(t, ctx.UploadedPaths[video])
+		})
+	}
+}

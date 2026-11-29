@@ -228,21 +228,9 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 	}
 
 	for _, file := range input {
-		// 跳过标记为待删除的中间文件（由其他阶段产出，不应上传）
-		// 例外：uploadSubtitles 时放行 Deletable 的 .ass（如 burn_delete_ass 标记的字幕）
-		if file.Deletable {
-			if !s.uploadSubtitles || strings.ToLower(filepath.Ext(file.Path)) != ".ass" {
-				output = append(output, file)
-				continue
-			}
-		}
-
-		// 文件类型过滤（uploadSubtitles 时放行 .ass 字幕文件）
-		if len(s.fileTypes) > 0 && !s.matchFileType(file.Type) {
-			if !s.uploadSubtitles || strings.ToLower(filepath.Ext(file.Path)) != ".ass" {
-				output = append(output, file)
-				continue
-			}
+		if !pipeline.CloudUploadIncludesFile(file, s.uploadSubtitles, s.fileTypes) {
+			output = append(output, file)
+			continue
 		}
 
 		// 检查文件是否存在
@@ -473,16 +461,6 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 	}
 
 	return output, nil
-}
-
-// matchFileType 检查文件类型是否匹配
-func (s *CloudUploadStage) matchFileType(fileType pipeline.FileType) bool {
-	for _, ft := range s.fileTypes {
-		if strings.EqualFold(ft, string(fileType)) {
-			return true
-		}
-	}
-	return false
 }
 
 // renderTargetPath 渲染目标路径

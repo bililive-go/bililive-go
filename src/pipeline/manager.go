@@ -220,11 +220,12 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 		copy(preservedResults, task.StageResults[:startStage])
 	}
 
-	results, err := m.executor.Execute(
+	results, err := m.executor.execute(
 		pipelineCtx,
 		task.PipelineConfig,
 		task.CurrentFiles,
 		startStage,
+		preservedResults,
 		func(stageIndex int, stageName string, status StageStatus) {
 			// 更新任务进度
 			task.CurrentStage = stageIndex
