@@ -445,10 +445,10 @@ func TestCheck_OlderVersionTargetMissingOrSameFile(t *testing.T) {
 
 func TestCheck_NonSemverAndDevFallback(t *testing.T) {
 	tests := []struct {
-		name             string
-		activeVersion    string
-		currentVersion   string
-		wantBeLauncher   bool
+		name           string
+		activeVersion  string
+		currentVersion string
+		wantBeLauncher bool
 	}{
 		{
 			name:           "双方同为 dev 正常启动",
@@ -616,4 +616,143 @@ func TestStateSave_FailureCleansUpTempFile(t *testing.T) {
 			t.Fatalf("Save 失败后不应残留临时文件: %s", entry.Name())
 		}
 	}
+}
+
+func TestCheck_ExplicitRollbackDoesNotTakeOver(t *testing.T) {
+	t.Run("用户从当前高版本主动回滚时应进入 launcher 模式启动旧版并保留状态", func(t *testing.T) {
+		appDataDir := t.TempDir()
+		oldBin := filepath.Join(appDataDir, "versions", "v0.7.0", "bgo")
+		currentExe := filepath.Join(t.TempDir(), "bgo-v0.8.0")
+		writeTestBinary(t, oldBin)
+		writeTestBinary(t, currentExe)
+
+		// 模拟 doRollback 交换 Active 与 Backup 后的状态：当前高版本位于 Backup 字段
+		initial := &State{
+			ActiveVersion:    "v0.7.0",
+			ActiveBinaryPath: oldBin,
+			BackupVersion:    "v0.8.0",
+			BackupBinaryPath: currentExe,
+			StartupTimeout:   120,
+			MaxRetries:       3,
+			LastUpdateTime:   1700001234,
+		}
+		statePath := writeLauncherState(t, appDataDir, initial)
+
+		res, err := Check(appDataDir, "v0.8.0", currentExe)
+		if err != nil {
+			t.Fatalf("主动回滚场景不应返回错误: %v", err)
+		}
+		if !res.ShouldBeLauncher {
+			t.Fatalf("主动回滚场景应进入 launcher 模式以启动旧版，不应被当前高版本重新接管")
+		}
+		if res.TargetVersion != "v0.7.0" || res.TargetBinaryPath != oldBin {
+			t.Fatalf("回滚目标不匹配: version=%q, path=%q", res.TargetVersion, res.TargetBinaryPath)
+		}
+
+		persisted, err := LoadState(statePath)
+		if err != nil {
+			t.Fatalf("加载持久化状态失败: %v", err)
+		}
+		if persisted.ActiveVersion != initial.ActiveVersion ||
+			persisted.ActiveBinaryPath != initial.ActiveBinaryPath ||
+			persisted.BackupVersion != initial.BackupVersion ||
+			persisted.BackupBinaryPath != initial.BackupBinaryPath ||
+			persisted.LastUpdateTime != initial.LastUpdateTime {
+			t.Fatalf("主动回滚场景不应覆盖状态文件: got=%+v, want=%+v", persisted, initial)
+		}
+	})
+
+	t.Run("相对路径 BackupBinaryPath 与无 v 前缀版本号的主动回滚也能正确识别", func(t *testing.T) {
+		appDataDir := t.TempDir()
+		oldBin := filepath.Join(appDataDir, "versions", "v0.7.0", "bgo")
+		relCurrentExe := filepath.Join("versions", "v0.8.0", "bgo")
+		absCurrentExe := filepath.Join(appDataDir, relCurrentExe)
+		writeTestBinary(t, oldBin)
+		writeTestBinary(t, absCurrentExe)
+
+		writeLauncherState(t, appDataDir, &State{
+			ActiveVersion:    "v0.7.0",
+			ActiveBinaryPath: oldBin,
+			BackupVersion:    "v0.8.0",
+			BackupBinaryPath: relCurrentExe,
+			StartupTimeout:   120,
+			MaxRetries:       3,
+		})
+
+		res, err := Check(appDataDir, "0.8.0", absCurrentExe)
+		if err != nil {
+			t.Fatalf("主动回滚场景不应返回错误: %v", err)
+		}
+		if !res.ShouldBeLauncher {
+			t.Fatalf("相对路径备份的主动回滚应进入 launcher 模式")
+		}
+	})
+
+	t.Run("回滚后若用户将入口升级为更高版本则正常接管并清理备份", func(t *testing.T) {
+		appDataDir := t.TempDir()
+		oldBin := filepath.Join(appDataDir, "versions", "v0.7.0", "bgo")
+		currentExe := filepath.Join(t.TempDir(), "bgo")
+		writeTestBinary(t, oldBin)
+		writeTestBinary(t, currentExe)
+
+		// 此前从 v0.8.0 回滚到 v0.7.0，现在用户把同一入口路径升级成了 v0.9.0
+		statePath := writeLauncherState(t, appDataDir, &State{
+			ActiveVersion:    "v0.7.0",
+			ActiveBinaryPath: oldBin,
+			BackupVersion:    "v0.8.0",
+			BackupBinaryPath: currentExe,
+			StartupTimeout:   120,
+			MaxRetries:       3,
+		})
+
+		res, err := Check(appDataDir, "v0.9.0", currentExe)
+		if err != nil {
+			t.Fatalf("升级更高版本接管不应返回错误: %v", err)
+		}
+		if res.ShouldBeLauncher {
+			t.Fatalf("入口升级至更高版本 v0.9.0 后应直接接管，不应再启动旧版")
+		}
+
+		persisted, err := LoadState(statePath)
+		if err != nil {
+			t.Fatalf("加载持久化状态失败: %v", err)
+		}
+		if persisted.ActiveVersion != "v0.9.0" || persisted.ActiveBinaryPath != currentExe ||
+			persisted.BackupVersion != "" || persisted.BackupBinaryPath != "" {
+			t.Fatalf("升级接管后状态不正确: got=%+v", persisted)
+		}
+	})
+
+	t.Run("主动回滚但旧版二进制丢失时安全降级为正常启动且不破坏状态", func(t *testing.T) {
+		appDataDir := t.TempDir()
+		missingOldBin := filepath.Join(appDataDir, "versions", "v0.7.0", "bgo")
+		currentExe := filepath.Join(t.TempDir(), "bgo-v0.8.0")
+		writeTestBinary(t, currentExe)
+
+		initial := &State{
+			ActiveVersion:    "v0.7.0",
+			ActiveBinaryPath: missingOldBin,
+			BackupVersion:    "v0.8.0",
+			BackupBinaryPath: currentExe,
+			StartupTimeout:   120,
+			MaxRetries:       3,
+		}
+		statePath := writeLauncherState(t, appDataDir, initial)
+
+		res, err := Check(appDataDir, "v0.8.0", currentExe)
+		if err != nil {
+			t.Fatalf("旧版目标丢失时不应返回错误: %v", err)
+		}
+		if res.ShouldBeLauncher {
+			t.Fatalf("旧版目标丢失时应降级为正常启动")
+		}
+
+		persisted, err := LoadState(statePath)
+		if err != nil {
+			t.Fatalf("加载持久化状态失败: %v", err)
+		}
+		if persisted.ActiveVersion != initial.ActiveVersion || persisted.BackupVersion != initial.BackupVersion {
+			t.Fatalf("旧版目标丢失降级时不应覆盖原状态: got=%+v", persisted)
+		}
+	})
 }
