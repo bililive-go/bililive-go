@@ -64,6 +64,10 @@ const (
 // fastFailThreshold 判断一次尝试是否真的拉到了流：解析持续时间短于它就按"秒退"处理。
 const fastFailThreshold = 5 * time.Second
 
+// salvageFFmpegWaitTimeout 主动停止挽救路径在 legacy custom_commandline 下等待后台 FFmpeg
+// 异步初始化的超时上限，避免后台下载卡住时收尾协程或 CloseForRestart 无限挂起。
+var salvageFFmpegWaitTimeout = 2 * time.Minute
+
 // 取流/录制连续失败时的重试间隔：
 // 本场从未录上过说明源此刻根本不可用，慢慢试（本来也没在丢内容）；
 // 已经录上过则优先保断流后的内容连续性，只稍微拉长间隔。
@@ -242,6 +246,16 @@ func findBililiveRecorderOutputFiles(expectedFileName string) []string {
 	}
 
 	return validFiles
+}
+
+// removeEmptyRecordingOutputs 清理 0 字节的录制输出文件（含录播姬的空分段文件）。
+func removeEmptyRecordingOutputs(fileName string, downloaderType configs.DownloaderType) {
+	removeEmptyFile(fileName)
+	if downloaderType == configs.DownloaderBililiveRecorder {
+		for _, partFile := range findBililiveRecorderOutputFiles(fileName) {
+			removeEmptyFile(partFile)
+		}
+	}
 }
 
 type fileFingerprint struct {
@@ -760,8 +774,9 @@ type recorder struct {
 	recordedFilesMu sync.Mutex
 	recordedFiles   []notify.RecordingFileDetail
 
-	// done 在 run() 退出时关闭，用于 CloseForRestart 等待 goroutine 完成
-	done chan struct{}
+	// done 在 run() 退出时关闭，用于 CloseForRestart / Manager.Close 等待 goroutine 完成
+	done    chan struct{}
+	started atomic.Bool
 	// suppressSummary 已移入 pipelineSharedState，用 pipelineState.mu 保护
 
 	retryLogMu              sync.Mutex
@@ -1250,17 +1265,37 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	r.lastAttemptHeldStream = time.Since(parseStartedAt) >= fastFailThreshold
 
 	r.getLogger().Debugln("End ParseLiveStream(" + url.String() + ", " + fileName + ")")
+	cmdStr := strings.TrimSpace(resolvedConfig.OnRecordFinished.CustomCommandline)
 	var outputFiles []string
 	if err == nil {
-		// 仅在正常结束路径清理 0 字节文件，与原有行为及原生流错误回归测试契约保持一致
-		removeEmptyFile(fileName)
+		removeEmptyRecordingOutputs(fileName, downloaderType)
 		outputFiles = resolveRecordedOutputFiles(fileName, downloaderType, resolvedConfig.OnRecordFinished.FixFlvAtFirst, r.getLogger(), nil)
+	} else if r.isUserStopped() {
+		// LiveEnd/Close 会先关闭 r.stop 再调用 parser.Stop()：FFmpeg 若未能在 3 秒内
+		// 响应 stdin 的 "q" 退出请求（例如直播存在延迟缓冲、仍在阻塞读取网络数据），
+		// 会被强制 SIGKILL，此处的 err 即为该次强制终止（如 "signal: killed"）。
+		// 这种情况下已经写入的部分数据仍然有效，若直接 return 会把它们遗弃为
+		// 一个未经过 fix_flv/convert_mp4 修复、往往无法直接播放的 FLV。
+		// 因此只要是主动停止且存在本次产出的非空输出文件（含录播姬的 *_PARTXXX 分段文件），
+		// 就继续走下面的后处理流程，尽量保留已录制内容。
+		removeEmptyRecordingOutputs(fileName, downloaderType)
+		outputFiles = resolveRecordedOutputFiles(fileName, downloaderType, resolvedConfig.OnRecordFinished.FixFlvAtFirst, r.getLogger(), existingOutputs)
+		if len(outputFiles) == 0 {
+			r.getLogger().WithError(err).Info("录制被主动停止中断，未产生非空输出文件，跳过后处理")
+			if elapsed := time.Since(parseStartedAt); elapsed < fastFailThreshold {
+				cleanupOrphanedDanmakuFiles(dmFile)
+			}
+			return
+		}
+		r.getLogger().WithError(err).Warn("录制被主动停止中断（可能是直播延迟导致 FFmpeg 被强制终止），尝试对已写入的部分文件进行后处理")
 	} else {
 		r.getLogger().WithError(err).Error("failed to parse live stream")
 		// 先清理 0 字节视频文件，再检测本次尝试产出的非空输出；
 		// 避免 0 字节视频文件被误判为“存在对应视频文件”从而阻碍孤立 .ass 清理。
-		removeEmptyFile(fileName)
-		outputFiles = resolveRecordedOutputFiles(fileName, downloaderType, resolvedConfig.OnRecordFinished.FixFlvAtFirst, r.getLogger(), existingOutputs)
+		removeEmptyRecordingOutputs(fileName, downloaderType)
+		if len(cmdStr) > 0 {
+			outputFiles = resolveRecordedOutputFiles(fileName, downloaderType, resolvedConfig.OnRecordFinished.FixFlvAtFirst, r.getLogger(), existingOutputs)
+		}
 		if len(outputFiles) == 0 {
 			// 视频流快速失败时（如 404），清理没有对应视频文件的残留弹幕
 			if elapsed := time.Since(parseStartedAt); elapsed < fastFailThreshold {
@@ -1277,7 +1312,7 @@ func (r *recorder) tryRecord(ctx context.Context) {
 		return
 	}
 
-	// 录制产出有效视频文件时，累积弹幕文件
+	// 录制成功或主动停止挽救路径，均需累积非空弹幕文件（避免摘要与分段交接遗漏弹幕）
 	if dmFile != "" {
 		if fi, dmErr := os.Stat(dmFile); dmErr == nil && fi.Size() > 0 {
 			r.accumulateRecordedFiles(dmFile)
@@ -1285,7 +1320,6 @@ func (r *recorder) tryRecord(ctx context.Context) {
 	}
 
 	// 使用层级配置的 OnRecordFinished
-	cmdStr := strings.TrimSpace(resolvedConfig.OnRecordFinished.CustomCommandline)
 	if len(cmdStr) > 0 {
 		// 累积录制文件信息（legacy 路径），待录制结束后统一推送摘要
 		r.accumulateRecordedFiles(outputFiles...)
@@ -1294,16 +1328,33 @@ func (r *recorder) tryRecord(ctx context.Context) {
 		// legacy custom_commandline 只有在模板确实引用 .Ffmpeg 时才需要等待 / 查找
 		// FFmpeg；纯上传、通知等无关命令不应被首次启动的 FFmpeg 下载阻塞。
 		if strings.Contains(cmdStr, ".Ffmpeg") {
-			// FFmpeg 可能仍在后台异步下载（如 native 下载器录制的短直播刚结束时），
-			// 等待其就绪后再查找，避免后处理命令因 FFmpeg 未下载完成而失败。
-			// tryRecord 的 ctx 继承自应用全局 Context，单个录制器被停止时不会取消，
-			// 只有 r.stop 会关闭；故传入 r.stop 作为中断信号，避免下载卡住时协程无法优雅退出
-			if waitErr := tools.WaitFFmpegAsyncInitDone(ctx, r.stop); waitErr != nil {
-				r.getLogger().WithError(waitErr).Warn("等待 FFmpeg 就绪被中断，跳过后处理命令")
-				return
-			}
+			// 先按当前直播间的层级配置查找 FFmpeg：若房间/平台/全局已配置可用路径
+			// 或系统 PATH 已就绪，无需等待全局 FFmpeg 异步下载，也不受已关闭的 r.stop 影响。
 			var ffmpegErr error
 			ffmpegPath, ffmpegErr = utils.GetFFmpegPathForLive(ctx, r.Live)
+			if ffmpegErr != nil && resolvedConfig.FfmpegPath == "" {
+				// 仅在未显式指定 ffmpeg_path 且后台仍在异步初始化时等待：
+				// - 录制尚未被主动停止时传入 r.stop，保持可响应后续用户停止或分段重启信号；
+				// - 已被主动停止（挽救路径）时 r.stop 已关闭，传入 nil 并附带有界超时，
+				//   既避免被已关闭的 r.stop 立即中断，又防止后台下载卡住导致收尾无限挂起。
+				waitCtx := ctx
+				var waitCancel context.CancelFunc
+				var stopCh <-chan struct{}
+				if r.isUserStopped() {
+					waitCtx, waitCancel = context.WithTimeout(ctx, salvageFFmpegWaitTimeout)
+				} else {
+					stopCh = r.stop
+				}
+				waitErr := tools.WaitFFmpegAsyncInitDone(waitCtx, stopCh)
+				if waitCancel != nil {
+					waitCancel()
+				}
+				if waitErr != nil {
+					r.getLogger().WithError(waitErr).Warn("等待 FFmpeg 就绪被中断，跳过后处理命令")
+					return
+				}
+				ffmpegPath, ffmpegErr = utils.GetFFmpegPathForLive(ctx, r.Live)
+			}
 			if ffmpegErr != nil {
 				r.getLogger().WithError(ffmpegErr).Error("failed to find ffmpeg")
 				return
@@ -1982,6 +2033,7 @@ func (r *recorder) Start(ctx context.Context) error {
 	if !atomic.CompareAndSwapUint32(&r.state, begin, pending) {
 		return nil
 	}
+	r.started.Store(true)
 	bilisentry.GoWithContext(ctx, func(ctx context.Context) { r.run(ctx) })
 	r.getLogger().Info("Record Start ", r.Live.GetRawUrl())
 	r.ed.DispatchEvent(events.NewEvent(RecorderStart, r.Live))
@@ -2081,6 +2133,18 @@ func (r *recorder) watchRecordingActive(ctx context.Context) func() bool {
 // 启动后立即失败，没有写入任何视频数据
 func (r *recorder) IsRecording() bool {
 	return r.getCurrentOutputFile().hasData
+}
+
+// isUserStopped 返回 recorder 是否已被主动停止（LiveEnd/Close/CloseForRestart）。
+// r.stop 在 Close() 中先于 parser.Stop() 被关闭，因此 tryRecord 里 ParseLiveStream
+// 返回后据此可判断这次错误是否源自主动停止触发的强制终止，而非真正的录制异常。
+func (r *recorder) isUserStopped() bool {
+	select {
+	case <-r.stop:
+		return true
+	default:
+		return false
+	}
 }
 
 func (r *recorder) Close() {

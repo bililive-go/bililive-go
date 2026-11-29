@@ -32,6 +32,7 @@ type Manager struct {
 	runningTasks  map[int64]context.CancelFunc
 	taskCallbacks map[int64]func(*PipelineTask) // 按 task.ID 索引的完成回调（不经过持久化）
 	mu            sync.RWMutex
+	closed        bool
 	wg            sync.WaitGroup
 	eventDispatch events.Dispatcher
 	ticker        *time.Ticker
@@ -102,6 +103,14 @@ func (m *Manager) Start(ctx context.Context) error {
 
 // Close 停止管理器（实现 Module 接口）
 func (m *Manager) Close(ctx context.Context) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	m.mu.Unlock()
+
 	m.cancel()
 	if m.ticker != nil {
 		m.ticker.Stop()
@@ -321,15 +330,29 @@ func FileInfoToDetails(files []FileInfo) []notify.RecordingFileDetail {
 // EnqueueTask 添加任务到队列
 // onTaskComplete: 任务完成回调（可选），在任务对调度器可见前注册
 func (m *Manager) EnqueueTask(task *PipelineTask, onTaskComplete func(*PipelineTask)) error {
-	// 持锁覆盖 CreateTask + 回调注册，阻塞 pollLoop 的 scheduleNextTasks（需 RLock）
-	// 确保任务对调度器可见时回调已就绪
+	// 持锁覆盖 closed 检查 + CreateTask + 回调注册，阻塞 pollLoop 的 scheduleNextTasks（需 RLock），
+	// 并防止与 Close() 关闭数据库连接发生竞态。
 	m.mu.Lock()
-	if err := m.store.CreateTask(m.ctx, task); err != nil {
+	if m.closed {
+		m.mu.Unlock()
+		return fmt.Errorf("pipeline manager is closed")
+	}
+	// 应用关闭时根 context 会先于 RecorderManager.Close() 被取消，此时 m.ctx 已取消但
+	// PipelineManager 尚未 Close、数据库仍可用。使用 context.WithoutCancel(m.ctx) 搭配
+	// 短超时创建任务，确保主动停止挽救出的文件仍可持久化为 pending（下次启动继续处理）。
+	createCtx, createCancel := context.WithTimeout(context.WithoutCancel(m.ctx), 5*time.Second)
+	err := m.store.CreateTask(createCtx, task)
+	createCancel()
+	if err != nil {
 		m.mu.Unlock()
 		return fmt.Errorf("failed to create pipeline task: %w", err)
 	}
-	if onTaskComplete != nil {
+	shouldSchedule := m.ctx.Err() == nil
+	if shouldSchedule && onTaskComplete != nil {
 		m.taskCallbacks[task.ID] = onTaskComplete
+	}
+	if shouldSchedule {
+		m.wg.Add(1)
 	}
 	m.mu.Unlock()
 
@@ -342,8 +365,13 @@ func (m *Manager) EnqueueTask(task *PipelineTask, onTaskComplete func(*PipelineT
 	// 广播新任务事件
 	m.broadcastTaskUpdate(task)
 
-	// 立即尝试调度
-	bilisentry.Go(func() { m.scheduleNextTasks() })
+	// 仅在管理器未进入取消状态时立即尝试调度，避免关闭期间与 store.Close 竞态
+	if shouldSchedule {
+		bilisentry.Go(func() {
+			defer m.wg.Done()
+			m.scheduleNextTasks()
+		})
+	}
 
 	return nil
 }
