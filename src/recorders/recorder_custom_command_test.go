@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -38,7 +39,7 @@ func TestResolveRecordedOutputFiles_BililiveRecorderMultipleParts(t *testing.T) 
 		require.NoError(t, os.WriteFile(file, []byte("test"), 0o644))
 	}
 
-	outputFiles := resolveRecordedOutputFiles(expectedFile, configs.DownloaderBililiveRecorder, true, nil)
+	outputFiles := resolveRecordedOutputFiles(expectedFile, configs.DownloaderBililiveRecorder, true, nil, nil)
 
 	assert.Equal(t, []string{
 		filepath.Join(dir, "video_PART000.flv"),
@@ -53,7 +54,7 @@ func TestResolveRecordedOutputFiles_BililiveRecorderSinglePartRename(t *testing.
 	partFile := filepath.Join(dir, "video_PART000.flv")
 	require.NoError(t, os.WriteFile(partFile, []byte("test"), 0o644))
 
-	outputFiles := resolveRecordedOutputFiles(expectedFile, configs.DownloaderBililiveRecorder, false, nil)
+	outputFiles := resolveRecordedOutputFiles(expectedFile, configs.DownloaderBililiveRecorder, false, nil, nil)
 
 	assert.Equal(t, []string{expectedFile}, outputFiles)
 	_, err := os.Stat(expectedFile)
@@ -68,7 +69,7 @@ func TestResolveRecordedOutputFiles_BililiveRecorderSinglePartKeepNameWhenFixFlv
 	partFile := filepath.Join(dir, "video_PART000.flv")
 	require.NoError(t, os.WriteFile(partFile, []byte("test"), 0o644))
 
-	outputFiles := resolveRecordedOutputFiles(expectedFile, configs.DownloaderBililiveRecorder, true, nil)
+	outputFiles := resolveRecordedOutputFiles(expectedFile, configs.DownloaderBililiveRecorder, true, nil, nil)
 
 	assert.Equal(t, []string{partFile}, outputFiles)
 	_, err := os.Stat(partFile)
@@ -83,17 +84,31 @@ func TestResolveRecordedOutputFiles_SkipsEmptyFiles(t *testing.T) {
 	// 普通 0 字节文件不应被视为有效输出
 	emptyFile := filepath.Join(dir, "empty.flv")
 	require.NoError(t, os.WriteFile(emptyFile, nil, 0o644))
-	assert.Nil(t, resolveRecordedOutputFiles(emptyFile, configs.DownloaderFFmpeg, false, nil))
+	assert.Nil(t, resolveRecordedOutputFiles(emptyFile, configs.DownloaderFFmpeg, false, nil, nil))
 
-	// 录播姬分段中过滤 0 字节文件，保留有效非空分段，且存在多个分段文件时不触发单文件重命名
-	expectedSplit := filepath.Join(dir, "split.flv")
-	validPart := filepath.Join(dir, "split_PART000.flv")
-	emptyPart := filepath.Join(dir, "split_PART001.flv")
-	require.NoError(t, os.WriteFile(validPart, []byte("payload"), 0o644))
-	require.NoError(t, os.WriteFile(emptyPart, nil, 0o644))
+	// 录播姬分段中 _PART000 非空、_PART001 为空时，过滤空分段且不触发单文件重命名
+	expectedSplitA := filepath.Join(dir, "split_a.flv")
+	validPartA := filepath.Join(dir, "split_a_PART000.flv")
+	emptyPartA := filepath.Join(dir, "split_a_PART001.flv")
+	require.NoError(t, os.WriteFile(validPartA, []byte("payload"), 0o644))
+	require.NoError(t, os.WriteFile(emptyPartA, nil, 0o644))
 
-	outputFiles := resolveRecordedOutputFiles(expectedSplit, configs.DownloaderBililiveRecorder, false, nil)
-	assert.Equal(t, []string{validPart}, outputFiles)
+	outputFilesA := resolveRecordedOutputFiles(expectedSplitA, configs.DownloaderBililiveRecorder, false, nil, nil)
+	assert.Equal(t, []string{validPartA}, outputFilesA)
+	_, err := os.Stat(expectedSplitA)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+
+	// 录播姬分段中 _PART000 为空、_PART001 非空时，同样不应将 _PART001 重命名为期望文件名
+	expectedSplitB := filepath.Join(dir, "split_b.flv")
+	emptyPartB := filepath.Join(dir, "split_b_PART000.flv")
+	validPartB := filepath.Join(dir, "split_b_PART001.flv")
+	require.NoError(t, os.WriteFile(emptyPartB, nil, 0o644))
+	require.NoError(t, os.WriteFile(validPartB, []byte("payload"), 0o644))
+
+	outputFilesB := resolveRecordedOutputFiles(expectedSplitB, configs.DownloaderBililiveRecorder, false, nil, nil)
+	assert.Equal(t, []string{validPartB}, outputFilesB)
+	_, err = os.Stat(expectedSplitB)
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestResolveRecordedOutputFiles_NonBililiveRecorderFallback(t *testing.T) {
@@ -101,10 +116,10 @@ func TestResolveRecordedOutputFiles_NonBililiveRecorderFallback(t *testing.T) {
 	expectedFile := filepath.Join(dir, "video.flv")
 	require.NoError(t, os.WriteFile(expectedFile, []byte("test"), 0o644))
 
-	outputFiles := resolveRecordedOutputFiles(expectedFile, configs.DownloaderFFmpeg, false, nil)
+	outputFiles := resolveRecordedOutputFiles(expectedFile, configs.DownloaderFFmpeg, false, nil, nil)
 
 	assert.Equal(t, []string{expectedFile}, outputFiles)
-	assert.Nil(t, resolveRecordedOutputFiles(filepath.Join(dir, "missing.flv"), configs.DownloaderFFmpeg, false, nil))
+	assert.Nil(t, resolveRecordedOutputFiles(filepath.Join(dir, "missing.flv"), configs.DownloaderFFmpeg, false, nil, nil))
 }
 
 func TestRunCustomCommandline_MultipleOutputFiles(t *testing.T) {
@@ -114,23 +129,21 @@ func TestRunCustomCommandline_MultipleOutputFiles(t *testing.T) {
 	l := livemock.NewMockLive(ctrl)
 	l.EXPECT().GetLogger().Return(livelogger.New(0, nil)).AnyTimes()
 
-	r := &recorder{Live: l}
-	info := &live.Info{HostName: "host", RoomName: "room"}
-	cfg := &configs.Config{}
-
-	backupExecCommandFunc := execCommandFunc
-	defer func() { execCommandFunc = backupExecCommandFunc }()
-
 	var got [][]string
 	call := 0
-	execCommandFunc = func(name string, args []string, stdout, stderr io.Writer) error {
-		call++
-		got = append(got, append([]string{name}, args...))
-		if call == 1 {
-			return assert.AnError
-		}
-		return nil
+	r := &recorder{
+		Live: l,
+		execCommand: func(name string, args []string, stdout, stderr io.Writer) error {
+			call++
+			got = append(got, append([]string{name}, args...))
+			if call == 1 {
+				return assert.AnError
+			}
+			return nil
+		},
 	}
+	info := &live.Info{HostName: "host", RoomName: "room"}
+	cfg := &configs.Config{}
 
 	tempDir := t.TempDir()
 	outputFiles := []string{
@@ -157,19 +170,17 @@ func TestRunCustomCommandline_RenderFailureContinuesRemainingFiles(t *testing.T)
 	l := livemock.NewMockLive(ctrl)
 	l.EXPECT().GetLogger().Return(logger).AnyTimes()
 
-	r := &recorder{Live: l}
+	var executed []string
+	r := &recorder{
+		Live: l,
+		execCommand: func(name string, args []string, stdout, stderr io.Writer) error {
+			require.Len(t, args, 2)
+			executed = append(executed, args[1])
+			return nil
+		},
+	}
 	info := &live.Info{HostName: "host", RoomName: "room"}
 	cfg := &configs.Config{}
-
-	backupExecCommandFunc := execCommandFunc
-	defer func() { execCommandFunc = backupExecCommandFunc }()
-
-	var executed []string
-	execCommandFunc = func(name string, args []string, stdout, stderr io.Writer) error {
-		require.Len(t, args, 2)
-		executed = append(executed, args[1])
-		return nil
-	}
 
 	tempDir := t.TempDir()
 	badFile := filepath.Join(tempDir, "bad_PART000.flv")
@@ -203,21 +214,19 @@ func TestRunCustomCommandline_DeletesOnlySucceededSources(t *testing.T) {
 	l := livemock.NewMockLive(ctrl)
 	l.EXPECT().GetLogger().Return(livelogger.New(0, nil)).AnyTimes()
 
-	r := &recorder{Live: l}
+	call := 0
+	r := &recorder{
+		Live: l,
+		execCommand: func(name string, args []string, stdout, stderr io.Writer) error {
+			call++
+			if call == 1 {
+				return errors.New("command failed")
+			}
+			return nil
+		},
+	}
 	info := &live.Info{HostName: "host", RoomName: "room"}
 	cfg := &configs.Config{}
-
-	backupExecCommandFunc := execCommandFunc
-	defer func() { execCommandFunc = backupExecCommandFunc }()
-
-	call := 0
-	execCommandFunc = func(name string, args []string, stdout, stderr io.Writer) error {
-		call++
-		if call == 1 {
-			return errors.New("command failed")
-		}
-		return nil
-	}
 
 	tempDir := t.TempDir()
 	failedFile := filepath.Join(tempDir, "segment-1.flv")
@@ -250,11 +259,7 @@ func TestTryRecord_CustomCommandlineRunsForSplitFilesOnParserError(t *testing.T)
 	cfg.OnRecordFinished.DeleteFlvAfterConvert = true
 
 	backupNewParser := newParser
-	backupExecCommandFunc := execCommandFunc
-	defer func() {
-		newParser = backupNewParser
-		execCommandFunc = backupExecCommandFunc
-	}()
+	defer func() { newParser = backupNewParser }()
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -288,13 +293,6 @@ func TestTryRecord_CustomCommandlineRunsForSplitFilesOnParserError(t *testing.T)
 		return mockParser, nil
 	}
 
-	var executed []string
-	execCommandFunc = func(name string, args []string, stdout, stderr io.Writer) error {
-		require.Len(t, args, 2)
-		executed = append(executed, args[1])
-		return nil
-	}
-
 	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
 	ctx := context.WithValue(context.Background(), instance.Key, inst)
 	events.NewDispatcher(ctx)
@@ -303,6 +301,13 @@ func TestTryRecord_CustomCommandlineRunsForSplitFilesOnParserError(t *testing.T)
 	rec, err := NewRecorder(ctx, room)
 	require.NoError(t, err)
 	r := rec.(*recorder)
+
+	var executed []string
+	r.execCommand = func(name string, args []string, stdout, stderr io.Writer) error {
+		require.Len(t, args, 2)
+		executed = append(executed, args[1])
+		return nil
+	}
 
 	r.tryRecord(ctx)
 
@@ -343,11 +348,7 @@ func TestTryRecord_SkipsCustomCommandlineWhenParserErrorHasNoOutput(t *testing.T
 	cfg.OnRecordFinished.CustomCommandline = `echo "{{ .FileName }}"`
 
 	backupNewParser := newParser
-	backupExecCommandFunc := execCommandFunc
-	defer func() {
-		newParser = backupNewParser
-		execCommandFunc = backupExecCommandFunc
-	}()
+	defer func() { newParser = backupNewParser }()
 
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -375,10 +376,76 @@ func TestTryRecord_SkipsCustomCommandlineWhenParserErrorHasNoOutput(t *testing.T
 		return mockParser, nil
 	}
 
+	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
+	ctx := context.WithValue(context.Background(), instance.Key, inst)
+	events.NewDispatcher(ctx)
+	inst.Cache.Set(room, &live.Info{Live: room, HostName: "主播", RoomName: "房间"})
+
+	rec, err := NewRecorder(ctx, room)
+	require.NoError(t, err)
+	r := rec.(*recorder)
+
 	called := false
-	execCommandFunc = func(name string, args []string, stdout, stderr io.Writer) error {
+	r.execCommand = func(name string, args []string, stdout, stderr io.Writer) error {
 		called = true
 		return nil
+	}
+
+	r.tryRecord(ctx)
+
+	assert.False(t, called, "无有效输出文件时不应执行 custom_commandline")
+	assert.Contains(t, logger.GetLogs(), "failed to parse live stream")
+}
+
+func TestTryRecord_ParserErrorIgnoresPreexistingUnchangedFiles(t *testing.T) {
+	restoreCfg := swapTestConfig(t)
+	defer restoreCfg()
+
+	tempDir := t.TempDir()
+	fakeFFmpeg := filepath.Join(tempDir, "fake-ffmpeg")
+	require.NoError(t, os.WriteFile(fakeFFmpeg, []byte("#!/bin/sh\nexit 0\n"), 0o755))
+
+	// 预先存在上一次录制的固定文件名产物，本次尝试未写入任何数据即连接失败
+	staleFile := filepath.Join(tempDir, "fixed.flv")
+	require.NoError(t, os.WriteFile(staleFile, []byte("previous-recording"), 0o644))
+	oldTime := time.Now().Add(-2 * time.Minute)
+	require.NoError(t, os.Chtimes(staleFile, oldTime, oldTime))
+
+	cfg := configs.GetCurrentConfig()
+	cfg.OutPutPath = tempDir
+	cfg.OutputTmpl = "fixed.flv"
+	cfg.FfmpegPath = fakeFFmpeg
+	cfg.Feature.DownloaderType = configs.DownloaderFFmpeg
+	cfg.OnRecordFinished.CustomCommandline = `echo "{{ .FileName }}"`
+	cfg.OnRecordFinished.DeleteFlvAfterConvert = true
+
+	backupNewParser := newParser
+	defer func() { newParser = backupNewParser }()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	logger := livelogger.New(0, logrus.Fields{"test": t.Name()})
+	room := livemock.NewMockLive(ctrl)
+	streamURL, err := url.Parse("http://127.0.0.1/live.ts")
+	require.NoError(t, err)
+
+	room.EXPECT().GetRawUrl().Return("https://example.com/room-stale").AnyTimes()
+	room.EXPECT().GetLogger().Return(logger).AnyTimes()
+	room.EXPECT().GetPlatformCNName().Return("测试平台").AnyTimes()
+	room.EXPECT().GetOptions().Return(live.MustNewOptions()).AnyTimes()
+	room.EXPECT().GetStreamInfos().Return([]*live.StreamUrlInfo{{
+		Url:    streamURL,
+		Format: "other",
+	}}, nil)
+
+	mockParser := parsermock.NewMockParser(ctrl)
+	mockParser.EXPECT().ParseLiveStream(gomock.Any(), gomock.Any(), room, staleFile).
+		Return(errors.New("dial tcp: connection refused"))
+	mockParser.EXPECT().Stop().Return(nil).AnyTimes()
+
+	newParser = func(u *url.URL, downloaderType configs.DownloaderType, cfg map[string]string, logger *livelogger.LiveLogger) (parser.Parser, error) {
+		return mockParser, nil
 	}
 
 	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
@@ -390,8 +457,98 @@ func TestTryRecord_SkipsCustomCommandlineWhenParserErrorHasNoOutput(t *testing.T
 	require.NoError(t, err)
 	r := rec.(*recorder)
 
+	called := false
+	r.execCommand = func(name string, args []string, stdout, stderr io.Writer) error {
+		called = true
+		return nil
+	}
+
 	r.tryRecord(ctx)
 
-	assert.False(t, called, "无有效输出文件时不应执行 custom_commandline")
-	assert.Contains(t, logger.GetLogs(), "failed to parse live stream")
+	assert.False(t, called, "复用路径的历史旧文件不应在本次连接失败时被重复后处理")
+	content, err := os.ReadFile(staleFile)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("previous-recording"), content, "历史旧文件不应被误删")
+
+	r.recordedFilesMu.Lock()
+	recordedCount := len(r.recordedFiles)
+	r.recordedFilesMu.Unlock()
+	assert.Equal(t, 0, recordedCount, "历史旧文件不应计入本场录制摘要")
+}
+
+func TestTryRecord_ParserErrorProcessesPreexistingFileIfUpdated(t *testing.T) {
+	restoreCfg := swapTestConfig(t)
+	defer restoreCfg()
+
+	tempDir := t.TempDir()
+	fakeFFmpeg := filepath.Join(tempDir, "fake-ffmpeg")
+	require.NoError(t, os.WriteFile(fakeFFmpeg, []byte("#!/bin/sh\nexit 0\n"), 0o755))
+
+	targetFile := filepath.Join(tempDir, "fixed-updated.flv")
+	require.NoError(t, os.WriteFile(targetFile, []byte("old"), 0o644))
+	oldTime := time.Now().Add(-2 * time.Minute)
+	require.NoError(t, os.Chtimes(targetFile, oldTime, oldTime))
+
+	cfg := configs.GetCurrentConfig()
+	cfg.OutPutPath = tempDir
+	cfg.OutputTmpl = "fixed-updated.flv"
+	cfg.FfmpegPath = fakeFFmpeg
+	cfg.Feature.DownloaderType = configs.DownloaderFFmpeg
+	cfg.OnRecordFinished.CustomCommandline = `echo "{{ .FileName }}"`
+	cfg.OnRecordFinished.DeleteFlvAfterConvert = true
+
+	backupNewParser := newParser
+	defer func() { newParser = backupNewParser }()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	logger := livelogger.New(0, logrus.Fields{"test": t.Name()})
+	room := livemock.NewMockLive(ctrl)
+	streamURL, err := url.Parse("http://127.0.0.1/live.ts")
+	require.NoError(t, err)
+
+	room.EXPECT().GetRawUrl().Return("https://example.com/room-updated").AnyTimes()
+	room.EXPECT().GetLogger().Return(logger).AnyTimes()
+	room.EXPECT().GetPlatformCNName().Return("测试平台").AnyTimes()
+	room.EXPECT().GetOptions().Return(live.MustNewOptions()).AnyTimes()
+	room.EXPECT().GetStreamInfos().Return([]*live.StreamUrlInfo{{
+		Url:    streamURL,
+		Format: "other",
+	}}, nil)
+
+	mockParser := parsermock.NewMockParser(ctrl)
+	mockParser.EXPECT().ParseLiveStream(gomock.Any(), gomock.Any(), room, targetFile).
+		DoAndReturn(func(ctx context.Context, stream *live.StreamUrlInfo, l live.Live, file string) error {
+			require.NoError(t, os.WriteFile(file, []byte("new-recording-data"), 0o644))
+			return errors.New("unexpected EOF")
+		})
+	mockParser.EXPECT().Stop().Return(nil).AnyTimes()
+
+	newParser = func(u *url.URL, downloaderType configs.DownloaderType, cfg map[string]string, logger *livelogger.LiveLogger) (parser.Parser, error) {
+		return mockParser, nil
+	}
+
+	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
+	ctx := context.WithValue(context.Background(), instance.Key, inst)
+	events.NewDispatcher(ctx)
+	inst.Cache.Set(room, &live.Info{Live: room, HostName: "主播", RoomName: "房间"})
+
+	rec, err := NewRecorder(ctx, room)
+	require.NoError(t, err)
+	r := rec.(*recorder)
+
+	var executed []string
+	r.execCommand = func(name string, args []string, stdout, stderr io.Writer) error {
+		require.Len(t, args, 2)
+		executed = append(executed, args[1])
+		return nil
+	}
+
+	r.tryRecord(ctx)
+
+	require.Len(t, executed, 1)
+	assert.Contains(t, executed[0], targetFile)
+	_, err = os.Stat(targetFile)
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }
