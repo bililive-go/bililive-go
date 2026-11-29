@@ -359,7 +359,7 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 	// 全部上传成功后，根据配置标记文件为可删除（由 Executor 在管道全部成功后统一删除）
 	// 任意一个上传失败，则不标记任何文件，确保本地文件全部保留
 	// 注意：不使用 Deletable 标记，避免后续阶段（如 CustomCommand）误跳过最终成品
-	// 改用 Metadata["uploaded"] 标记，由 Executor 在清理时读取
+	// 上传统计和延迟删除分别标记，由 Executor 在清理时读取删除标记。
 	if !uploadFailed && s.uploadTiming != "immediate" {
 		if s.deleteAllAfter {
 			// 删除全部模式：查找视频文件关联的 .ass 字幕文件并加入 output
@@ -417,14 +417,17 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 			s.logs += fmt.Sprintf("全部上传成功，已标记 %d 个文件待删除（含中间产物）\n", len(output))
 			ctx.Logger.Infof("全部上传成功，已标记 %d 个文件待删除（含中间产物）", len(output))
 		} else if s.deleteAfter {
-			// 仅删除已上传的文件：用 Metadata["uploaded"] 标记，不设 Deletable
+			// 仅对已上传文件标记延迟删除，后续处理阶段仍能读取文件。
 			count := 0
 			for i := range output {
 				if uploadedIndices[i] {
 					if output[i].Metadata == nil {
 						output[i].Metadata = map[string]any{}
 					}
-					output[i].Metadata["uploaded"] = true
+					output[i].Metadata[pipeline.MetadataDeleteAfterUpload] = true
+					if ctx.UploadCleanupPaths != nil {
+						ctx.UploadCleanupPaths[output[i].Path] = true
+					}
 					count++
 				}
 			}

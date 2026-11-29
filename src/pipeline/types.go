@@ -83,6 +83,9 @@ func NewRecordInfo(info *live.Info) RecordInfo {
 	}
 }
 
+// MetadataDeleteAfterUpload 标记管道成功后主动删除已经上传的文件。
+const MetadataDeleteAfterUpload = "delete_after_upload"
+
 // PipelineContext 管道执行上下文
 type PipelineContext struct {
 	Ctx        context.Context        // 取消控制
@@ -102,6 +105,9 @@ type PipelineContext struct {
 	// 用于在所有阶段执行完毕后，为被后续阶段替换的文件重新标记 Metadata["uploaded"]
 	// （如 fix_flv 替换 .flv 后，新 FileInfo 丢失上传标记）
 	UploadedPaths map[string]bool
+
+	// UploadCleanupPaths 记录上传阶段明确要求延迟清理的路径。
+	UploadCleanupPaths map[string]bool
 }
 
 // Stage 管道阶段接口

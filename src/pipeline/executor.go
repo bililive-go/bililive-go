@@ -68,6 +68,13 @@ func (e *Executor) Execute(
 	files := initialFiles
 	results := make([]StageResult, 0, len(config.Stages))
 	ctx.UploadedPaths = make(map[string]bool)
+	ctx.UploadCleanupPaths = make(map[string]bool)
+	for _, f := range initialFiles {
+		if remove, _ := f.Metadata[MetadataDeleteAfterUpload].(bool); remove {
+			ctx.UploadedPaths[f.Path] = true
+			ctx.UploadCleanupPaths[f.Path] = true
+		}
+	}
 	stageIndex := 0
 
 	for i, stageCfg := range config.Stages {
@@ -195,10 +202,10 @@ func (e *Executor) Execute(
 			uploadedBase := strings.TrimSuffix(filepath.Base(uploadedPath), filepath.Ext(uploadedPath))
 			uploadedExt := strings.ToLower(filepath.Ext(uploadedPath))
 			for i, f := range files {
-				if f.Metadata != nil {
-					if u, ok := f.Metadata["uploaded"].(bool); ok && u {
-						continue // 已有标记，跳过
-					}
+				deleteAfterUpload := ctx.UploadCleanupPaths[uploadedPath] &&
+					(f.Path == uploadedPath || f.SourcePath == uploadedPath)
+				if uploaded, _ := f.Metadata["uploaded"].(bool); uploaded && !deleteAfterUpload {
+					continue
 				}
 				ext := strings.ToLower(filepath.Ext(f.Path))
 				if ext != uploadedExt {
@@ -210,6 +217,9 @@ func (e *Executor) Execute(
 						files[i].Metadata = map[string]any{}
 					}
 					files[i].Metadata["uploaded"] = true
+					if deleteAfterUpload {
+						files[i].Metadata[MetadataDeleteAfterUpload] = true
+					}
 					e.logger.Infof("恢复上传标记: %s (匹配 %s)", f.Path, filepath.Base(uploadedPath))
 				}
 			}
@@ -226,8 +236,7 @@ func (e *Executor) Execute(
 		return results, ctx.Ctx.Err()
 	}
 	// 保存最后阶段输出的快照（用于回调提取上传文件详情），再执行清理
-	// 必须深拷贝 Metadata，因为 deleteMarkedFiles 会清除 Metadata["uploaded"]，
-	// FileInfo.Metadata 是 map（引用类型），浅拷贝会共享同一 map
+	// FileInfo.Metadata 是 map，复制后快照与最终结果各自持有标记。
 	snapshot := make([]FileInfo, len(files))
 	for i, f := range files {
 		cp := f
@@ -248,10 +257,10 @@ func (e *Executor) Execute(
 	return results, nil
 }
 
-// deleteMarkedFiles 删除标记为 Deletable 或 Metadata["uploaded"] 的文件，返回保留的文件列表
+// deleteMarkedFiles 删除明确要求清理的文件，返回保留的文件列表。
 func (e *Executor) deleteMarkedFiles(files []FileInfo) []FileInfo {
 	var kept []FileInfo
-	deleteAll := false  // 标记是否为 deleteAll 模式
+	deleteAll := false   // 标记是否为 deleteAll 模式
 	deleteAfter := false // 标记是否为 deleteAfter 模式（仅删除已上传文件）
 
 	// 获取输出路径用于计算相对路径（清理 DB 上传标记）
@@ -259,24 +268,13 @@ func (e *Executor) deleteMarkedFiles(files []FileInfo) []FileInfo {
 
 	for _, f := range files {
 		// 检查删除模式（CloudUploadStage 标记）
-		if f.Metadata != nil {
-			if da, ok := f.Metadata["delete_all"].(bool); ok && da {
-				deleteAll = true
-			}
-			if uploaded, ok := f.Metadata["uploaded"].(bool); ok && uploaded {
-				deleteAfter = true
-			}
+		if removeAll, _ := f.Metadata["delete_all"].(bool); removeAll {
+			deleteAll = true
 		}
+		removeUploaded, _ := f.Metadata[MetadataDeleteAfterUpload].(bool)
+		deleteAfter = deleteAfter || removeUploaded
 
-		// 判断是否应删除：Deletable 标记 或 CloudUploadStage 标记的已上传文件
-		shouldDelete := f.Deletable
-		if !shouldDelete && f.Metadata != nil {
-			if uploaded, ok := f.Metadata["uploaded"].(bool); ok && uploaded {
-				shouldDelete = true
-			}
-		}
-
-		if shouldDelete {
+		if f.Deletable || removeUploaded {
 			if err := os.Remove(f.Path); err != nil {
 				if !os.IsNotExist(err) {
 					e.logger.Warnf("pipeline cleanup: 删除文件失败 %s: %v", f.Path, err)
