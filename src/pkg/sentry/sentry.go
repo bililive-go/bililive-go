@@ -115,17 +115,17 @@ func RecoverWithContext(ctx context.Context) {
 	}
 	logRecoveredPanic(err)
 
-	// 尝试上报给 Sentry，但即使失败也不应该再次 panic
+	// 尝试上报给 Sentry，但即使失败也不应该再次 panic。
+	// 先克隆 Hub 再设置临时 tag，避免多 goroutine 并发在共享 Hub 上 WithScope 互相污染栈顶。
 	if IsInitialized() {
 		hub := sentry.GetHubFromContext(ctx)
 		if hub == nil {
 			hub = sentry.CurrentHub()
 		}
 		if hub != nil {
-			hub.WithScope(func(scope *sentry.Scope) {
-				scope.SetTag(panicScopeTag, panicScopeBackground)
-				hub.RecoverWithContext(ctx, err)
-			})
+			localHub := hub.Clone()
+			localHub.Scope().SetTag(panicScopeTag, panicScopeBackground)
+			localHub.RecoverWithContext(ctx, err)
 		}
 	}
 	// 不重新 panic；本地日志已经保留脱敏后的错误信息。
@@ -141,14 +141,14 @@ func Recover() {
 	}
 	logRecoveredPanic(err)
 
-	// 尝试上报给 Sentry，但即使失败也不应该再次 panic
+	// 尝试上报给 Sentry，但即使失败也不应该再次 panic。
+	// 先克隆 Hub 再设置临时 tag，避免多 goroutine 并发共享 CurrentHub scope 栈互相污染。
 	if IsInitialized() {
 		hub := sentry.CurrentHub()
 		if hub != nil {
-			hub.WithScope(func(scope *sentry.Scope) {
-				scope.SetTag(panicScopeTag, panicScopeBackground)
-				hub.Recover(err)
-			})
+			localHub := hub.Clone()
+			localHub.Scope().SetTag(panicScopeTag, panicScopeBackground)
+			localHub.Recover(err)
 		}
 	}
 	// 不重新 panic；本地日志已经保留脱敏后的错误信息。
@@ -167,10 +167,9 @@ func RecoverMain() {
 	if IsInitialized() {
 		hub := sentry.CurrentHub()
 		if hub != nil {
-			hub.WithScope(func(scope *sentry.Scope) {
-				scope.SetTag(panicScopeTag, panicScopeMain)
-				hub.Recover(err)
-			})
+			localHub := hub.Clone()
+			localHub.Scope().SetTag(panicScopeTag, panicScopeMain)
+			localHub.Recover(err)
 		}
 	}
 }

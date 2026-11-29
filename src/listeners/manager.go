@@ -240,13 +240,14 @@ func (m *manager) AddListener(ctx context.Context, l live.Live) error {
 	m.lock.Lock()
 	defer m.lock.Unlock()
 
-	// 若调用方（如并发的 parseLiveAction("start")）持有的是刚完成初始化交接并已关闭的旧对象，
-	// 在同步范围内检查 LiveMap 并自动切换到交接后的最新对象；若旧对象已关闭且无交接对象则拒绝启动，
-	// 避免给调度器已取消的旧对象挂载永久卡死的 listener。
+	// 若存在 Instance，必须在 LiveMap 中命中当前对象或其初始化交接后的新对象：
+	// - 若调用方（如并发的 parseLiveAction("start")）持有旧初始化对象，自动切换到交接后的最新对象；
+	// - 若对象已从 LiveMap 摘除（即使并发 removeLiveImpl 尚未走到 defer Close），立即拒绝启动，
+	//   避免给即将/已经关闭的对象挂载永久卡死的僵尸 listener。
 	if inst := instance.GetInstance(ctx); inst != nil {
 		if current, ok := inst.Lives.Get(l.GetLiveId()); ok && live.IsHandedOffFrom(current, l) {
 			l = current
-		} else if !ok || current != l {
+		} else {
 			var handedOff live.Live
 			inst.Lives.Range(func(_ types.LiveID, candidate live.Live) bool {
 				if live.IsHandedOffFrom(candidate, l) {
@@ -255,9 +256,10 @@ func (m *manager) AddListener(ctx context.Context, l live.Live) error {
 				}
 				return true
 			})
-			if handedOff != nil {
-				l = handedOff
+			if handedOff == nil {
+				return ErrInitializingResultExpired
 			}
+			l = handedOff
 		}
 	}
 	if closedChecker, ok := l.(interface{ IsClosed() bool }); ok && closedChecker.IsClosed() {

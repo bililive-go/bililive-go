@@ -1,7 +1,10 @@
 package sentry
 
 import (
+	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	sentrysdk "github.com/getsentry/sentry-go"
 )
@@ -179,6 +182,102 @@ func TestBeforeSendHookEdgeCases(t *testing.T) {
 	}
 	if result.Request.Headers["Content-Type"] != "application/json" {
 		t.Errorf("非敏感请求头被误改: %q", result.Request.Headers["Content-Type"])
+	}
+}
+
+type captureTransport struct {
+	mu     sync.Mutex
+	events []*sentrysdk.Event
+}
+
+func (c *captureTransport) Configure(sentrysdk.ClientOptions) {}
+func (c *captureTransport) SendEvent(event *sentrysdk.Event) {
+	c.mu.Lock()
+	c.events = append(c.events, event)
+	c.mu.Unlock()
+}
+func (c *captureTransport) Flush(time.Duration) bool { return true }
+func (c *captureTransport) Close()                   {}
+
+// TestRecoverAndRecoverMainUseIsolatedClonedHubs 验证主入口与后台 goroutine 并发恢复 panic 时，
+// 各自克隆 Hub 独立设置 panic_scope，不会通过共享 CurrentHub scope 栈互相污染严重级别。
+func TestRecoverAndRecoverMainUseIsolatedClonedHubs(t *testing.T) {
+	transport := &captureTransport{}
+	client, err := sentrysdk.NewClient(sentrysdk.ClientOptions{
+		Transport:  transport,
+		BeforeSend: beforeSendHook,
+	})
+	if err != nil {
+		t.Fatalf("创建测试 Sentry client 失败: %v", err)
+	}
+
+	prevClient := sentrysdk.CurrentHub().Client()
+	initMu.Lock()
+	prevInitialized := initialized
+	initialized = true
+	initMu.Unlock()
+	sentrysdk.CurrentHub().BindClient(client)
+	t.Cleanup(func() {
+		sentrysdk.CurrentHub().BindClient(prevClient)
+		initMu.Lock()
+		initialized = prevInitialized
+		initMu.Unlock()
+	})
+
+	const pairs = 20
+	var wg sync.WaitGroup
+	wg.Add(pairs * 2)
+	for i := 0; i < pairs; i++ {
+		go func() {
+			defer wg.Done()
+			defer Recover()
+			panic(errors.New("bg-panic"))
+		}()
+		go func() {
+			defer wg.Done()
+			defer RecoverMain()
+			panic(errors.New("main-panic"))
+		}()
+	}
+	wg.Wait()
+
+	transport.mu.Lock()
+	events := append([]*sentrysdk.Event(nil), transport.events...)
+	transport.mu.Unlock()
+
+	if len(events) != pairs*2 {
+		t.Fatalf("期望捕获 %d 条事件，实际 %d 条", pairs*2, len(events))
+	}
+	bgCount, mainCount := 0, 0
+	for _, ev := range events {
+		if len(ev.Exception) == 0 {
+			t.Fatalf("事件缺少 Exception: %#v", ev)
+		}
+		val := ev.Exception[0].Value
+		mech := ev.Exception[0].Mechanism
+		switch val {
+		case "bg-panic":
+			bgCount++
+			if ev.Level != sentrysdk.LevelError || ev.Tags[panicScopeTag] != panicScopeBackground || ev.Tags["panic_handled"] != "true" {
+				t.Errorf("后台 panic 被串染或未降级: level=%q tags=%#v", ev.Level, ev.Tags)
+			}
+			if mech == nil || mech.Handled == nil || !*mech.Handled {
+				t.Errorf("后台 panic 的 Mechanism.Handled 应为 true: %#v", mech)
+			}
+		case "main-panic":
+			mainCount++
+			if ev.Level != sentrysdk.LevelFatal || ev.Tags[panicScopeTag] != panicScopeMain || ev.Tags["panic_handled"] != "" {
+				t.Errorf("主入口 panic 被串染或被误降级: level=%q tags=%#v", ev.Level, ev.Tags)
+			}
+			if mech != nil && mech.Handled != nil && *mech.Handled {
+				t.Errorf("主入口 panic 不应标记为 handled: %#v", mech)
+			}
+		default:
+			t.Errorf("意外的 panic 值: %q", val)
+		}
+	}
+	if bgCount != pairs || mainCount != pairs {
+		t.Fatalf("计数不符: bg=%d main=%d", bgCount, mainCount)
 	}
 }
 

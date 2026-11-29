@@ -77,9 +77,10 @@ func TestManagerStartAndClose(t *testing.T) {
 	configs.SetCurrentConfig(&configs.Config{
 		RPC: configs.RPC{Enable: true},
 	})
-	ctx := context.WithValue(context.Background(), instance.Key, &instance.Instance{
+	inst := &instance.Instance{
 		EventDispatcher: ed,
-	})
+	}
+	ctx := context.WithValue(context.Background(), instance.Key, inst)
 	backup := newListener
 	newListener = func(ctx context.Context, live live.Live) Listener {
 		ln := NewMockListener(ctrl)
@@ -94,6 +95,7 @@ func TestManagerStartAndClose(t *testing.T) {
 		l := livemock.NewMockLive(ctrl)
 		id := types.LiveID(fmt.Sprintf("test_%d", i))
 		l.EXPECT().GetLiveId().Return(id).AnyTimes()
+		inst.Lives.Set(id, l)
 		assert.NoError(t, m.AddListener(ctx, l))
 	}
 	m.Close(ctx)
@@ -305,6 +307,17 @@ func TestAddListenerSwitchesToHandedOffLiveAndRejectsClosedStaleLive(t *testing.
 	err := m.AddListener(ctx, initWrapped)
 	assert.ErrorIs(t, err, ErrInitializingResultExpired, "已关闭且无交接对象的旧 Live 不得启动监听")
 	assert.False(t, m.HasListener(ctx, "stale-init"))
+
+	// 场景 3：对象尚未 Close（模拟 removeLiveImpl 摘除 LiveMap 后、defer Close 前的窗口），
+	// 因已不在 LiveMap 中，同样必须拒绝启动 listener。
+	unclosedBase := livemock.NewMockLive(ctrl)
+	unclosedBase.EXPECT().GetLiveId().Return(types.LiveID("removed-unclosed")).AnyTimes()
+	unclosedBase.EXPECT().GetRawUrl().Return("https://example.com/removed").AnyTimes()
+	unclosedWrapped := live.NewWrappedLive(context.Background(), unclosedBase, cache)
+	defer unclosedWrapped.Close()
+	err = m.AddListener(ctx, unclosedWrapped)
+	assert.ErrorIs(t, err, ErrInitializingResultExpired, "已从 LiveMap 摘除但尚未 Close 的对象也不得启动监听")
+	assert.False(t, m.HasListener(ctx, "removed-unclosed"))
 }
 
 func TestReplaceListenerRejectsExpiredInitializingResult(t *testing.T) {
