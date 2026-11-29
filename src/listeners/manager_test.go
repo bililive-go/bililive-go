@@ -2,6 +2,7 @@ package listeners
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -124,6 +125,134 @@ func TestReplaceListenerUsesSynchronousHandoverAndInitialInfo(t *testing.T) {
 	assert.NoError(t, m.replaceListener(ctx, oldLive, newLive, info))
 	assert.Same(t, newListenerMock, m.savers["new"])
 	assert.NotContains(t, m.savers, types.LiveID("old"))
+}
+
+// TestReplaceListenerPreservesListenerStartedByNewLiveSameID 验证初始化前后 LiveID 不变时，
+// 若用户在 LiveMap 替换为 newLive 后、replaceListener 之前启动了 newLive 的监听，
+// replaceListener 会将其视为有效状态直接保留，而不是误判为过期结果并删除房间。
+func TestReplaceListenerPreservesListenerStartedByNewLiveSameID(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	const sharedID types.LiveID = "same-id"
+	oldLive := livemock.NewMockLive(ctrl)
+	oldLive.EXPECT().GetLiveId().Return(sharedID)
+	newLive := livemock.NewMockLive(ctrl)
+	newLive.EXPECT().GetLiveId().Return(sharedID)
+	// 新 listener 已由用户启动，不应被 Close 或 CloseSync
+	startedNewListener := NewMockListener(ctrl)
+
+	inst := &instance.Instance{}
+	inst.Lives.Set(sharedID, newLive)
+	ctx := context.WithValue(context.Background(), instance.Key, inst)
+
+	m := &manager{
+		savers:     map[types.LiveID]Listener{sharedID: startedNewListener},
+		saverLives: map[types.LiveID]live.Live{sharedID: newLive},
+	}
+
+	assert.NoError(t, m.replaceListener(ctx, oldLive, newLive, &live.Info{Status: true}))
+	assert.Same(t, startedNewListener, m.savers[sharedID])
+	assert.Same(t, newLive, m.saverLives[sharedID])
+	got, ok := inst.Lives.Get(sharedID)
+	require.True(t, ok)
+	assert.Same(t, newLive, got)
+}
+
+// TestReplaceListenerPreservesExistingNewLiveListenerWhenIDChanged 验证 LiveID 变化且 newLive 已并发启动监听时，
+// replaceListener 会同步关闭残留的旧 listener 并保留新 listener。
+func TestReplaceListenerPreservesExistingNewLiveListenerWhenIDChanged(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	oldLive := livemock.NewMockLive(ctrl)
+	oldLive.EXPECT().GetLiveId().Return(types.LiveID("old-id"))
+	newLive := livemock.NewMockLive(ctrl)
+	newLive.EXPECT().GetLiveId().Return(types.LiveID("new-id"))
+
+	oldLn := NewMockListener(ctrl)
+	oldLn.EXPECT().CloseSync()
+	startedNewLn := NewMockListener(ctrl)
+
+	inst := &instance.Instance{}
+	inst.Lives.Set("new-id", newLive)
+	ctx := context.WithValue(context.Background(), instance.Key, inst)
+
+	m := &manager{
+		savers: map[types.LiveID]Listener{
+			"old-id": oldLn,
+			"new-id": startedNewLn,
+		},
+		saverLives: map[types.LiveID]live.Live{
+			"old-id": oldLive,
+			"new-id": newLive,
+		},
+	}
+
+	assert.NoError(t, m.replaceListener(ctx, oldLive, newLive, &live.Info{Status: true}))
+	assert.NotContains(t, m.savers, types.LiveID("old-id"))
+	assert.Same(t, startedNewLn, m.savers["new-id"])
+	assert.Same(t, newLive, m.saverLives["new-id"])
+}
+
+// TestInitializingFinishedKeepsLiveWhenNewListenerStartFails 验证新 listener StartWithInfo 失败时，
+// 若房间配置仍存在，会降级保留已完成初始化的 Live（避免配置在而列表消失），并清理旧 listener 与旧初始化对象。
+func TestInitializingFinishedKeepsLiveWhenNewListenerStartFails(t *testing.T) {
+	const rawURL = "https://example.com/start-fail"
+	const oldID types.LiveID = "init-start-fail"
+	const newID types.LiveID = "real-start-fail"
+	setupManagerTestConfig(t, []configs.LiveRoom{{Url: rawURL, LiveId: oldID, IsListening: true}})
+
+	ctrl := gomock.NewController(t)
+	oldLive := livemock.NewMockLive(ctrl)
+	oldLive.EXPECT().GetLiveId().Return(oldID).AnyTimes()
+	oldLive.EXPECT().Close()
+
+	originalLive := livemock.NewMockLive(ctrl)
+	originalLive.EXPECT().GetLogger().Return(livelogger.New(0, logrus.Fields{"test": t.Name()})).AnyTimes()
+	originalLive.EXPECT().GetRawUrl().Return(rawURL).AnyTimes()
+	originalLive.EXPECT().SetLiveIdByString("real-start-fail")
+	originalLive.EXPECT().GetLiveId().Return(newID).AnyTimes()
+	originalLive.EXPECT().GetOptions().Return(live.MustNewOptions()).AnyTimes()
+
+	oldLn := NewMockListener(ctrl)
+	oldLn.EXPECT().CloseSync()
+	newLn := NewMockListener(ctrl)
+	newLn.EXPECT().StartWithInfo(gomock.Any()).Return(errors.New("start failed"))
+	newLn.EXPECT().Close()
+
+	backup := newListener
+	newListener = func(context.Context, live.Live) Listener { return newLn }
+	t.Cleanup(func() { newListener = backup })
+
+	cache := simplecache.New[live.Live, *live.Info]()
+	inst := &instance.Instance{Cache: cache}
+	inst.Lives.Set(oldID, oldLive)
+	ctx := context.WithValue(context.Background(), instance.Key, inst)
+	m := &manager{
+		savers:     map[types.LiveID]Listener{oldID: oldLn},
+		saverLives: map[types.LiveID]live.Live{oldID: oldLive},
+	}
+
+	var registered *events.EventListener
+	ed := evtmock.NewMockDispatcher(ctrl)
+	ed.EXPECT().AddEventListener(RoomInitializingFinished, gomock.Any()).Do(
+		func(_ events.EventType, listener *events.EventListener) { registered = listener },
+	)
+	m.registryListener(ctx, ed)
+
+	registered.Handler(events.NewEvent(RoomInitializingFinished, live.InitializingFinishedParam{
+		InitializingLive: oldLive,
+		Live:             originalLive,
+		Info:             &live.Info{Live: originalLive, CustomLiveId: "real-start-fail", HostName: "主播"},
+	}))
+
+	got, ok := inst.Lives.Get(newID)
+	require.True(t, ok, "配置仍存在时应降级保留已完成初始化的 Live，避免从房间列表消失")
+	assert.False(t, inst.Lives.Has(oldID))
+	assert.False(t, m.HasListener(ctx, oldID))
+	assert.False(t, m.HasListener(ctx, newID))
+	got.Close()
 }
 
 func TestReplaceListenerRejectsExpiredInitializingResult(t *testing.T) {

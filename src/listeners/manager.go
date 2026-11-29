@@ -172,12 +172,15 @@ func (m *manager) registryListener(ctx context.Context, ed events.Dispatcher) {
 				m.discardInitializingLive(ctx, inst, oldLiveID, initializingLive)
 				return
 			}
-			logger.WithError(err).Error("直播间初始化完成，但 listener 交接失败")
-			// 仅当房间配置已不存在时才从 LiveMap 回滚删除，避免房间配置仍在但对象消失。
+			// 仅当房间配置已不存在时才从 LiveMap 回滚删除；配置仍在时保留已完成初始化的直播间对象
+			// （当前降级为未监听状态，避免配置存在但房间从列表消失，用户可手动重新开启监听）。
 			if _, cfgErr := getConfiguredRoom(configs.GetCurrentConfig(), rawURL); cfgErr != nil {
+				logger.WithError(err).Error("直播间初始化完成，但 listener 交接失败且配置已移除，已回滚直播间")
 				inst.Lives.DeleteIfCurrent(newLiveID, wrappedLive)
 				live.EvictLiveCache(inst.Cache, wrappedLive)
 				wrappedLive.Close()
+			} else {
+				logger.WithError(err).Error("直播间初始化完成，但新 listener 启动失败，已降级保留直播间为未监听状态（可手动重新开启监听）")
 			}
 			m.discardInitializingLive(ctx, inst, oldLiveID, initializingLive)
 			return
@@ -288,11 +291,25 @@ func (m *manager) replaceListener(ctx context.Context, oldLive live.Live, newLiv
 	if !ok {
 		return ErrListenerNotExist
 	}
-	if owner, hasOwner := m.saverLives[oldLiveId]; hasOwner && owner != nil && owner != oldLive {
-		return ErrInitializingResultExpired
+	if owner, hasOwner := m.saverLives[oldLiveId]; hasOwner && owner != nil {
+		if owner == newLive {
+			// 初始化前后 LiveID 不变且原房间未监听时，用户可能在 LiveMap 替换为 newLive
+			// 与 replaceListener 之间的窗口内启动了 newLive 的监听；该状态有效，直接保留。
+			return nil
+		}
+		if owner != oldLive {
+			return ErrInitializingResultExpired
+		}
 	}
 	if oldLiveId != newLiveID {
 		if _, exists := m.savers[newLiveID]; exists {
+			if newOwner := m.saverLives[newLiveID]; newOwner == newLive {
+				// newLive 已被并发启动监听，只需同步关闭残留的旧 listener 并保留新 listener。
+				oldListener.CloseSync()
+				delete(m.savers, oldLiveId)
+				delete(m.saverLives, oldLiveId)
+				return nil
+			}
 			return ErrListenerExist
 		}
 	}
