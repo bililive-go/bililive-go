@@ -46,7 +46,8 @@ var (
 	NoLauncher = app.Flag("no-launcher", "跳过 Launcher 版本检查，直接运行当前编译的版本（开发调试用）").Default("false").Bool()
 )
 
-func init() {
+// Parse 解析命令行参数；由 main 显式调用，避免在 go test 初始化阶段误解析测试参数。
+func Parse() {
 	kingpin.MustParse(app.Parse(os.Args[1:]))
 }
 

@@ -38,7 +38,10 @@ var schedulerRefreshCallback SchedulerRefreshCallback
 var requestStatusCallback RequestStatusCallback
 
 // 全局平台工具就绪检查回调（由 tools 包设置，避免循环依赖）
-var platformReadinessChecker PlatformReadinessChecker
+var (
+	platformReadinessCheckerMu sync.RWMutex
+	platformReadinessChecker   PlatformReadinessChecker
+)
 
 // SetSchedulerRefreshCallback 设置调度器刷新完成的回调函数
 func SetSchedulerRefreshCallback(callback SchedulerRefreshCallback) {
@@ -53,7 +56,9 @@ func SetRequestStatusCallback(callback RequestStatusCallback) {
 // SetPlatformReadinessChecker 设置平台依赖工具的就绪检查函数。
 // 应在创建直播间之前调用；未设置时视为所有平台都已就绪。
 func SetPlatformReadinessChecker(checker PlatformReadinessChecker) {
+	platformReadinessCheckerMu.Lock()
 	platformReadinessChecker = checker
+	platformReadinessCheckerMu.Unlock()
 }
 
 var (
@@ -992,7 +997,9 @@ func (w *WrappedLive) platformToolsReady() bool {
 // platformToolsReadyWithReason 判断依赖的外部工具是否已就绪，并返回未就绪的原因。
 // 状态发生变化时输出一条日志，方便用户理解「为什么这个直播间还没开始轮询」。
 func (w *WrappedLive) platformToolsReadyWithReason() (bool, string) {
+	platformReadinessCheckerMu.RLock()
 	checker := platformReadinessChecker
+	platformReadinessCheckerMu.RUnlock()
 	if checker == nil {
 		return true, ""
 	}

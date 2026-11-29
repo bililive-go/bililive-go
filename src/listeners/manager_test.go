@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -75,7 +76,8 @@ func TestManagerStartAndClose(t *testing.T) {
 	previousConfig := configs.GetCurrentConfig()
 	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
 	configs.SetCurrentConfig(&configs.Config{
-		RPC: configs.RPC{Enable: true},
+		RPC:       configs.RPC{Enable: false},
+		LiveRooms: []configs.LiveRoom{{Url: "https://live.bilibili.com/1", IsListening: true}},
 	})
 	inst := &instance.Instance{
 		EventDispatcher: ed,
@@ -91,6 +93,14 @@ func TestManagerStartAndClose(t *testing.T) {
 	defer func() { newListener = backup }()
 	m := NewManager(ctx)
 	assert.NoError(t, m.Start(ctx))
+	// 确定性验证 Start 已注册生命周期计数，再恢复计数供 Close 解除。
+	inst.WaitGroup.Add(-1)
+	inst.WaitGroup.Add(1)
+	waitDone := make(chan struct{})
+	go func() {
+		inst.WaitGroup.Wait()
+		close(waitDone)
+	}()
 	for i := 0; i < 3; i++ {
 		l := livemock.NewMockLive(ctrl)
 		id := types.LiveID(fmt.Sprintf("test_%d", i))
@@ -99,6 +109,43 @@ func TestManagerStartAndClose(t *testing.T) {
 		assert.NoError(t, m.AddListener(ctx, l))
 	}
 	m.Close(ctx)
+	assert.NotPanics(t, func() { m.Close(ctx) })
+	select {
+	case <-waitDone:
+	case <-time.After(time.Second):
+		t.Fatal("manager 关闭后仍未解除主进程等待")
+	}
+}
+
+func TestShouldBlockMainProcess(t *testing.T) {
+	assert.False(t, shouldBlockMainProcess(nil))
+	assert.False(t, shouldBlockMainProcess(&configs.Config{
+		LiveRooms: []configs.LiveRoom{{IsListening: false}},
+	}))
+	assert.True(t, shouldBlockMainProcess(&configs.Config{RPC: configs.RPC{Enable: true}}))
+	assert.True(t, shouldBlockMainProcess(&configs.Config{
+		LiveRooms: []configs.LiveRoom{{IsListening: true}},
+	}))
+}
+
+func TestManagerCloseWithoutBlockingMainProcess(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	ed := evtmock.NewMockDispatcher(ctrl)
+	ed.EXPECT().AddEventListener(RoomInitializingFinished, gomock.Any())
+	oldCfg := configs.GetCurrentConfig()
+	defer configs.SetCurrentConfig(oldCfg)
+	configs.SetCurrentConfig(&configs.Config{
+		LiveRooms: []configs.LiveRoom{{IsListening: false}},
+	})
+	inst := &instance.Instance{EventDispatcher: ed}
+	ctx := context.WithValue(context.Background(), instance.Key, inst)
+	m := NewManager(ctx)
+
+	assert.NoError(t, m.Start(ctx))
+	assert.False(t, m.(*manager).blocksMainProcess)
+	assert.NotPanics(t, func() { m.Close(ctx) })
 }
 
 func TestReplaceListenerUsesSynchronousHandoverAndInitialInfo(t *testing.T) {

@@ -1,15 +1,20 @@
 package servers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -98,24 +103,24 @@ func TestRemoveLiveImplRemovesRecorderWithoutListener(t *testing.T) {
 	assert.Error(t, err)
 }
 
-type stubListenerManager struct {
+type handlerStubListenerManager struct {
 	hasFn    func(types.LiveID) bool
 	removeFn func(types.LiveID) error
 }
 
-func (m *stubListenerManager) Start(context.Context) error                    { return nil }
-func (m *stubListenerManager) Close(context.Context)                          {}
-func (m *stubListenerManager) AddListener(context.Context, live.Live) error   { return nil }
-func (m *stubListenerManager) GetListener(context.Context, types.LiveID) (listeners.Listener, error) {
+func (m *handlerStubListenerManager) Start(context.Context) error                    { return nil }
+func (m *handlerStubListenerManager) Close(context.Context)                          {}
+func (m *handlerStubListenerManager) AddListener(context.Context, live.Live) error   { return nil }
+func (m *handlerStubListenerManager) GetListener(context.Context, types.LiveID) (listeners.Listener, error) {
 	return nil, listeners.ErrListenerNotExist
 }
-func (m *stubListenerManager) HasListener(_ context.Context, id types.LiveID) bool {
+func (m *handlerStubListenerManager) HasListener(_ context.Context, id types.LiveID) bool {
 	if m.hasFn != nil {
 		return m.hasFn(id)
 	}
 	return false
 }
-func (m *stubListenerManager) RemoveListener(_ context.Context, id types.LiveID) error {
+func (m *handlerStubListenerManager) RemoveListener(_ context.Context, id types.LiveID) error {
 	if m.removeFn != nil {
 		return m.removeFn(id)
 	}
@@ -146,7 +151,7 @@ func TestRemoveLiveImplIgnoresListenerNotExistTOCTOU(t *testing.T) {
 	inst := &instance.Instance{
 		Cache: simplecache.New[live.Live, *live.Info](),
 		// 模拟 HasListener 为 true、但 RemoveListener 实际返回 ErrListenerNotExist 的 TOCTOU 窗口
-		ListenerManager: &stubListenerManager{
+		ListenerManager: &handlerStubListenerManager{
 			hasFn:    func(types.LiveID) bool { return true },
 			removeFn: func(types.LiveID) error { return listeners.ErrListenerNotExist },
 		},
@@ -185,7 +190,7 @@ func TestRemoveLiveImplClosesRemovedLivesEvenOnListenerError(t *testing.T) {
 	boom := errors.New("remove listener failed")
 	inst := &instance.Instance{
 		Cache: simplecache.New[live.Live, *live.Info](),
-		ListenerManager: &stubListenerManager{
+		ListenerManager: &handlerStubListenerManager{
 			removeFn: func(types.LiveID) error { return boom },
 		},
 	}
@@ -236,7 +241,7 @@ func TestRemoveLiveImplDoesNotDeleteConcurrentlyReaddedRoomWithSameURL(t *testin
 	var removedIDs []types.LiveID
 	inst := &instance.Instance{
 		Cache: cache,
-		ListenerManager: &stubListenerManager{
+		ListenerManager: &handlerStubListenerManager{
 			removeFn: func(id types.LiveID) error {
 				removedIDs = append(removedIDs, id)
 				return nil
@@ -295,7 +300,7 @@ func TestRemoveLiveImplDeletesHandedOffLiveByLineageAndConcurrentCloseSafe(t *te
 	var removedListeners sync.Map
 	inst := &instance.Instance{
 		Cache: cache,
-		ListenerManager: &stubListenerManager{
+		ListenerManager: &handlerStubListenerManager{
 			removeFn: func(id types.LiveID) error {
 				removedListeners.Store(id, true)
 				return nil
@@ -361,6 +366,182 @@ func TestGetSoopLiveAuthConfigDoesNotExposeSavedPassword(t *testing.T) {
 	assert.False(t, exists)
 }
 
+func waitForPinChangeSSE(t *testing.T, ch <-chan SSEMessage) SSEMessage {
+	t.Helper()
+	select {
+	case msg := <-ch:
+		return msg
+	case <-time.After(time.Second):
+		t.Fatal("等待 pin_change SSE 广播超时")
+		return SSEMessage{}
+	}
+}
+
+func TestUpdateRoomConfigByIDUpdatesPinnedState(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
+
+	cfg := configs.NewConfig()
+	cfg.File = ""
+	cfg.LiveRooms = []configs.LiveRoom{{
+		Url:    "https://example.com/room",
+		LiveId: types.LiveID("test-room"),
+	}}
+	cfg.RefreshLiveRoomIndexCache()
+	configs.SetCurrentConfig(cfg)
+
+	sseCh := make(chan SSEMessage, 4)
+	GetSSEHub().AddClient(sseCh)
+	t.Cleanup(func() { GetSSEHub().RemoveClient(sseCh) })
+
+	request := httptest.NewRequest(
+		"PATCH",
+		"/api/config/rooms/id/test-room",
+		bytes.NewBufferString(`{"pinned":true}`),
+	)
+	inst := &instance.Instance{Ctx: context.Background()}
+	request = request.WithContext(context.WithValue(request.Context(), instance.Key, inst))
+	request = mux.SetURLVars(request, map[string]string{"id": "test-room"})
+	recorder := httptest.NewRecorder()
+
+	updateRoomConfigById(recorder, request)
+
+	assert.Equal(t, 200, recorder.Code)
+	room, err := configs.GetCurrentConfig().GetLiveRoomByUrl("https://example.com/room")
+	assert.NoError(t, err)
+	assert.True(t, room.Pinned)
+
+	msg := waitForPinChangeSSE(t, sseCh)
+	assert.Equal(t, SSEEventListChange, msg.Type)
+	assert.Equal(t, "test-room", msg.RoomID)
+	payload, ok := msg.Data.(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "pin_change", payload["change_type"])
+	inner, ok := payload["data"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "test-room", inner["live_id"])
+	assert.Equal(t, true, inner["pinned"])
+}
+
+func TestUpdateRoomConfigByIDSupportsCustomLiveIDWithoutConfigLiveID(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
+
+	const roomURL = "https://www.douyu.com/123456"
+	const customLiveID types.LiveID = "custom-douyu-live-id"
+
+	cfg := configs.NewConfig()
+	cfg.File = ""
+	// 模拟新建/初始化交接期间配置中尚未回填 CustomLiveId 的场景
+	cfg.LiveRooms = []configs.LiveRoom{{
+		Url: roomURL,
+	}}
+	cfg.RefreshLiveRoomIndexCache()
+	configs.SetCurrentConfig(cfg)
+
+	ctrl := gomock.NewController(t)
+	liveObj := livemock.NewMockLive(ctrl)
+	liveObj.EXPECT().GetLiveId().Return(customLiveID).AnyTimes()
+	liveObj.EXPECT().GetRawUrl().Return(roomURL).AnyTimes()
+	liveObj.EXPECT().UpdateLiveOptionsbyConfig(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+	inst := &instance.Instance{Ctx: context.Background()}
+	inst.Lives.Set(customLiveID, liveObj)
+
+	sseCh := make(chan SSEMessage, 4)
+	GetSSEHub().AddClient(sseCh)
+	t.Cleanup(func() { GetSSEHub().RemoveClient(sseCh) })
+
+	request := httptest.NewRequest(
+		"PATCH",
+		"/api/config/rooms/id/"+string(customLiveID),
+		bytes.NewBufferString(`{"pinned":true}`),
+	)
+	request = request.WithContext(context.WithValue(request.Context(), instance.Key, inst))
+	request = mux.SetURLVars(request, map[string]string{"id": string(customLiveID)})
+	recorder := httptest.NewRecorder()
+
+	updateRoomConfigById(recorder, request)
+
+	require.Equal(t, 200, recorder.Code, recorder.Body.String())
+	room, err := configs.GetCurrentConfig().GetLiveRoomByUrl(roomURL)
+	require.NoError(t, err)
+	assert.True(t, room.Pinned)
+
+	msg := waitForPinChangeSSE(t, sseCh)
+	assert.Equal(t, SSEEventListChange, msg.Type)
+	assert.Equal(t, string(customLiveID), msg.RoomID)
+	payload, ok := msg.Data.(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "pin_change", payload["change_type"])
+	inner, ok := payload["data"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, string(customLiveID), inner["live_id"])
+	assert.Equal(t, true, inner["pinned"])
+}
+
+func TestUpdateRoomConfigByURLUpdatesPinnedAndBroadcastsSSE(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
+
+	const roomURL = "https://www.douyu.com/999999"
+	const customLiveID types.LiveID = "custom-url-room-id"
+
+	cfg := configs.NewConfig()
+	cfg.File = ""
+	cfg.LiveRooms = []configs.LiveRoom{{
+		Url: roomURL,
+	}}
+	cfg.RefreshLiveRoomIndexCache()
+	configs.SetCurrentConfig(cfg)
+
+	ctrl := gomock.NewController(t)
+	liveObj := livemock.NewMockLive(ctrl)
+	liveObj.EXPECT().GetLiveId().Return(customLiveID).AnyTimes()
+	liveObj.EXPECT().GetRawUrl().Return(roomURL).AnyTimes()
+	liveObj.EXPECT().UpdateLiveOptionsbyConfig(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+
+	inst := &instance.Instance{Ctx: context.Background()}
+	inst.Lives.Set(customLiveID, liveObj)
+
+	sseCh := make(chan SSEMessage, 4)
+	GetSSEHub().AddClient(sseCh)
+	t.Cleanup(func() { GetSSEHub().RemoveClient(sseCh) })
+
+	for _, pinned := range []bool{true, false} {
+		body := `{"pinned":false}`
+		if pinned {
+			body = `{"pinned":true}`
+		}
+		request := httptest.NewRequest(
+			"PATCH",
+			"/api/config/rooms/"+url.QueryEscape(roomURL),
+			bytes.NewBufferString(body),
+		)
+		request = request.WithContext(context.WithValue(request.Context(), instance.Key, inst))
+		request = mux.SetURLVars(request, map[string]string{"url": url.QueryEscape(roomURL)})
+		recorder := httptest.NewRecorder()
+
+		updateRoomConfig(recorder, request)
+
+		require.Equal(t, 200, recorder.Code, recorder.Body.String())
+		room, err := configs.GetCurrentConfig().GetLiveRoomByUrl(roomURL)
+		require.NoError(t, err)
+		assert.Equal(t, pinned, room.Pinned)
+
+		msg := waitForPinChangeSSE(t, sseCh)
+		assert.Equal(t, SSEEventListChange, msg.Type)
+		assert.Equal(t, string(customLiveID), msg.RoomID)
+		payload, ok := msg.Data.(map[string]interface{})
+		require.True(t, ok)
+		assert.Equal(t, "pin_change", payload["change_type"])
+		inner, ok := payload["data"].(map[string]interface{})
+		require.True(t, ok)
+		assert.Equal(t, string(customLiveID), inner["live_id"])
+		assert.Equal(t, pinned, inner["pinned"])
+	}
+}
+
 func TestGetPlatformStatsReportsDisabledRateLimit(t *testing.T) {
 	cfg := configs.NewConfig()
 	cfg.Interval = 1
@@ -418,4 +599,102 @@ func TestFfmpegReconnectConfigUpdates(t *testing.T) {
 	require.NoError(t, applyOverridableConfigUpdates(&room.OverridableConfig, feature(map[string]interface{}{"ffmpeg_reconnect": true})))
 	require.NotNil(t, room.Feature)
 	require.True(t, cfg.ResolveConfigForRoom(&room, "bilibili").Feature.FfmpegReconnect, "房间级覆盖应生效")
+}
+
+func TestGotifyConfigUpdatesValidation(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
+
+	cfg := configs.NewConfig()
+	cfg.File = filepath.Join(t.TempDir(), "config.yml")
+	configs.SetCurrentConfig(cfg)
+	require.NoError(t, cfg.Marshal())
+
+	sendPatch := func(payload map[string]interface{}) *httptest.ResponseRecorder {
+		body, err := json.Marshal(payload)
+		require.NoError(t, err)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPatch, "/api/config", bytes.NewReader(body))
+		updateConfig(rec, req)
+		return rec
+	}
+
+	// 1. 越界优先级应返回 400 且不修改原配置
+	rec := sendPatch(map[string]interface{}{
+		"notify": map[string]interface{}{
+			"gotify": map[string]interface{}{
+				"priority": 11,
+			},
+		},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, 5, configs.GetCurrentConfig().Notify.Gotify.Priority)
+
+	// 2. 非整数优先级应返回 400
+	rec = sendPatch(map[string]interface{}{
+		"notify": map[string]interface{}{
+			"gotify": map[string]interface{}{
+				"priority": 3.5,
+			},
+		},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// 3. 启用时非法 URL 应返回 400
+	rec = sendPatch(map[string]interface{}{
+		"notify": map[string]interface{}{
+			"gotify": map[string]interface{}{
+				"enable":    true,
+				"serverURL": "ftp://gotify.example.com",
+				"token":     "app-token",
+				"priority":  6,
+			},
+		},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.False(t, configs.GetCurrentConfig().Notify.Gotify.Enable)
+
+	// 4. 启用时缺少 Token 应返回 400
+	rec = sendPatch(map[string]interface{}{
+		"notify": map[string]interface{}{
+			"gotify": map[string]interface{}{
+				"enable":    true,
+				"serverURL": "https://gotify.example.com",
+				"token":     "   ",
+				"priority":  6,
+			},
+		},
+	})
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// 5. 合法配置应保存成功（自动去除首尾空白）
+	rec = sendPatch(map[string]interface{}{
+		"notify": map[string]interface{}{
+			"gotify": map[string]interface{}{
+				"enable":    true,
+				"serverURL": " https://gotify.example.com/ ",
+				"token":     " secret-token ",
+				"priority":  8,
+			},
+		},
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
+	updated := configs.GetCurrentConfig().Notify.Gotify
+	assert.True(t, updated.Enable)
+	assert.Equal(t, "https://gotify.example.com/", updated.ServerURL)
+	assert.Equal(t, "secret-token", updated.Token)
+	assert.Equal(t, 8, updated.Priority)
+
+	// 6. 关闭时清空地址与 Token 应允许保存
+	rec = sendPatch(map[string]interface{}{
+		"notify": map[string]interface{}{
+			"gotify": map[string]interface{}{
+				"enable":    false,
+				"serverURL": "",
+				"token":     "",
+			},
+		},
+	})
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.False(t, configs.GetCurrentConfig().Notify.Gotify.Enable)
 }

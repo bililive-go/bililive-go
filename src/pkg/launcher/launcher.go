@@ -11,9 +11,11 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	"github.com/bililive-go/bililive-go/src/pkg/ipc"
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
 )
@@ -64,13 +66,44 @@ func LoadState(path string) (*State, error) {
 	return state, nil
 }
 
-// Save 保存状态到文件
+// Save 原子保存状态到文件，避免写入中断或磁盘满导致状态文件损坏
 func (s *State) Save(path string) error {
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+
+	dir := filepath.Dir(path)
+	tmpFile, err := os.CreateTemp(dir, ".launcher-state-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		return err
+	}
+	if err := tmpFile.Chmod(0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "[Launcher.State.Save] 警告：设置状态文件权限失败（忽略）: %v\n", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // CheckResult 检查结果
@@ -130,19 +163,50 @@ func Check(appDataPath, currentVersion, currentExePath string) (*CheckResult, er
 		return result, nil
 	}
 
-	// 检查活动版本是否与当前版本相同
-	if state.ActiveVersion == currentVersion {
-		// 当前版本就是活动版本，正常启动
+	// 检查版本高低
+	currVer, currErr := parseSemver(currentVersion)
+	activeVer, activeErr := parseSemver(state.ActiveVersion)
+
+	if currErr == nil && activeErr == nil {
+		switch {
+		case currVer.GreaterThan(activeVer):
+			if isExplicitRollback(appDataPath, currentExePath, currVer, state) {
+				// 用户刚从当前高版本主动回滚到较旧的 ActiveVersion，不能自动接管覆盖回滚目标
+				fmt.Fprintf(os.Stderr, "[Launcher.Check] 检测到当前高版本(%q)已作为回滚备份，尊重用户回滚目标(%q)\n",
+					currentVersion, state.ActiveVersion)
+			} else {
+				// 当前版本比记录的活动版本更高，接管主导权并更新状态文件
+				fmt.Fprintf(os.Stderr, "[Launcher.Check] 当前版本(%q) > 活动版本(%q)，接管主导权并清除旧备份\n",
+					currentVersion, state.ActiveVersion)
+				nextState := *state
+				nextState.ActiveVersion = strings.TrimSpace(currentVersion)
+				nextState.ActiveBinaryPath = currentExePath
+				nextState.BackupVersion = "" // 清除旧备份，避免回滚指向过时或已被覆盖的版本
+				nextState.BackupBinaryPath = ""
+				nextState.FailureCount = 0
+				nextState.LastUpdateTime = time.Now().Unix()
+				if err := nextState.Save(result.StatePath); err != nil {
+					return nil, fmt.Errorf("保存接管后的启动器状态失败: %w", err)
+				}
+				*state = nextState
+				return result, nil
+			}
+
+		case currVer.Equal(activeVer):
+			// 版本相同，正常启动（保留已有状态与备份信息）
+			fmt.Fprintf(os.Stderr, "[Launcher.Check] 当前版本(%q) == 活动版本(%q)，正常启动\n",
+				currentVersion, state.ActiveVersion)
+			return result, nil
+		}
+	} else if strings.TrimSpace(state.ActiveVersion) == strings.TrimSpace(currentVersion) {
+		// 如果版本号不符合 semver，回退到字符串比较
 		fmt.Fprintf(os.Stderr, "[Launcher.Check] ActiveVersion(%q) == currentVersion(%q)，正常启动\n",
 			state.ActiveVersion, currentVersion)
 		return result, nil
 	}
 
 	// 构建完整的二进制路径
-	targetPath := state.ActiveBinaryPath
-	if !filepath.IsAbs(targetPath) {
-		targetPath = filepath.Join(appDataPath, targetPath)
-	}
+	targetPath := resolveBinaryPath(appDataPath, state.ActiveBinaryPath)
 
 	fmt.Fprintf(os.Stderr, "[Launcher.Check] targetPath=%s\n", targetPath)
 
@@ -171,8 +235,49 @@ func Check(appDataPath, currentVersion, currentExePath string) (*CheckResult, er
 	return result, nil
 }
 
-// sameFile 检查两个路径是否指向同一个文件
+// parseSemver 解析语义化版本号（容忍首尾空白字符与可选的 v 前缀）
+func parseSemver(version string) (*semver.Version, error) {
+	trimmed := strings.TrimSpace(version)
+	if trimmed == "" {
+		return nil, errors.New("版本号为空")
+	}
+	return semver.NewVersion(trimmed)
+}
+
+// resolveBinaryPath 将状态中记录的二进制路径解析为完整路径
+func resolveBinaryPath(appDataPath, binPath string) string {
+	if filepath.IsAbs(binPath) {
+		return binPath
+	}
+	return filepath.Join(appDataPath, binPath)
+}
+
+// isExplicitRollback 判断当前状态是否属于用户从当前高版本主动回滚到旧版。
+// doRollback 会将原 Active（即当前高版本）交换到 BackupVersion/BackupBinaryPath，
+// 而用户手动整包升级替换入口二进制时，BackupVersion 记录的仍是更早的版本而非 currentVersion。
+func isExplicitRollback(appDataPath, currentExePath string, currVer *semver.Version, state *State) bool {
+	if state.BackupVersion == "" || state.BackupBinaryPath == "" {
+		return false
+	}
+
+	backupVer, err := parseSemver(state.BackupVersion)
+	if err != nil || !currVer.Equal(backupVer) {
+		return false
+	}
+
+	backupPath := resolveBinaryPath(appDataPath, state.BackupBinaryPath)
+	return sameFile(currentExePath, backupPath)
+}
+
+// sameFile 检查两个路径是否指向同一个文件。
+// 优先使用 os.SameFile 以正确处理符号链接及大小写不敏感文件系统，
+// 任一路径无法 Stat 时回退到绝对路径比较。
 func sameFile(path1, path2 string) bool {
+	if info1, err1 := os.Stat(path1); err1 == nil {
+		if info2, err2 := os.Stat(path2); err2 == nil {
+			return os.SameFile(info1, info2)
+		}
+	}
 	abs1, err1 := filepath.Abs(path1)
 	abs2, err2 := filepath.Abs(path2)
 	if err1 != nil || err2 != nil {
