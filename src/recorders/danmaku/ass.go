@@ -13,21 +13,21 @@ import (
 
 // AssWriter writes danmaku entries to an ASS subtitle file.
 type AssWriter struct {
-	mu           sync.Mutex
-	file         *os.File
-	closed       bool
-	writeErr     bool // 首次写入出错后置 true，后续跳过无意义写入
-	startAt      time.Time
-	cfg          configs.DanmakuConfig
-	title        string
-	resX         int
-	resY         int
-	bannerSpeed  int // ASS Banner speed (ms per pixel)，滚动速度的唯一口径
-	laneStart    int // first usable lane index
-	laneEnd      int // last usable lane index (exclusive)
-	laneNum      int // total lanes in the usable range
-	nextLane     int
-	laneLast     []int64 // last tail-clear time (centiseconds) per lane
+	mu          sync.Mutex
+	file        *os.File
+	closed      bool
+	writeErr    bool // 首次写入出错后置 true，后续跳过无意义写入
+	startAt     time.Time
+	cfg         configs.DanmakuConfig
+	title       string
+	resX        int
+	resY        int
+	bannerSpeed int // ASS Banner speed (ms per pixel)，滚动速度的唯一口径
+	laneStart   int // first usable lane index
+	laneEnd     int // last usable lane index (exclusive)
+	laneNum     int // total lanes in the usable range
+	nextLane    int
+	laneLast    []int64 // last tail-clear time (centiseconds) per lane
 }
 
 func parseResolution(res string) (int, int) {
@@ -87,18 +87,18 @@ func NewAssWriter(filePath string, startAt time.Time, cfg configs.DanmakuConfig,
 	}
 
 	w := &AssWriter{
-		file:         f,
-		startAt:      startAt,
-		cfg:          cfg,
-		title:        title,
-		resX:         resX,
-		resY:         resY,
-		bannerSpeed:  bannerSpeed,
-		laneStart:    laneStart,
-		laneEnd:      laneEnd,
-		laneNum:      laneNum,
-		nextLane:     0,
-		laneLast:     make([]int64, laneNum),
+		file:        f,
+		startAt:     startAt,
+		cfg:         cfg,
+		title:       title,
+		resX:        resX,
+		resY:        resY,
+		bannerSpeed: bannerSpeed,
+		laneStart:   laneStart,
+		laneEnd:     laneEnd,
+		laneNum:     laneNum,
+		nextLane:    0,
+		laneLast:    make([]int64, laneNum),
 	}
 
 	if err := w.writeHeader(); err != nil {

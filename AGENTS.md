@@ -18,7 +18,7 @@
    - **修改了前端代码**：运行 `make build-web dev`（`tsc --noEmit` 不够，react-scripts 的 ESLint 规则更严格，如 `no-unused-vars` 会导致编译失败）
    - **前后端都改了**：运行 `make build-web dev`
 2. **不要使用** `go build ./...`，必须使用 Make 命令（`make dev` 或 `make build-web dev`）
-3. **提交前检查**：确保 `make build-web dev`、`make lint`、`make test` 全部通过
+3. **提交前检查**：确保 `make format-check`、`make build-web dev`、`make lint`、`make test` 全部通过
 4. **禁止擅自提交**：不要主动执行 `git commit`、`git push` 等 git 操作，除非用户明确要求
 
 ## 详细指南（Skills）
@@ -53,6 +53,10 @@ make dev
 
 # 编译前端 + 后端
 make build-web dev
+
+# 格式化 Go 代码 / 检查格式
+make format
+make format-check
 
 # 代码检查
 make lint

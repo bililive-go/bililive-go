@@ -108,9 +108,9 @@ type handlerStubListenerManager struct {
 	removeFn func(types.LiveID) error
 }
 
-func (m *handlerStubListenerManager) Start(context.Context) error                    { return nil }
-func (m *handlerStubListenerManager) Close(context.Context)                          {}
-func (m *handlerStubListenerManager) AddListener(context.Context, live.Live) error   { return nil }
+func (m *handlerStubListenerManager) Start(context.Context) error                  { return nil }
+func (m *handlerStubListenerManager) Close(context.Context)                        {}
+func (m *handlerStubListenerManager) AddListener(context.Context, live.Live) error { return nil }
 func (m *handlerStubListenerManager) GetListener(context.Context, types.LiveID) (listeners.Listener, error) {
 	return nil, listeners.ErrListenerNotExist
 }
