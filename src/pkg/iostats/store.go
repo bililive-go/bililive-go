@@ -414,35 +414,28 @@ func (s *SQLiteStore) queryIOStatsFromRaw(ctx context.Context, rawQuery string, 
 				FROM filtered
 				GROUP BY timestamp, stat_type, live_id, platform
 			),
-			bucketed AS (
+			bucketed_raw AS (
 				SELECT (timestamp / ?) * ? AS bucket_timestamp,
 					timestamp, stat_type, live_id, platform, speed, total_bytes
 				FROM series_points
 			),
-			aggregated AS (
-				SELECT bucket_timestamp AS timestamp, stat_type, live_id, platform,
-					CAST(AVG(speed) AS INTEGER) AS speed
-				FROM bucketed
-				GROUP BY bucket_timestamp, stat_type, live_id, platform
-			),
-			latest_totals AS (
-				SELECT bucket_timestamp AS timestamp, stat_type, live_id, platform, total_bytes,
+			bucketed_stats AS (
+				SELECT bucket_timestamp, stat_type, live_id, platform, total_bytes,
 					ROW_NUMBER() OVER (
 						PARTITION BY bucket_timestamp, stat_type, live_id, platform
-						ORDER BY bucketed.timestamp DESC
-					) AS row_num
-				FROM bucketed
+						ORDER BY bucketed_raw.timestamp DESC
+					) AS rn,
+					AVG(speed) OVER (
+						PARTITION BY bucket_timestamp, stat_type, live_id, platform
+					) AS avg_speed
+				FROM bucketed_raw
 			)
-			SELECT aggregated.timestamp, aggregated.stat_type, aggregated.live_id, aggregated.platform,
-				aggregated.speed, COALESCE(latest_totals.total_bytes, 0) AS total_bytes
-			FROM aggregated
-			LEFT JOIN latest_totals
-				ON latest_totals.timestamp = aggregated.timestamp
-				AND latest_totals.stat_type = aggregated.stat_type
-				AND latest_totals.live_id = aggregated.live_id
-				AND latest_totals.platform = aggregated.platform
-				AND latest_totals.row_num = 1
-			ORDER BY aggregated.timestamp ASC`, rawQuery)
+			SELECT bucket_timestamp AS timestamp, stat_type, live_id, platform,
+				CAST(avg_speed AS INTEGER) AS speed,
+				COALESCE(total_bytes, 0) AS total_bytes
+			FROM bucketed_stats
+			WHERE rn = 1
+			ORDER BY bucket_timestamp ASC`, rawQuery)
 		queryArgs = append(queryArgs, plan.bucketMs, plan.bucketMs)
 	} else {
 		sqlQuery = fmt.Sprintf(`
