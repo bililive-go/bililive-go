@@ -1,0 +1,317 @@
+package bilibili
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hr3lxphr6j/requests"
+
+	"github.com/bililive-go/bililive-go/src/live"
+)
+
+// fakeBiliAPI 按请求路径模拟 B 站房间接口与主播信息接口，并记录收到的请求。
+type fakeBiliAPI struct {
+	mu sync.Mutex
+
+	roomStatus int
+	liveStatus int
+	title      string
+
+	userStatus int
+	uname      string
+
+	roomRequests []*http.Request
+	userRequests []*http.Request
+}
+
+func (f *fakeBiliAPI) roundTrip(req *http.Request) (*http.Response, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	var (
+		status int
+		body   string
+	)
+	endpoint := req.URL.Scheme + "://" + req.URL.Host + req.URL.Path
+	switch endpoint {
+	case roomApiUrl:
+		f.roomRequests = append(f.roomRequests, req)
+		status = f.roomStatus
+		body = fmt.Sprintf(`{"code":0,"data":{"title":%q,"live_status":%d}}`, f.title, f.liveStatus)
+	case userApiUrl:
+		f.userRequests = append(f.userRequests, req)
+		status = f.userStatus
+		body = fmt.Sprintf(`{"code":0,"data":{"info":{"uname":%q}}}`, f.uname)
+	default:
+		return nil, fmt.Errorf("意外的请求地址: %s", endpoint)
+	}
+	if status != http.StatusOK {
+		body = "<html>412 Precondition Failed</html>"
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}, nil
+}
+
+func (f *fakeBiliAPI) set(update func(f *fakeBiliAPI)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	update(f)
+}
+
+func (f *fakeBiliAPI) counts() (room, user int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.roomRequests), len(f.userRequests)
+}
+
+func (f *fakeBiliAPI) lastUserRequest() *http.Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.userRequests) == 0 {
+		return nil
+	}
+	return f.userRequests[len(f.userRequests)-1]
+}
+
+func newInfoTestLive(t *testing.T, api *fakeBiliAPI, opts ...live.Option) *Live {
+	t.Helper()
+	roomURL, err := url.Parse("https://live.bilibili.com/123456")
+	if err != nil {
+		t.Fatalf("解析测试房间 URL 失败: %v", err)
+	}
+	built, err := (&builder{}).Build(roomURL)
+	if err != nil {
+		t.Fatalf("构造 B 站 Live 实例失败: %v", err)
+	}
+	l := built.(*Live)
+	l.realID = "123456"
+	l.SetOptions(live.MustNewOptions(opts...))
+	l.RequestSession = requests.NewSession(&http.Client{Transport: roundTripFunc(api.roundTrip)})
+	return l
+}
+
+func newHealthyFakeAPI() *fakeBiliAPI {
+	return &fakeBiliAPI{
+		roomStatus: http.StatusOK,
+		title:      "测试标题",
+		userStatus: http.StatusOK,
+		uname:      "测试主播",
+	}
+}
+
+// expireHostNameRefresh 把上次请求主播信息的时间拨回到刷新间隔之前，模拟时间流逝。
+func expireHostNameRefresh(l *Live) {
+	l.hostMu.Lock()
+	l.hostNameAttemptAt = time.Now().Add(-hostNameRefreshInterval - time.Second)
+	l.hostMu.Unlock()
+}
+
+func TestGetInfo_UserAPICarriesCookiesAndModernUA(t *testing.T) {
+	api := newHealthyFakeAPI()
+	roomURL, _ := url.Parse("https://live.bilibili.com/123456")
+	l := newInfoTestLive(t, api, live.WithKVStringCookies(roomURL, "SESSDATA=abc; buvid3=xyz"))
+
+	info, err := l.GetInfo()
+	if err != nil {
+		t.Fatalf("GetInfo 返回错误: %v", err)
+	}
+	if info.HostName != "测试主播" || info.RoomName != "测试标题" {
+		t.Fatalf("主播名/标题不正确: host=%q room=%q", info.HostName, info.RoomName)
+	}
+
+	req := api.lastUserRequest()
+	if req == nil {
+		t.Fatal("应请求主播信息接口")
+	}
+	for name, want := range map[string]string{"SESSDATA": "abc", "buvid3": "xyz"} {
+		cookie, err := req.Cookie(name)
+		if err != nil || cookie.Value != want {
+			t.Fatalf("主播信息接口请求缺少 Cookie %s=%s（实际 Cookie 头: %q）", name, want, req.Header.Get("Cookie"))
+		}
+	}
+	if ua := req.Header.Get("User-Agent"); ua != biliWebAgent {
+		t.Fatalf("主播信息接口应使用 B 站专用 UA，实际为 %q", ua)
+	}
+	if ua := req.Header.Get("User-Agent"); strings.Contains(ua, "Chrome/59.") {
+		t.Fatalf("不应再使用 2017 年的 Chrome 59 UA: %q", ua)
+	}
+}
+
+func TestGetInfo_ReusesCachedHostNameWithinRefreshInterval(t *testing.T) {
+	api := newHealthyFakeAPI()
+	l := newInfoTestLive(t, api)
+
+	for i := 0; i < 3; i++ {
+		info, err := l.GetInfo()
+		if err != nil {
+			t.Fatalf("第 %d 次 GetInfo 返回错误: %v", i+1, err)
+		}
+		if info.HostName != "测试主播" {
+			t.Fatalf("第 %d 次 GetInfo 主播名不正确: %q", i+1, info.HostName)
+		}
+	}
+
+	room, user := api.counts()
+	if room != 3 || user != 1 {
+		t.Fatalf("刷新间隔内应只请求一次主播信息接口：room=%d user=%d", room, user)
+	}
+
+	// 超过刷新间隔后重新请求，并采用新的主播名。
+	api.set(func(f *fakeBiliAPI) { f.uname = "改名后的主播" })
+	expireHostNameRefresh(l)
+	info, err := l.GetInfo()
+	if err != nil {
+		t.Fatalf("刷新主播名时 GetInfo 返回错误: %v", err)
+	}
+	if info.HostName != "改名后的主播" {
+		t.Fatalf("超过刷新间隔后应采用新主播名，实际为 %q", info.HostName)
+	}
+	if _, user := api.counts(); user != 2 {
+		t.Fatalf("超过刷新间隔后应重新请求主播信息接口，实际请求 %d 次", user)
+	}
+}
+
+func TestGetInfo_UserAPIFailureKeepsStatusWithCachedHostName(t *testing.T) {
+	api := newHealthyFakeAPI()
+	l := newInfoTestLive(t, api)
+
+	if _, err := l.GetInfo(); err != nil {
+		t.Fatalf("首次 GetInfo 返回错误: %v", err)
+	}
+
+	// 主播信息接口开始返回 412，同时直播间开播：开播状态必须照常返回。
+	api.set(func(f *fakeBiliAPI) {
+		f.userStatus = http.StatusPreconditionFailed
+		f.liveStatus = 1
+		f.title = "开播标题"
+	})
+	info, err := l.GetInfo()
+	if err != nil {
+		t.Fatalf("主播信息接口 412 时不应丢弃本次结果，实际返回错误: %v", err)
+	}
+	if !info.Status || info.RoomName != "开播标题" {
+		t.Fatalf("开播状态或标题丢失: status=%v room=%q", info.Status, info.RoomName)
+	}
+	if info.HostName != "测试主播" {
+		t.Fatalf("应沿用上次的主播名，实际为 %q", info.HostName)
+	}
+	if _, user := api.counts(); user != 2 {
+		t.Fatalf("刚开播时应尝试刷新主播名，实际请求主播信息接口 %d 次", user)
+	}
+
+	// 刷新失败后不应在每次轮询都重试，避免风控期间放大请求量。
+	if _, err := l.GetInfo(); err != nil {
+		t.Fatalf("持续 412 期间 GetInfo 返回错误: %v", err)
+	}
+	if _, user := api.counts(); user != 2 {
+		t.Fatalf("刷新失败后应等到下一个刷新间隔再重试，实际请求主播信息接口 %d 次", user)
+	}
+
+	// 到了下一个刷新间隔仍然失败，也继续沿用旧主播名。
+	expireHostNameRefresh(l)
+	info, err = l.GetInfo()
+	if err != nil {
+		t.Fatalf("刷新间隔到期后 412 时 GetInfo 返回错误: %v", err)
+	}
+	if info.HostName != "测试主播" {
+		t.Fatalf("刷新失败时应沿用上次的主播名，实际为 %q", info.HostName)
+	}
+	if _, user := api.counts(); user != 3 {
+		t.Fatalf("刷新间隔到期后应重试主播信息接口，实际请求 %d 次", user)
+	}
+}
+
+func TestGetInfo_UserAPIFailureWithoutCachedHostNameReturnsError(t *testing.T) {
+	api := newHealthyFakeAPI()
+	api.userStatus = http.StatusPreconditionFailed
+	l := newInfoTestLive(t, api)
+
+	// 从未拿到过主播名时不能返回空主播名，否则录制文件路径会缺少主播名。
+	for i := 0; i < 2; i++ {
+		_, err := l.GetInfo()
+		if err == nil || !strings.Contains(err.Error(), "412") {
+			t.Fatalf("第 %d 次：从未拿到主播名时应返回 412 错误，实际为 %v", i+1, err)
+		}
+	}
+	if _, user := api.counts(); user != 2 {
+		t.Fatalf("没有主播名缓存时每次轮询都应重试主播信息接口，实际请求 %d 次", user)
+	}
+
+	// 接口恢复后立即拿到主播名。
+	api.set(func(f *fakeBiliAPI) { f.userStatus = http.StatusOK })
+	info, err := l.GetInfo()
+	if err != nil {
+		t.Fatalf("接口恢复后 GetInfo 返回错误: %v", err)
+	}
+	if info.HostName != "测试主播" {
+		t.Fatalf("接口恢复后主播名不正确: %q", info.HostName)
+	}
+}
+
+func TestGetInfo_RefreshesHostNameWhenGoingLive(t *testing.T) {
+	api := newHealthyFakeAPI()
+	l := newInfoTestLive(t, api)
+
+	if _, err := l.GetInfo(); err != nil {
+		t.Fatalf("首次 GetInfo 返回错误: %v", err)
+	}
+
+	// 未开播期间主播改名，刷新间隔未到，不会立即反映。
+	api.set(func(f *fakeBiliAPI) { f.uname = "改名后的主播" })
+	info, err := l.GetInfo()
+	if err != nil {
+		t.Fatalf("GetInfo 返回错误: %v", err)
+	}
+	if info.HostName != "测试主播" {
+		t.Fatalf("刷新间隔内应复用缓存的主播名，实际为 %q", info.HostName)
+	}
+
+	// 开播瞬间刷新主播名，保证录制文件名使用最新主播名。
+	api.set(func(f *fakeBiliAPI) { f.liveStatus = 1 })
+	info, err = l.GetInfo()
+	if err != nil {
+		t.Fatalf("开播时 GetInfo 返回错误: %v", err)
+	}
+	if !info.Status || info.HostName != "改名后的主播" {
+		t.Fatalf("开播时应刷新主播名: status=%v host=%q", info.Status, info.HostName)
+	}
+
+	// 持续开播期间不再额外请求。
+	if _, err := l.GetInfo(); err != nil {
+		t.Fatalf("持续开播时 GetInfo 返回错误: %v", err)
+	}
+	if _, user := api.counts(); user != 2 {
+		t.Fatalf("只应在首次和开播瞬间请求主播信息接口，实际请求 %d 次", user)
+	}
+}
+
+func TestGetInfo_RoomAPIRiskControlReportsStatusCode(t *testing.T) {
+	api := newHealthyFakeAPI()
+	api.roomStatus = http.StatusPreconditionFailed
+	l := newInfoTestLive(t, api)
+
+	_, err := l.GetInfo()
+	if err == nil {
+		t.Fatal("房间接口返回 412 时应返回错误")
+	}
+	if errors.Is(err, live.ErrRoomNotExist) {
+		t.Fatalf("房间接口 412 不应被误报为房间不存在: %v", err)
+	}
+	if !strings.Contains(err.Error(), "412") {
+		t.Fatalf("错误信息应包含状态码 412，实际为 %v", err)
+	}
+	if _, user := api.counts(); user != 0 {
+		t.Fatalf("房间接口失败时不应继续请求主播信息接口，实际请求 %d 次", user)
+	}
+}
