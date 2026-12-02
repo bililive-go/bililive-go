@@ -479,6 +479,12 @@ func forceRefreshErrorResponse(err error) (int, string) {
 	return http.StatusInternalServerError, fmt.Sprintf("force refresh failed: %s", err.Error())
 }
 
+// forceRefreshLiveInfo 是 live.ForceRefreshInfo 的转调：parseLiveAction 里的局部变量 live
+// 遮蔽了包名，无法在那里直接调用包函数。
+func forceRefreshLiveInfo(l live.Live) (*live.Info, error) {
+	return live.ForceRefreshInfo(l)
+}
+
 func parseLiveAction(writer http.ResponseWriter, r *http.Request) {
 	inst := instance.GetInstance(r.Context())
 	vars := mux.Vars(r)
@@ -537,8 +543,8 @@ func parseLiveAction(writer http.ResponseWriter, r *http.Request) {
 		platformRateLimiter := ratelimit.GetGlobalRateLimiter()
 		platformRateLimiter.ForceAccess(platformKey)
 
-		// 手动调用 GetInfo 获取最新信息
-		info, err := live.GetInfo()
+		// 手动获取最新信息，并让平台实现绕过主播名等低频信息的缓存
+		info, err := forceRefreshLiveInfo(live)
 		if err != nil {
 			statusCode, errMsg := forceRefreshErrorResponse(err)
 			resp.ErrNo = statusCode

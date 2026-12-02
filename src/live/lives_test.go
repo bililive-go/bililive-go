@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -398,5 +400,106 @@ func TestResolveBuilderPrefersExactHostOverFallback(t *testing.T) {
 	uOther, _ := url.Parse("https://custom.example.com/other.flv")
 	if got, ok := resolveBuilder(uOther); ok || got != nil {
 		t.Fatalf("不匹配的 URL 应返回 false，实际 got=%v ok=%v", got, ok)
+	}
+}
+
+// freshInfoLive 模拟缓存了主播名的平台实现，按顺序记录 GetInfo 与 RequestFreshInfo。
+// 首次 GetInfo 会阻塞，用来模拟一次正在进行的定时轮询。
+type freshInfoLive struct {
+	Live
+	mu           sync.Mutex
+	events       []string
+	getCalls     atomic.Int32
+	firstStarted chan struct{}
+	releaseFirst chan struct{}
+}
+
+func (l *freshInfoLive) GetRawUrl() string         { return "" }
+func (l *freshInfoLive) GetLiveId() types.LiveID   { return "fresh-info-test" }
+func (l *freshInfoLive) GetPlatformCNName() string { return "测试平台" }
+
+func (l *freshInfoLive) record(event string) {
+	l.mu.Lock()
+	l.events = append(l.events, event)
+	l.mu.Unlock()
+}
+
+func (l *freshInfoLive) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.events...)
+}
+
+func (l *freshInfoLive) RequestFreshInfo() { l.record("fresh") }
+
+func (l *freshInfoLive) GetInfo() (*Info, error) {
+	n := l.getCalls.Add(1)
+	if n == 1 {
+		close(l.firstStarted)
+		<-l.releaseFirst
+	}
+	l.record("get" + strconv.Itoa(int(n)))
+	return &Info{}, nil
+}
+
+// 手动强制刷新必须在请求锁内设置绕过标志：若在锁外设置，正在进行的定时轮询会抢先消费它，
+// 手动刷新随后反而复用旧缓存。
+func TestWrappedLiveForceRefreshInfoBypassesCacheInsideRequestLock(t *testing.T) {
+	underlying := &freshInfoLive{
+		firstStarted: make(chan struct{}),
+		releaseFirst: make(chan struct{}),
+	}
+	w := NewWrappedLive(context.Background(), underlying, nil).(*WrappedLive)
+
+	pollDone := make(chan struct{})
+	go func() {
+		_, _ = w.GetInfo()
+		close(pollDone)
+	}()
+	<-underlying.firstStarted
+
+	forceDone := make(chan error, 1)
+	go func() {
+		_, err := ForceRefreshInfo(w)
+		forceDone <- err
+	}()
+
+	// 给强制刷新足够时间运行到请求锁前；此时它还不能设置绕过标志。
+	time.Sleep(50 * time.Millisecond)
+	if events := underlying.snapshot(); len(events) != 0 {
+		t.Fatalf("定时轮询结束前强制刷新不应触碰平台缓存，实际事件: %v", events)
+	}
+
+	close(underlying.releaseFirst)
+	<-pollDone
+	if err := <-forceDone; err != nil {
+		t.Fatalf("强制刷新返回错误: %v", err)
+	}
+
+	want := []string{"get1", "fresh", "get2"}
+	got := underlying.snapshot()
+	if len(got) != len(want) {
+		t.Fatalf("事件顺序不符: got=%v want=%v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("事件顺序不符: got=%v want=%v", got, want)
+		}
+	}
+}
+
+// 底层未实现 FreshInfoRequester 时，强制刷新只做普通请求。
+func TestForceRefreshInfoWithoutFreshInfoRequester(t *testing.T) {
+	_, err := ForceRefreshInfo(NewWrappedLive(context.Background(), &errorInfoLive{}, nil))
+	if err == nil || err.Error() != "请求失败" {
+		t.Fatalf("应透传底层 GetInfo 的错误，实际为 %v", err)
+	}
+}
+
+// 与 EvictLiveCache 一致，传入 nil 时返回错误而不是 panic。
+func TestForceRefreshInfoNilLive(t *testing.T) {
+	info, err := ForceRefreshInfo(nil)
+	if err == nil || info != nil {
+		t.Fatalf("传入 nil 时应返回错误，实际 info=%v err=%v", info, err)
 	}
 }

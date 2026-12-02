@@ -1,11 +1,14 @@
 package bilibili
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/hr3lxphr6j/requests"
 	"github.com/tidwall/gjson"
@@ -26,8 +29,18 @@ const (
 	liveApiUrlv2    = "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo"
 	appLiveApiUrlv2 = "https://api.live.bilibili.com/xlive/app-room/v2/index/getRoomPlayInfo"
 	biliAppAgent    = "Bilibili Freedoooooom/MarkII BiliDroid/5.49.0 os/android model/MuMu mobi_app/android build/5490400 channel/dw090 innerVer/5490400 osVer/6.0.1 network/2"
-	biliWebAgent    = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/59.0.3071.115 Safari/537.36"
+	// biliWebAgent 是访问 B 站 Web 接口和 CDN 时使用的浏览器 UA。
+	// 过旧的 UA（如 2017 年的 Chrome 59）更容易被风控识别为脚本请求，因此单独维护，
+	// 不改动其他平台共用的 live.CommonUserAgent。
+	biliWebAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+
+	// hostNameRefreshInterval 是主播名的常规刷新间隔。
+	// 主播名几乎不会变化，没必要每次轮询都多请求一次主播信息接口；
+	// 减少请求量也能降低 api.live.bilibili.com 触发 412 风控的概率。
+	hostNameRefreshInterval = 10 * time.Minute
 )
+
+var biliWebUserAgent = requests.UserAgent(biliWebAgent)
 
 func init() {
 	live.Register(domain, new(builder))
@@ -44,6 +57,32 @@ func (b *builder) Build(url *url.URL) (live.Live, error) {
 type Live struct {
 	internal.BaseLive
 	realID string
+
+	// hostMu 保护下面的主播名缓存字段。
+	hostMu sync.Mutex
+	// hostName 是最近一次成功获取到的主播名。
+	hostName string
+	// hostNameAttemptAt 是最近一次尝试请求主播信息接口的时间（不论成败），
+	// 用于在接口持续失败时也按刷新间隔重试，而不是每次轮询都重试。
+	hostNameAttemptAt time.Time
+	// lastLiveStatus/liveStatusKnown 记录上一次获取到的开播状态，用于在开播瞬间刷新主播名，
+	// 确保录制文件名使用最新的主播名。
+	lastLiveStatus  bool
+	liveStatusKnown bool
+	// forceHostNameRefresh 由用户手动强制刷新设置，下一次 GetInfo 必须重新请求主播名。
+	forceHostNameRefresh bool
+}
+
+// cookieKVs 把配置中当前直播间域名下的 Cookie 转成键值对，供 requests 使用。
+func (l *Live) cookieKVs(options *live.Options) map[string]string {
+	cookieKVs := make(map[string]string)
+	if options == nil || options.Cookies == nil {
+		return cookieKVs
+	}
+	for _, item := range options.Cookies.Cookies(l.Url) {
+		cookieKVs[item.Name] = item.Value
+	}
+	return cookieKVs
 }
 
 func (l *Live) parseRealId(options *live.Options) error {
@@ -51,18 +90,14 @@ func (l *Live) parseRealId(options *live.Options) error {
 	if len(paths) < 2 {
 		return live.ErrRoomUrlIncorrect
 	}
-	cookies := options.Cookies.Cookies(l.Url)
-	cookieKVs := make(map[string]string)
-	for _, item := range cookies {
-		cookieKVs[item.Name] = item.Value
-	}
-	resp, err := l.RequestSession.Get(roomInitUrl, live.CommonUserAgent, requests.Query("id", paths[1]), requests.Cookies(cookieKVs))
+	resp, err := l.RequestSession.Get(roomInitUrl, biliWebUserAgent, requests.Query("id", paths[1]), requests.Cookies(l.cookieKVs(options)))
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return live.ErrRoomNotExist
+		// 412 等非 200 响应通常是风控拦截，如实报告状态码，避免误报为「房间不存在」。
+		return fmt.Errorf("response code %d from room init api", resp.StatusCode)
 	}
 	body, err := resp.Bytes()
 	if err != nil || gjson.GetBytes(body, "code").Int() != 0 {
@@ -80,14 +115,10 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 			return nil, err
 		}
 	}
-	cookies := options.Cookies.Cookies(l.Url)
-	cookieKVs := make(map[string]string)
-	for _, item := range cookies {
-		cookieKVs[item.Name] = item.Value
-	}
+	cookieKVs := l.cookieKVs(options)
 	resp, err := l.RequestSession.Get(
 		roomApiUrl,
-		live.CommonUserAgent,
+		biliWebUserAgent,
 		requests.Query("room_id", l.realID),
 		requests.Query("from", "room"),
 		requests.Cookies(cookieKVs),
@@ -97,7 +128,8 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, live.ErrRoomNotExist
+		// 412 等非 200 响应通常是风控拦截，如实报告状态码，避免误报为「房间不存在」。
+		return nil, fmt.Errorf("response code %d from room api", resp.StatusCode)
 	}
 	body, err := resp.Bytes()
 	if err != nil {
@@ -106,32 +138,107 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 	if gjson.GetBytes(body, "code").Int() != 0 {
 		return nil, live.ErrRoomNotExist
 	}
+	// 缺失的字段会被 gjson 读成 0，等同于「未开播」。响应不完整时必须报错让监听器保留上次状态，
+	// 否则正在录制的房间会被误判为下播而中断录制。
+	liveStatus := gjson.GetBytes(body, "data.live_status")
+	if liveStatus.Type != gjson.Number {
+		return nil, fmt.Errorf("invalid live_status %q from room api", liveStatus.Raw)
+	}
 
 	info = &live.Info{
 		Live:      l,
 		RoomName:  gjson.GetBytes(body, "data.title").String(),
-		Status:    gjson.GetBytes(body, "data.live_status").Int() == 1,
+		Status:    liveStatus.Int() == 1,
 		AudioOnly: options.AudioOnly,
 	}
 
-	resp, err = l.RequestSession.Get(userApiUrl, live.CommonUserAgent, requests.Query("roomid", l.realID))
+	hostName, err := l.resolveHostName(cookieKVs, info.Status)
 	if err != nil {
 		return nil, err
+	}
+	info.HostName = hostName
+	return info, nil
+}
+
+// RequestFreshInfo 让下一次 GetInfo 重新请求主播信息接口，供用户手动强制刷新使用；
+// 请求失败时仍沿用缓存的主播名。
+func (l *Live) RequestFreshInfo() {
+	l.hostMu.Lock()
+	l.forceHostNameRefresh = true
+	l.hostMu.Unlock()
+}
+
+// resolveHostName 返回主播名，按需请求主播信息接口。
+//
+// 开播状态和标题已经由房间接口拿到，主播信息接口只用来补充主播名，因此：
+//   - 已有主播名时，只在超过刷新间隔、刚开播或用户手动强制刷新时重新请求，其余轮询直接复用缓存；
+//   - 已有主播名但刷新失败（如偶发 412）时，沿用旧主播名，不丢弃本次的开播状态；
+//   - 从未拿到主播名时仍返回错误：录制文件名模板依赖主播名，宁可这次不更新状态，
+//     也不能用空主播名生成录制路径。
+func (l *Live) resolveHostName(cookieKVs map[string]string, living bool) (string, error) {
+	now := time.Now()
+
+	l.hostMu.Lock()
+	cached := l.hostName
+	justWentLive := living && (!l.liveStatusKnown || !l.lastLiveStatus)
+	l.lastLiveStatus = living
+	l.liveStatusKnown = true
+	needRefresh := cached == "" || justWentLive || l.forceHostNameRefresh ||
+		now.Sub(l.hostNameAttemptAt) >= hostNameRefreshInterval
+	if needRefresh {
+		l.hostNameAttemptAt = now
+		l.forceHostNameRefresh = false
+	}
+	l.hostMu.Unlock()
+
+	if !needRefresh {
+		return cached, nil
+	}
+
+	hostName, err := l.fetchHostName(cookieKVs)
+	if err != nil {
+		if cached == "" {
+			return "", err
+		}
+		l.GetLogger().WithError(err).Warn("获取主播名失败，沿用上次获取的主播名")
+		return cached, nil
+	}
+
+	l.hostMu.Lock()
+	l.hostName = hostName
+	l.hostMu.Unlock()
+	return hostName, nil
+}
+
+// fetchHostName 请求主播信息接口获取主播名。
+func (l *Live) fetchHostName(cookieKVs map[string]string) (string, error) {
+	resp, err := l.RequestSession.Get(
+		userApiUrl,
+		biliWebUserAgent,
+		requests.Query("roomid", l.realID),
+		requests.Cookies(cookieKVs),
+	)
+	if err != nil {
+		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("response code %d from user api", resp.StatusCode)
+		return "", fmt.Errorf("response code %d from user api", resp.StatusCode)
 	}
-	body, err = resp.Bytes()
+	body, err := resp.Bytes()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	if gjson.GetBytes(body, "code").Int() != 0 {
-		return nil, fmt.Errorf("error code %d from user api", gjson.GetBytes(body, "code").Int())
+	if code := gjson.GetBytes(body, "code").Int(); code != 0 {
+		return "", fmt.Errorf("error code %d from user api", code)
 	}
-
-	info.HostName = gjson.GetBytes(body, "data.info.uname").String()
-	return info, nil
+	hostName := gjson.GetBytes(body, "data.info.uname").String()
+	if hostName == "" {
+		// 接口成功但没有主播名同样视为失败，交给调用方沿用缓存或报错，
+		// 不能让空主播名进入录制路径。
+		return "", errors.New("empty uname from user api")
+	}
+	return hostName, nil
 }
 
 func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
@@ -141,11 +248,7 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 			return nil, err
 		}
 	}
-	cookies := options.Cookies.Cookies(l.Url)
-	cookieKVs := make(map[string]string)
-	for _, item := range cookies {
-		cookieKVs[item.Name] = item.Value
-	}
+	cookieKVs := l.cookieKVs(options)
 
 	config := configs.GetCurrentConfig()
 	if config == nil {
@@ -162,7 +265,7 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 	}
 	apiUrl := liveApiUrlv2
 	query := fmt.Sprintf("?room_id=%s&protocol=0,1&format=0,1,2&codec=0,1&qn=%d&platform=web&ptype=8&dolby=5&panorama=1", l.realID, qn)
-	agent := live.CommonUserAgent
+	agent := biliWebUserAgent
 
 	// for audio only use android api
 	if options.AudioOnly {
@@ -195,7 +298,7 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, live.ErrRoomNotExist
+		return nil, fmt.Errorf("response code %d from play info api", resp.StatusCode)
 	}
 	body, err := resp.Bytes()
 	if err != nil {

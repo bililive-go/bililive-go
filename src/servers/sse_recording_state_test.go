@@ -121,4 +121,47 @@ func TestParseLiveAction_ForceRefreshErrorStatusAndMessage(t *testing.T) {
 		require.Equal(t, http.StatusInternalServerError, resp.ErrNo)
 		require.Equal(t, "force refresh failed: upstream timeout", resp.ErrMsg)
 	})
+
+	t.Run("获取信息前先要求平台绕过低频信息缓存", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockLive := livemock.NewMockLive(ctrl)
+		stub := &freshInfoRecordingLive{MockLive: mockLive}
+		mockLive.EXPECT().GetLiveId().Return(types.LiveID("douyin-555668")).AnyTimes()
+		mockLive.EXPECT().GetRawUrl().Return(roomURL).AnyTimes()
+		mockLive.EXPECT().GetInfo().DoAndReturn(func() (*live.Info, error) {
+			stub.calls = append(stub.calls, "GetInfo")
+			return &live.Info{HostName: "改名后的主播", RoomName: "标题", Status: true}, nil
+		})
+
+		inst := &instance.Instance{}
+		inst.Lives.Set(stub.GetLiveId(), stub)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/lives/"+string(stub.GetLiveId())+"/forceRefresh", nil)
+		req = mux.SetURLVars(req, map[string]string{
+			"id":     string(stub.GetLiveId()),
+			"action": "forceRefresh",
+		})
+		req = req.WithContext(context.WithValue(req.Context(), instance.Key, inst))
+		rec := httptest.NewRecorder()
+
+		parseLiveAction(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, []string{"RequestFreshInfo", "GetInfo"}, stub.calls)
+		var body map[string]interface{}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		require.Equal(t, "改名后的主播", body["host_name"])
+	})
 }
+
+// freshInfoRecordingLive 在 MockLive 基础上实现 live.FreshInfoRequester，记录调用顺序。
+type freshInfoRecordingLive struct {
+	*livemock.MockLive
+	calls []string
+}
+
+func (l *freshInfoRecordingLive) RequestFreshInfo() {
+	l.calls = append(l.calls, "RequestFreshInfo")
+}
+
+var _ live.FreshInfoRequester = (*freshInfoRecordingLive)(nil)

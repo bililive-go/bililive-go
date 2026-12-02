@@ -444,6 +444,36 @@ type CacheEvictor interface {
 	EvictCache()
 }
 
+// FreshInfoRequester 表示会在多次 GetInfo 之间缓存低频变化信息（如主播名）的平台实现
+// （或转发给平台实现的包装对象）。RequestFreshInfo 让下一次 GetInfo 绕过这类缓存重新请求平台；
+// 定时轮询不调用它，仍按平台实现自己的刷新策略节省请求。
+// 用户手动强制刷新应调用 ForceRefreshInfo，而不是直接调用本接口。
+type FreshInfoRequester interface {
+	RequestFreshInfo()
+}
+
+// RequestFreshInfo 通知 l 下一次 GetInfo 需要获取最新信息。
+// 未实现 FreshInfoRequester 的对象不受影响。
+func RequestFreshInfo(l Live) {
+	if requester, ok := l.(FreshInfoRequester); ok {
+		requester.RequestFreshInfo()
+	}
+}
+
+// ForceRefreshInfo 绕过平台实现的低频信息缓存并立即获取一次直播间信息，供用户手动强制刷新使用。
+// WrappedLive 会在请求锁内完成这两步，避免并发的定时轮询抢先消费绕过标志；
+// 其他实现退化为依次调用 RequestFreshInfo 与 GetInfo。
+func ForceRefreshInfo(l Live) (*Info, error) {
+	if l == nil {
+		return nil, errors.New("force refresh: live is nil")
+	}
+	if w, ok := l.(*WrappedLive); ok {
+		return w.ForceRefreshInfo()
+	}
+	RequestFreshInfo(l)
+	return l.GetInfo()
+}
+
 // EvictLiveCache 清理指定 Live 的共享缓存条目；若实现了 CacheEvictor，则同时永久禁止其后续写回缓存。
 func EvictLiveCache(cache simplecache.Cache[Live, *Info], l Live) {
 	if l == nil {
@@ -623,7 +653,21 @@ func (w *WrappedLive) GetInfo() (*Info, error) {
 	// 失败请求可能覆盖较新的成功结果；整个请求链串行后，缓存提交顺序与请求顺序一致。
 	w.requestMu.Lock()
 	defer w.requestMu.Unlock()
+	return w.getInfoLocked()
+}
 
+// ForceRefreshInfo 供用户手动强制刷新使用：在同一个请求锁内先让平台实现绕过低频信息缓存，
+// 再完成本次请求。若分成 RequestFreshInfo、GetInfo 两步在锁外调用，正在进行的定时轮询
+// 可能抢先消费绕过标志（而且它用的可能是刷新前的旧 Cookie），本次手动刷新就会返回旧数据。
+func (w *WrappedLive) ForceRefreshInfo() (*Info, error) {
+	w.requestMu.Lock()
+	defer w.requestMu.Unlock()
+	RequestFreshInfo(w.Live)
+	return w.getInfoLocked()
+}
+
+// getInfoLocked 执行一次完整的信息请求，调用方必须持有 w.requestMu。
+func (w *WrappedLive) getInfoLocked() (*Info, error) {
 	// 依赖的外部工具还没就绪时不发请求（调度器之外还有 listener.refresh 等直接调用方）。
 	// 正常情况下调度器会先拦住，这里主要覆盖直接调用以及「刚检查完就绪、随即工具挂掉」的竞态，
 	// 因此同样要通知等待者，避免它们一直挂着。
