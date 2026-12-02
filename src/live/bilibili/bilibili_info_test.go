@@ -23,6 +23,8 @@ type fakeBiliAPI struct {
 	roomStatus int
 	liveStatus int
 	title      string
+	// roomBody 非空时直接作为房间接口的响应体，用于模拟不完整的响应。
+	roomBody string
 
 	userStatus int
 	uname      string
@@ -45,6 +47,9 @@ func (f *fakeBiliAPI) roundTrip(req *http.Request) (*http.Response, error) {
 		f.roomRequests = append(f.roomRequests, req)
 		status = f.roomStatus
 		body = fmt.Sprintf(`{"code":0,"data":{"title":%q,"live_status":%d}}`, f.title, f.liveStatus)
+		if f.roomBody != "" {
+			body = f.roomBody
+		}
 	case userApiUrl:
 		f.userRequests = append(f.userRequests, req)
 		status = f.userStatus
@@ -390,5 +395,36 @@ func TestGetInfo_RoomAPIRiskControlReportsStatusCode(t *testing.T) {
 	}
 	if _, user := api.counts(); user != 0 {
 		t.Fatalf("房间接口失败时不应继续请求主播信息接口，实际请求 %d 次", user)
+	}
+}
+
+func TestGetInfo_MissingLiveStatusIsNotTreatedAsOffline(t *testing.T) {
+	api := newHealthyFakeAPI()
+	api.liveStatus = 1
+	l := newInfoTestLive(t, api)
+
+	info, err := l.GetInfo()
+	if err != nil || !info.Status {
+		t.Fatalf("首次 GetInfo 应返回直播中: info=%+v err=%v", info, err)
+	}
+
+	// 房间接口返回不完整的响应，同时主播信息接口在 412：不能因为有主播名缓存就返回「未开播」，
+	// 否则监听器会误发下播事件并中断录制。
+	for _, body := range []string{
+		`{"code":0,"data":{}}`,
+		`{"code":0,"data":{"title":"标题","live_status":null}}`,
+		`{"code":0,"data":{"title":"标题","live_status":"1"}}`,
+	} {
+		api.set(func(f *fakeBiliAPI) {
+			f.roomBody = body
+			f.userStatus = http.StatusPreconditionFailed
+		})
+		info, err := l.GetInfo()
+		if err == nil {
+			t.Fatalf("房间接口缺少有效 live_status 时应返回错误，响应 %s 却得到 status=%v", body, info.Status)
+		}
+		if !strings.Contains(err.Error(), "live_status") {
+			t.Fatalf("错误信息应指出 live_status 无效，实际为 %v", err)
+		}
 	}
 }

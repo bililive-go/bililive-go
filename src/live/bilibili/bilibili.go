@@ -138,11 +138,17 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 	if gjson.GetBytes(body, "code").Int() != 0 {
 		return nil, live.ErrRoomNotExist
 	}
+	// 缺失的字段会被 gjson 读成 0，等同于「未开播」。响应不完整时必须报错让监听器保留上次状态，
+	// 否则正在录制的房间会被误判为下播而中断录制。
+	liveStatus := gjson.GetBytes(body, "data.live_status")
+	if liveStatus.Type != gjson.Number {
+		return nil, fmt.Errorf("invalid live_status %q from room api", liveStatus.Raw)
+	}
 
 	info = &live.Info{
 		Live:      l,
 		RoomName:  gjson.GetBytes(body, "data.title").String(),
-		Status:    gjson.GetBytes(body, "data.live_status").Int() == 1,
+		Status:    liveStatus.Int() == 1,
 		AudioOnly: options.AudioOnly,
 	}
 
