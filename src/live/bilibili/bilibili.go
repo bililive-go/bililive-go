@@ -1,6 +1,7 @@
 package bilibili
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -184,10 +185,6 @@ func (l *Live) resolveHostName(cookieKVs map[string]string, living bool) (string
 		l.GetLogger().WithError(err).Warn("获取主播名失败，沿用上次获取的主播名")
 		return cached, nil
 	}
-	if hostName == "" {
-		// 接口成功但没有返回主播名时不覆盖已有缓存。
-		return cached, nil
-	}
 
 	l.hostMu.Lock()
 	l.hostName = hostName
@@ -217,7 +214,13 @@ func (l *Live) fetchHostName(cookieKVs map[string]string) (string, error) {
 	if code := gjson.GetBytes(body, "code").Int(); code != 0 {
 		return "", fmt.Errorf("error code %d from user api", code)
 	}
-	return gjson.GetBytes(body, "data.info.uname").String(), nil
+	hostName := gjson.GetBytes(body, "data.info.uname").String()
+	if hostName == "" {
+		// 接口成功但没有主播名同样视为失败，交给调用方沿用缓存或报错，
+		// 不能让空主播名进入录制路径。
+		return "", errors.New("empty uname from user api")
+	}
+	return hostName, nil
 }
 
 func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {

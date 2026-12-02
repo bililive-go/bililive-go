@@ -259,6 +259,41 @@ func TestGetInfo_UserAPIFailureWithoutCachedHostNameReturnsError(t *testing.T) {
 	}
 }
 
+func TestGetInfo_EmptyUnameIsTreatedAsFailure(t *testing.T) {
+	api := newHealthyFakeAPI()
+	api.uname = ""
+	api.liveStatus = 1
+	l := newInfoTestLive(t, api)
+
+	// 接口返回成功但缺少主播名时，没有缓存就必须报错，不能让正在直播的房间带着空主播名去录制。
+	if _, err := l.GetInfo(); err == nil || !strings.Contains(err.Error(), "empty uname") {
+		t.Fatalf("首次获取到空主播名时应返回错误，实际为 %v", err)
+	}
+
+	api.set(func(f *fakeBiliAPI) { f.uname = "测试主播" })
+	info, err := l.GetInfo()
+	if err != nil {
+		t.Fatalf("拿到主播名后 GetInfo 返回错误: %v", err)
+	}
+	if info.HostName != "测试主播" {
+		t.Fatalf("主播名不正确: %q", info.HostName)
+	}
+
+	// 已有缓存后接口再返回空主播名，沿用缓存而不是覆盖为空。
+	api.set(func(f *fakeBiliAPI) { f.uname = "" })
+	expireHostNameRefresh(l)
+	info, err = l.GetInfo()
+	if err != nil {
+		t.Fatalf("已有缓存时空主播名不应导致 GetInfo 失败: %v", err)
+	}
+	if info.HostName != "测试主播" || !info.Status {
+		t.Fatalf("应沿用缓存的主播名并保留开播状态: host=%q status=%v", info.HostName, info.Status)
+	}
+	if _, user := api.counts(); user != 3 {
+		t.Fatalf("主播信息接口请求次数不符，实际 %d 次", user)
+	}
+}
+
 func TestGetInfo_RefreshesHostNameWhenGoingLive(t *testing.T) {
 	api := newHealthyFakeAPI()
 	l := newInfoTestLive(t, api)
