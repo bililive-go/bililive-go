@@ -331,6 +331,48 @@ func TestGetInfo_RefreshesHostNameWhenGoingLive(t *testing.T) {
 	}
 }
 
+func TestGetInfo_RequestFreshInfoBypassesHostNameCacheOnce(t *testing.T) {
+	api := newHealthyFakeAPI()
+	l := newInfoTestLive(t, api)
+
+	if _, err := l.GetInfo(); err != nil {
+		t.Fatalf("首次 GetInfo 返回错误: %v", err)
+	}
+
+	// 主播刚改名、开播状态未变、刷新间隔未到：手动强制刷新也要拿到新主播名。
+	api.set(func(f *fakeBiliAPI) { f.uname = "改名后的主播" })
+	live.RequestFreshInfo(l)
+	info, err := l.GetInfo()
+	if err != nil {
+		t.Fatalf("强制刷新时 GetInfo 返回错误: %v", err)
+	}
+	if info.HostName != "改名后的主播" {
+		t.Fatalf("强制刷新应绕过主播名缓存，实际为 %q", info.HostName)
+	}
+
+	// 强制刷新只生效一次，之后的定时轮询恢复复用缓存。
+	if _, err := l.GetInfo(); err != nil {
+		t.Fatalf("强制刷新后的轮询返回错误: %v", err)
+	}
+	if _, user := api.counts(); user != 2 {
+		t.Fatalf("强制刷新只应额外请求一次主播信息接口，实际请求 %d 次", user)
+	}
+
+	// 强制刷新时主播接口失败，仍沿用缓存，不影响本次结果。
+	api.set(func(f *fakeBiliAPI) { f.userStatus = http.StatusPreconditionFailed })
+	live.RequestFreshInfo(l)
+	info, err = l.GetInfo()
+	if err != nil {
+		t.Fatalf("强制刷新时主播接口 412 不应导致失败: %v", err)
+	}
+	if info.HostName != "改名后的主播" {
+		t.Fatalf("强制刷新失败时应沿用缓存的主播名，实际为 %q", info.HostName)
+	}
+	if _, user := api.counts(); user != 3 {
+		t.Fatalf("强制刷新应尝试请求主播信息接口，实际请求 %d 次", user)
+	}
+}
+
 func TestGetInfo_RoomAPIRiskControlReportsStatusCode(t *testing.T) {
 	api := newHealthyFakeAPI()
 	api.roomStatus = http.StatusPreconditionFailed

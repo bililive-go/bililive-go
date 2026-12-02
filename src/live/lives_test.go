@@ -400,3 +400,24 @@ func TestResolveBuilderPrefersExactHostOverFallback(t *testing.T) {
 		t.Fatalf("不匹配的 URL 应返回 false，实际 got=%v ok=%v", got, ok)
 	}
 }
+
+// freshInfoLive 记录是否收到强制刷新请求。
+type freshInfoLive struct {
+	Live
+	requested atomic.Int32
+}
+
+func (l *freshInfoLive) GetRawUrl() string { return "" }
+func (l *freshInfoLive) RequestFreshInfo() { l.requested.Add(1) }
+
+// 处理器拿到的是 WrappedLive，强制刷新请求必须穿过包装层到达平台实现。
+func TestWrappedLiveForwardsRequestFreshInfo(t *testing.T) {
+	underlying := &freshInfoLive{}
+	RequestFreshInfo(NewWrappedLive(context.Background(), underlying, nil))
+	if got := underlying.requested.Load(); got != 1 {
+		t.Fatalf("WrappedLive 应把强制刷新请求转发给底层平台实现，实际转发 %d 次", got)
+	}
+
+	// 底层未实现该接口时静默忽略。
+	RequestFreshInfo(NewWrappedLive(context.Background(), &errorInfoLive{}, nil))
+}

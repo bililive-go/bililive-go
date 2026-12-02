@@ -163,6 +163,12 @@ func (l *InitializingLive) GetOptions() *live.Options {
 	return l.OriginalLive.GetOptions()
 }
 
+// RequestFreshInfo 把强制刷新请求转发给原始平台实现：GetInfo 实际由原始 Live 发起，
+// 主播名等缓存也在原始 Live 上。
+func (l *InitializingLive) RequestFreshInfo() {
+	live.RequestFreshInfo(l.OriginalLive)
+}
+
 // GetRoomID 委托给原始 Live：房间号由平台实现自己解析，包装对象没有。
 // 少了这层转发，WrappedLive 的类型断言只能走到本对象就返回空，斗鱼别名 URL
 // （如 /lotterytimer）的弹幕录制会退回拿 URL 路径当房间号，弹幕登录直接失败。

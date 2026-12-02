@@ -69,6 +69,8 @@ type Live struct {
 	// 确保录制文件名使用最新的主播名。
 	lastLiveStatus  bool
 	liveStatusKnown bool
+	// forceHostNameRefresh 由用户手动强制刷新设置，下一次 GetInfo 必须重新请求主播名。
+	forceHostNameRefresh bool
 }
 
 // cookieKVs 把配置中当前直播间域名下的 Cookie 转成键值对，供 requests 使用。
@@ -152,10 +154,18 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 	return info, nil
 }
 
+// RequestFreshInfo 让下一次 GetInfo 重新请求主播信息接口，供用户手动强制刷新使用；
+// 请求失败时仍沿用缓存的主播名。
+func (l *Live) RequestFreshInfo() {
+	l.hostMu.Lock()
+	l.forceHostNameRefresh = true
+	l.hostMu.Unlock()
+}
+
 // resolveHostName 返回主播名，按需请求主播信息接口。
 //
 // 开播状态和标题已经由房间接口拿到，主播信息接口只用来补充主播名，因此：
-//   - 已有主播名时，只在超过刷新间隔或刚开播时重新请求，其余轮询直接复用缓存；
+//   - 已有主播名时，只在超过刷新间隔、刚开播或用户手动强制刷新时重新请求，其余轮询直接复用缓存；
 //   - 已有主播名但刷新失败（如偶发 412）时，沿用旧主播名，不丢弃本次的开播状态；
 //   - 从未拿到主播名时仍返回错误：录制文件名模板依赖主播名，宁可这次不更新状态，
 //     也不能用空主播名生成录制路径。
@@ -167,9 +177,11 @@ func (l *Live) resolveHostName(cookieKVs map[string]string, living bool) (string
 	justWentLive := living && (!l.liveStatusKnown || !l.lastLiveStatus)
 	l.lastLiveStatus = living
 	l.liveStatusKnown = true
-	needRefresh := cached == "" || justWentLive || now.Sub(l.hostNameAttemptAt) >= hostNameRefreshInterval
+	needRefresh := cached == "" || justWentLive || l.forceHostNameRefresh ||
+		now.Sub(l.hostNameAttemptAt) >= hostNameRefreshInterval
 	if needRefresh {
 		l.hostNameAttemptAt = now
+		l.forceHostNameRefresh = false
 	}
 	l.hostMu.Unlock()
 

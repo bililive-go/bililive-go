@@ -537,6 +537,12 @@ func parseLiveAction(writer http.ResponseWriter, r *http.Request) {
 		platformRateLimiter := ratelimit.GetGlobalRateLimiter()
 		platformRateLimiter.ForceAccess(platformKey)
 
+		// 让平台实现绕过主播名等低频信息的缓存（见 live.FreshInfoRequester），
+		// 确保手动刷新拿到的是最新数据。这里的局部变量 live 遮蔽了包名，因此直接做接口断言。
+		if requester, ok := live.(interface{ RequestFreshInfo() }); ok {
+			requester.RequestFreshInfo()
+		}
+
 		// 手动调用 GetInfo 获取最新信息
 		info, err := live.GetInfo()
 		if err != nil {

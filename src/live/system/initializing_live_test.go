@@ -113,3 +113,27 @@ func TestInitializingLivePropagatesOriginalUpdateError(t *testing.T) {
 	l := &InitializingLive{BaseLive: internal.NewBaseLive(u), OriginalLive: original}
 	assert.ErrorIs(t, l.UpdateLiveOptionsbyConfig(context.Background(), room), context.DeadlineExceeded)
 }
+
+// freshInfoOriginalLive 记录是否收到强制刷新请求。
+type freshInfoOriginalLive struct {
+	*livemock.MockLive
+	requested atomic.Int32
+}
+
+func (l *freshInfoOriginalLive) RequestFreshInfo() { l.requested.Add(1) }
+
+// 初始化期间 GetInfo 由原始 Live 发起，主播名等缓存也在原始 Live 上，强制刷新必须转发过去。
+func TestInitializingLiveForwardsRequestFreshInfo(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	u, err := url.Parse("https://live.bilibili.com/123")
+	assert.NoError(t, err)
+	original := &freshInfoOriginalLive{MockLive: livemock.NewMockLive(ctrl)}
+
+	l := &InitializingLive{BaseLive: internal.NewBaseLive(u), OriginalLive: original}
+	live.RequestFreshInfo(l)
+	assert.Equal(t, int32(1), original.requested.Load())
+
+	// 原始 Live 未实现该接口时静默忽略。
+	plain := &InitializingLive{BaseLive: internal.NewBaseLive(u), OriginalLive: livemock.NewMockLive(ctrl)}
+	assert.NotPanics(t, func() { live.RequestFreshInfo(plain) })
+}

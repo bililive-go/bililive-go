@@ -444,6 +444,26 @@ type CacheEvictor interface {
 	EvictCache()
 }
 
+// FreshInfoRequester 表示会在多次 GetInfo 之间缓存低频变化信息（如主播名）的对象。
+// 用户手动强制刷新时调用 RequestFreshInfo，让紧接着的 GetInfo 绕过这类缓存重新请求平台；
+// 定时轮询不调用它，仍按平台实现自己的刷新策略节省请求。
+type FreshInfoRequester interface {
+	RequestFreshInfo()
+}
+
+// RequestFreshInfo 通知 l（及其包装的底层平台实现）下一次 GetInfo 需要获取最新信息。
+// 未实现 FreshInfoRequester 的对象不受影响。
+func RequestFreshInfo(l Live) {
+	if requester, ok := l.(FreshInfoRequester); ok {
+		requester.RequestFreshInfo()
+	}
+}
+
+// RequestFreshInfo 把强制刷新请求转发给底层平台实现。
+func (w *WrappedLive) RequestFreshInfo() {
+	RequestFreshInfo(w.Live)
+}
+
 // EvictLiveCache 清理指定 Live 的共享缓存条目；若实现了 CacheEvictor，则同时永久禁止其后续写回缓存。
 func EvictLiveCache(cache simplecache.Cache[Live, *Info], l Live) {
 	if l == nil {
