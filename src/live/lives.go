@@ -464,6 +464,9 @@ func RequestFreshInfo(l Live) {
 // WrappedLive 会在请求锁内完成这两步，避免并发的定时轮询抢先消费绕过标志；
 // 其他实现退化为依次调用 RequestFreshInfo 与 GetInfo。
 func ForceRefreshInfo(l Live) (*Info, error) {
+	if l == nil {
+		return nil, errors.New("force refresh: live is nil")
+	}
 	if w, ok := l.(*WrappedLive); ok {
 		return w.ForceRefreshInfo()
 	}

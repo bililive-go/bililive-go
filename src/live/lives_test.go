@@ -495,3 +495,11 @@ func TestForceRefreshInfoWithoutFreshInfoRequester(t *testing.T) {
 		t.Fatalf("应透传底层 GetInfo 的错误，实际为 %v", err)
 	}
 }
+
+// 与 EvictLiveCache 一致，传入 nil 时返回错误而不是 panic。
+func TestForceRefreshInfoNilLive(t *testing.T) {
+	info, err := ForceRefreshInfo(nil)
+	if err == nil || info != nil {
+		t.Fatalf("传入 nil 时应返回错误，实际 info=%v err=%v", info, err)
+	}
+}
