@@ -40,7 +40,7 @@ biliLive-tools 的 `/bgo/live-info` 调用全局 `APILoadBalancer`。旧实现�
 
 ## 发布与验证范围
 
-依赖源码合并后，需要构建并发布新的 biliLive-tools 工具包，再更新工具分发配置。尚未发布的资产不能直接填入 `remote-tools-config.json`；当前配套修改不包含未经验证的新版本下载地址。
+依赖源码合并后，已构建并发布 [`biliLive-tools 4.1.0-bgo.2`](https://github.com/kira1928/biliLive-tools/releases/tag/4.1.0-bgo.2)（6 个平台资产均已完成校验），并同步更新 `remote-tools-config.json` 与 `btools_runtime.go`（默认自动升级至 `4.1.0-bgo.2`，同时保留 `4.1.0-bgo.1` 与 `3.1.2-bgo.*` 兼容回退）。
 
 回归测试使用可控的并发请求、虚拟时间及本地 HTTP 服务，不依赖真实抖音房间。覆盖迟到失败、迟到成功、探测并发、重置隔离、取消、正常下播、端点去重和错误脱敏。
 
