@@ -50,6 +50,46 @@ func TestConfig_Verify(t *testing.T) {
 	assert.Error(t, cfg.Verify())
 }
 
+func TestConfigVerifyOpenListURL(t *testing.T) {
+	cfg := NewConfig()
+	cfg.OutPutPath = os.TempDir()
+	cfg.OnRecordFinished.CloudUpload.Enable = true
+	cfg.OnRecordFinished.CloudUpload.StorageName = "storage"
+
+	cfg.OpenList.URL = "https://openlist.example.com/"
+	assert.NoError(t, cfg.Verify())
+	assert.Equal(t, "https://openlist.example.com", cfg.OpenList.URL)
+
+	cfg.OpenList.URL = "ftp://openlist.example.com"
+	assert.Error(t, cfg.Verify())
+
+	cfg.OpenList.URL = "https://openlist.example.com?token=secret"
+	assert.Error(t, cfg.Verify())
+
+	cfg.OpenList.URL = "https://admin:secret@openlist.example.com"
+	assert.Error(t, cfg.Verify())
+
+	loadedConfig, err := NewConfigWithBytes([]byte("openlist:\n  url: https://openlist.example.com/\n"))
+	assert.NoError(t, err)
+	assert.Equal(t, "https://openlist.example.com", loadedConfig.OpenList.URL)
+
+	_, err = NewConfigWithBytes([]byte("openlist:\n  url: https://admin:secret@openlist.example.com\n"))
+	assert.Error(t, err)
+}
+
+func TestConfigVerifyOpenListURLWhenCloudUploadDisabled(t *testing.T) {
+	cfg := NewConfig()
+	cfg.OutPutPath = t.TempDir()
+	cfg.OnRecordFinished.CloudUpload.Enable = false
+
+	cfg.OpenList.URL = "openlist.example.com"
+	assert.ErrorContains(t, cfg.Verify(), "OpenList URL")
+
+	cfg.OpenList.URL = "https://openlist.example.com/"
+	assert.NoError(t, cfg.Verify())
+	assert.Equal(t, "https://openlist.example.com", cfg.OpenList.URL)
+}
+
 func TestResolveConfigForRoom(t *testing.T) {
 	cfg := &Config{
 		Interval:   60,

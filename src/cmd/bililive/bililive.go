@@ -339,144 +339,89 @@ func main() {
 	ed := inst.EventDispatcher.(events.Dispatcher)
 
 	// 如果启用了云上传功能，初始化 OpenList 管理器
-	var openlistManager *openlist.Manager
 	// 串行化 OpenList 生命周期操作，防止快速 enable/disable 导致服务泄漏
 	var openlistLifecycleMu sync.Mutex
 	if config.OnRecordFinished.CloudUpload.Enable {
-		// 获取 OpenList 数据目录
-		openlistDataPath := config.OpenList.DataPath
-		if openlistDataPath == "" {
-			openlistDataPath = filepath.Join(config.AppDataPath, "openlist")
-		}
-		openlistPort := config.OpenList.Port
-		if openlistPort == 0 {
-			openlistPort = 5244
-		}
-
-		// 创建 OpenList 管理器
-		openlistManager = openlist.NewManager(openlistDataPath, openlistPort)
-
-		// 在后台启动 OpenList
-		bilisentryPkg.Go(func() {
-			if err := openlistManager.Start(rootCtx); err != nil {
-				logger.WithError(err).Error("启动 OpenList 失败，云上传功能将不可用")
-				// 启动失败时清除全局指针（CAS：仅当仍为当前实例时才清除，避免误清新 Manager）
-				openlist.ClearGlobalManagerIf(openlistManager)
-				openlistManager = nil
-			}
-		})
-
-		// 设置全局 OpenList 管理器供 API 和 Pipeline 使用
-		servers.SetOpenListManager(openlistManager)
-
 		logger.Info("云上传功能已启用")
 	}
 
-	// 注册配置更新回调：当用户通过 Web UI 首次启用云上传时，自动创建并启动 OpenList Manager
-	configs.RegisterAfterUpdate(func(oldCfg, newCfg *configs.Config) {
+	openListConfigUpdates := make(chan struct{}, 1)
+	configs.RegisterAfterUpdate(func(_, newCfg *configs.Config) {
 		if newCfg == nil {
 			return
 		}
-		wasEnabled := oldCfg != nil && oldCfg.OnRecordFinished.CloudUpload.Enable
-		isEnabled := newCfg.OnRecordFinished.CloudUpload.Enable
-
-		// 关闭云上传：停止 OpenList 进程
-		if wasEnabled && !isEnabled {
-			openlistLifecycleMu.Lock()
-			defer openlistLifecycleMu.Unlock()
-			if mgr := openlist.GetGlobalManager(); mgr != nil {
-				logger.Info("检测到云上传已关闭，正在停止 OpenList...")
-				mgr.Stop()
-				servers.SetOpenListManager(nil)
-				openlistManager = nil
-			}
-			return
+		select {
+		case openListConfigUpdates <- struct{}{}:
+		default:
 		}
+	})
+	if config.OnRecordFinished.CloudUpload.Enable {
+		openListConfigUpdates <- struct{}{}
+	}
 
-		// 开启云上传：启动 OpenList 进程
-		if wasEnabled || !isEnabled {
-			// 云上传保持启用：检查是否需要重建 Manager（端口或数据目录变更）
-			if wasEnabled && isEnabled {
-				if mgr := openlist.GetGlobalManager(); mgr != nil {
-					// 解析新的配置值
-					newPort := newCfg.OpenList.Port
-					if newPort == 0 {
-						newPort = 5244
-					}
-					newDataPath := newCfg.OpenList.DataPath
-					if newDataPath == "" {
-						newDataPath = filepath.Join(newCfg.AppDataPath, "openlist")
-					}
-					// 与 Manager 当前值比较
-					if mgr.GetPort() != newPort || mgr.GetDataPath() != newDataPath {
-						logger.Infof("检测到 OpenList 配置变更（端口: %d→%d, 数据目录: %s→%s），正在重建 Manager...",
-							mgr.GetPort(), newPort, mgr.GetDataPath(), newDataPath)
-						openlistLifecycleMu.Lock()
-						mgr.Stop()
-						servers.SetOpenListManager(nil)
-						// 创建新 Manager 并启动
-						newMgr := openlist.NewManager(newDataPath, newPort)
-						servers.SetOpenListManager(newMgr)
-						openlistManager = newMgr
-						openlistLifecycleMu.Unlock()
-						bilisentryPkg.Go(func() {
-							if err := newMgr.Start(rootCtx); err != nil {
-								logger.WithError(err).Error("重建 OpenList 失败")
-								openlistLifecycleMu.Lock()
-								// CAS：仅当全局仍为 newMgr 时才清除
-								openlist.ClearGlobalManagerIf(newMgr)
-								openlistManager = nil
-								openlistLifecycleMu.Unlock()
-							}
-						})
-					}
-				}
-			}
-			return
-		}
-
-		openlistLifecycleMu.Lock()
-		// 已有 Manager 则跳过
-		if openlist.GetGlobalManager() != nil {
-			openlistLifecycleMu.Unlock()
-			return
-		}
-
-		logger.Info("检测到云上传已启用，正在初始化 OpenList...")
-
-		openlistDataPath := newCfg.OpenList.DataPath
-		if openlistDataPath == "" {
-			openlistDataPath = filepath.Join(newCfg.AppDataPath, "openlist")
-		}
-		openlistPort := newCfg.OpenList.Port
-		if openlistPort == 0 {
-			openlistPort = 5244
-		}
-
-		mgr := openlist.NewManager(openlistDataPath, openlistPort)
-		// 先设置全局 Manager，让 API 端能立即获取到状态
-		servers.SetOpenListManager(mgr)
-		openlistLifecycleMu.Unlock()
-
-		// 在后台启动 OpenList 进程（需要 rootCtx 生命周期）
-		bilisentryPkg.Go(func() {
-			if err := mgr.Start(rootCtx); err != nil {
-				logger.WithError(err).Error("动态启动 OpenList 失败，云上传功能将不可用")
-				// CAS：仅当全局仍为当前实例时才清除，避免误清新 Manager
-				openlistLifecycleMu.Lock()
-				openlist.ClearGlobalManagerIf(mgr)
-				openlistLifecycleMu.Unlock()
+	// 由单一协调循环串行执行 OpenList 的 Start/Stop，并始终根据最新配置收敛。
+	// 配置回调只发通知，因此 Start 内的凭据写回不会与生命周期锁形成死锁。
+	bilisentryPkg.Go(func() {
+		for {
+			select {
+			case <-rootCtx.Done():
 				return
+			case <-openListConfigUpdates:
 			}
-			// Start 完成后复核配置：如果在 waitForReady 期间配置已关闭，立即清理
-			openlistLifecycleMu.Lock()
-			defer openlistLifecycleMu.Unlock()
-			if cfg := configs.GetCurrentConfig(); cfg == nil || !cfg.OnRecordFinished.CloudUpload.Enable {
-				logger.Info("OpenList 启动完成但云上传已关闭，立即停止")
-				mgr.Stop()
-				openlist.ClearGlobalManagerIf(mgr)
+
+			for {
+				openlistLifecycleMu.Lock()
+				currentCfg := configs.GetCurrentConfig()
+				mgr := openlist.GetGlobalManager()
+				if currentCfg == nil || !currentCfg.OnRecordFinished.CloudUpload.Enable || rootCtx.Err() != nil {
+					if mgr != nil {
+						logger.Info("检测到云上传已关闭，正在停止 OpenList...")
+						openlist.ClearGlobalManagerIf(mgr)
+						mgr.Stop()
+					}
+					openlistLifecycleMu.Unlock()
+					break
+				}
+
+				if mgr.MatchesConfig(currentCfg) {
+					openlistLifecycleMu.Unlock()
+					break
+				}
+
+				if mgr != nil {
+					logger.Info("检测到 OpenList 连接配置变更，正在重建 Manager...")
+					openlist.ClearGlobalManagerIf(mgr)
+					mgr.Stop()
+				} else {
+					logger.Info("检测到云上传已启用，正在初始化 OpenList...")
+				}
+
+				mgr = openlist.NewManagerFromConfig(currentCfg)
+				servers.SetOpenListManager(mgr)
+				if err := mgr.Start(rootCtx); err != nil {
+					logger.WithError(err).Error("启动 OpenList 失败，云上传功能将不可用")
+					openlist.ClearGlobalManagerIf(mgr)
+					mgr.Stop()
+					openlistLifecycleMu.Unlock()
+					break
+				}
+
+				currentCfg = configs.GetCurrentConfig()
+				if rootCtx.Err() != nil || openlist.GetGlobalManager() != mgr || !mgr.MatchesConfig(currentCfg) {
+					logger.Info("OpenList 启动完成时配置已变更，正在清理并按最新配置重试")
+					openlist.ClearGlobalManagerIf(mgr)
+					mgr.Stop()
+					openlistLifecycleMu.Unlock()
+					if rootCtx.Err() != nil {
+						return
+					}
+					continue
+				}
+
+				openlistLifecycleMu.Unlock()
+				break
 			}
-		})
+		}
 	})
 
 	// 初始化 Pipeline 管道管理器
@@ -720,9 +665,12 @@ func main() {
 				inst.IOStatsModule.Close(ctx)
 			}
 			// 关闭 OpenList 管理器
-			if openlistManager != nil {
-				openlistManager.Stop()
+			openlistLifecycleMu.Lock()
+			if mgr := openlist.GetGlobalManager(); mgr != nil {
+				mgr.Stop()
+				openlist.ClearGlobalManagerIf(mgr)
 			}
+			openlistLifecycleMu.Unlock()
 			// 停止自动更新器
 			servers.StopAutoUpdater()
 			// 终止所有子进程（bililive-tools 等）并关闭 remotetools WebUI。

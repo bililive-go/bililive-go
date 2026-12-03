@@ -528,6 +528,7 @@ var defaultProxy = Proxy{
 
 // OpenListConfig OpenList 服务配置
 type OpenListConfig struct {
+	URL      string `yaml:"url" json:"url"`               // 已有 OpenList 服务地址（留空时启动内置实例）
 	Port     int    `yaml:"port" json:"port"`             // OpenList 监听端口（默认 5244）
 	DataPath string `yaml:"data_path" json:"data_path"`   // OpenList 数据目录（留空使用默认路径）
 	Username string `yaml:"username" json:"username"`     // OpenList 管理员用户名
@@ -536,6 +537,7 @@ type OpenListConfig struct {
 }
 
 var defaultOpenListConfig = OpenListConfig{
+	URL:      "",
 	Port:     5244,
 	DataPath: "", // 默认使用 AppDataPath/openlist
 	Username: "",
@@ -1414,8 +1416,11 @@ func (c *Config) Verify() error {
 	}
 
 	// 验证 OpenList 配置
+	if err := c.OpenList.normalizeURL(); err != nil {
+		return err
+	}
 	if c.OnRecordFinished.CloudUpload.Enable {
-		if c.OpenList.Port < 0 || c.OpenList.Port > 65535 {
+		if c.OpenList.URL == "" && (c.OpenList.Port < 0 || c.OpenList.Port > 65535) {
 			return fmt.Errorf("OpenList 端口必须在 0-65535 之间")
 		}
 		if c.OnRecordFinished.CloudUpload.StorageName == "" {
@@ -1479,9 +1484,24 @@ func NewConfigWithBytes(b []byte) (*Config, error) {
 
 	config.RefreshLiveRoomIndexCache()
 	newConfigPostProcess(&config)
+	if err := config.OpenList.normalizeURL(); err != nil {
+		return nil, err
+	}
 	// 在配置加载时同步平台访问频率限制器
 	config.syncPlatformRateLimits()
 	return &config, nil
+}
+
+func (c *OpenListConfig) normalizeURL() error {
+	if c.URL == "" {
+		return nil
+	}
+	parsedURL, err := url.Parse(c.URL)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" || parsedURL.User != nil || parsedURL.RawQuery != "" || parsedURL.Fragment != "" {
+		return fmt.Errorf("OpenList URL 必须是有效的 HTTP 或 HTTPS 地址，且不能包含用户信息、查询参数或片段")
+	}
+	c.URL = strings.TrimRight(c.URL, "/")
+	return nil
 }
 
 func NewConfigWithFile(file string) (*Config, error) {
