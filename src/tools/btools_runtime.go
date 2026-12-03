@@ -6,6 +6,8 @@ import (
 	remotetools "github.com/kira1928/remotetools/pkg/tools"
 )
 
+const defaultBToolsVersion = "4.1.0-bgo.2"
+
 // btoolsNodeVersion 为已发布的工具包固定构建时使用的 Node ABI。
 // 不根据版本大小猜测未知工具包的运行环境；自定义版本仍沿用原有选择行为。
 func btoolsNodeVersion(version, pinnedNode string) (string, error) {
@@ -13,7 +15,7 @@ func btoolsNodeVersion(version, pinnedNode string) (string, error) {
 	switch version {
 	case "3.1.2-bgo.1", "3.1.2-bgo.2":
 		required = "v20.10.0"
-	case "4.1.0-bgo.1":
+	case "4.1.0-bgo.1", "4.1.0-bgo.2":
 		required = "v22.23.4"
 	}
 	if required != "" && pinnedNode != "" && pinnedNode != required {
@@ -40,13 +42,13 @@ func getBTools(api btoolsNodeAPI) (remotetools.Tool, error) {
 	}
 	if api.GetToolGroupPinnedVersion("biliLive-tools") == "" {
 		switch tool.GetVersion() {
-		case "3.1.2-bgo.1", "3.1.2-bgo.2":
-			tool, err = api.GetToolWithVersion("biliLive-tools", "4.1.0-bgo.1")
+		case "3.1.2-bgo.1", "3.1.2-bgo.2", "4.1.0-bgo.1":
+			tool, err = api.GetToolWithVersion("biliLive-tools", defaultBToolsVersion)
 			if err != nil {
 				return nil, err
 			}
 			if tool == nil {
-				return nil, fmt.Errorf("未获取到 biliLive-tools 4.1.0-bgo.1 实例")
+				return nil, fmt.Errorf("未获取到 biliLive-tools %s 实例", defaultBToolsVersion)
 			}
 		}
 	}
