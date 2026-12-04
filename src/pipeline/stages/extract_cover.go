@@ -228,21 +228,9 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 	}
 
 	for _, file := range input {
-		// 跳过标记为待删除的中间文件（由其他阶段产出，不应上传）
-		// 例外：uploadSubtitles 时放行 Deletable 的 .ass（如 burn_delete_ass 标记的字幕）
-		if file.Deletable {
-			if !s.uploadSubtitles || strings.ToLower(filepath.Ext(file.Path)) != ".ass" {
-				output = append(output, file)
-				continue
-			}
-		}
-
-		// 文件类型过滤（uploadSubtitles 时放行 .ass 字幕文件）
-		if len(s.fileTypes) > 0 && !s.matchFileType(file.Type) {
-			if !s.uploadSubtitles || strings.ToLower(filepath.Ext(file.Path)) != ".ass" {
-				output = append(output, file)
-				continue
-			}
+		if !pipeline.CloudUploadIncludesFile(file, s.uploadSubtitles, s.fileTypes) {
+			output = append(output, file)
+			continue
 		}
 
 		// 检查文件是否存在
@@ -359,7 +347,7 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 	// 全部上传成功后，根据配置标记文件为可删除（由 Executor 在管道全部成功后统一删除）
 	// 任意一个上传失败，则不标记任何文件，确保本地文件全部保留
 	// 注意：不使用 Deletable 标记，避免后续阶段（如 CustomCommand）误跳过最终成品
-	// 改用 Metadata["uploaded"] 标记，由 Executor 在清理时读取
+	// 上传统计和延迟删除分别标记，由 Executor 在清理时读取删除标记。
 	if !uploadFailed && s.uploadTiming != "immediate" {
 		if s.deleteAllAfter {
 			// 删除全部模式：查找视频文件关联的 .ass 字幕文件并加入 output
@@ -417,14 +405,17 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 			s.logs += fmt.Sprintf("全部上传成功，已标记 %d 个文件待删除（含中间产物）\n", len(output))
 			ctx.Logger.Infof("全部上传成功，已标记 %d 个文件待删除（含中间产物）", len(output))
 		} else if s.deleteAfter {
-			// 仅删除已上传的文件：用 Metadata["uploaded"] 标记，不设 Deletable
+			// 仅对已上传文件标记延迟删除，后续处理阶段仍能读取文件。
 			count := 0
 			for i := range output {
 				if uploadedIndices[i] {
 					if output[i].Metadata == nil {
 						output[i].Metadata = map[string]any{}
 					}
-					output[i].Metadata["uploaded"] = true
+					output[i].Metadata[pipeline.MetadataDeleteAfterUpload] = true
+					if ctx.UploadCleanupPaths != nil {
+						ctx.UploadCleanupPaths[output[i].Path] = true
+					}
 					count++
 				}
 			}
@@ -470,16 +461,6 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 	}
 
 	return output, nil
-}
-
-// matchFileType 检查文件类型是否匹配
-func (s *CloudUploadStage) matchFileType(fileType pipeline.FileType) bool {
-	for _, ft := range s.fileTypes {
-		if strings.EqualFold(ft, string(fileType)) {
-			return true
-		}
-	}
-	return false
 }
 
 // renderTargetPath 渲染目标路径

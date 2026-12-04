@@ -60,6 +60,18 @@ func (e *Executor) Execute(
 	onProgress func(stageIndex int, stageName string, status StageStatus),
 	onStageComplete func(stageIndex int, result StageResult),
 ) ([]StageResult, error) {
+	return e.execute(ctx, config, initialFiles, startStage, nil, onProgress, onStageComplete)
+}
+
+func (e *Executor) execute(
+	ctx *PipelineContext,
+	config *PipelineConfig,
+	initialFiles []FileInfo,
+	startStage int,
+	previous []StageResult,
+	onProgress func(stageIndex int, stageName string, status StageStatus),
+	onStageComplete func(stageIndex int, result StageResult),
+) ([]StageResult, error) {
 	if config == nil || len(config.Stages) == 0 {
 		e.logger.Debug("pipeline config is empty, skipping")
 		return nil, nil
@@ -68,6 +80,17 @@ func (e *Executor) Execute(
 	files := initialFiles
 	results := make([]StageResult, 0, len(config.Stages))
 	ctx.UploadedPaths = make(map[string]bool)
+	ctx.UploadCleanupPaths = make(map[string]bool)
+	for _, f := range initialFiles {
+		if uploaded, _ := f.Metadata["uploaded"].(bool); uploaded {
+			ctx.UploadedPaths[f.Path] = true
+		}
+		if remove, _ := f.Metadata[MetadataDeleteAfterUpload].(bool); remove {
+			ctx.UploadedPaths[f.Path] = true
+			ctx.UploadCleanupPaths[f.Path] = true
+		}
+	}
+	restoreLegacyUploadCleanup(ctx, config, previous)
 	stageIndex := 0
 
 	for i, stageCfg := range config.Stages {
@@ -195,10 +218,12 @@ func (e *Executor) Execute(
 			uploadedBase := strings.TrimSuffix(filepath.Base(uploadedPath), filepath.Ext(uploadedPath))
 			uploadedExt := strings.ToLower(filepath.Ext(uploadedPath))
 			for i, f := range files {
-				if f.Metadata != nil {
-					if u, ok := f.Metadata["uploaded"].(bool); ok && u {
-						continue // 已有标记，跳过
-					}
+				deleteAfterUpload := ctx.UploadCleanupPaths[uploadedPath] &&
+					(f.Path == uploadedPath || f.SourcePath == uploadedPath)
+				uploaded, _ := f.Metadata["uploaded"].(bool)
+				cleanupMarked, _ := f.Metadata[MetadataDeleteAfterUpload].(bool)
+				if uploaded && (!deleteAfterUpload || cleanupMarked) {
+					continue
 				}
 				ext := strings.ToLower(filepath.Ext(f.Path))
 				if ext != uploadedExt {
@@ -210,6 +235,9 @@ func (e *Executor) Execute(
 						files[i].Metadata = map[string]any{}
 					}
 					files[i].Metadata["uploaded"] = true
+					if deleteAfterUpload {
+						files[i].Metadata[MetadataDeleteAfterUpload] = true
+					}
 					e.logger.Infof("恢复上传标记: %s (匹配 %s)", f.Path, filepath.Base(uploadedPath))
 				}
 			}
@@ -226,8 +254,7 @@ func (e *Executor) Execute(
 		return results, ctx.Ctx.Err()
 	}
 	// 保存最后阶段输出的快照（用于回调提取上传文件详情），再执行清理
-	// 必须深拷贝 Metadata，因为 deleteMarkedFiles 会清除 Metadata["uploaded"]，
-	// FileInfo.Metadata 是 map（引用类型），浅拷贝会共享同一 map
+	// FileInfo.Metadata 是 map，复制后快照与最终结果各自持有标记。
 	snapshot := make([]FileInfo, len(files))
 	for i, f := range files {
 		cp := f
@@ -248,7 +275,59 @@ func (e *Executor) Execute(
 	return results, nil
 }
 
-// deleteMarkedFiles 删除标记为 Deletable 或 Metadata["uploaded"] 的文件，返回保留的文件列表
+// restoreLegacyUploadCleanup 从已完成的上传阶段和任务保存的配置恢复旧版本的删除意图。
+func restoreLegacyUploadCleanup(ctx *PipelineContext, config *PipelineConfig, previous []StageResult) {
+	stageIndex := 0
+	for _, stage := range config.Stages {
+		if stageIndex >= len(previous) {
+			break
+		}
+		if !stage.IsEnabled() {
+			continue
+		}
+		result := previous[stageIndex]
+		stageIndex++
+		if stage.Name != StageNameCloudUpload || stage.IsParallel() ||
+			result.StageName != StageNameCloudUpload || result.Status != StageStatusCompleted ||
+			len(result.Commands) == 0 ||
+			!stage.GetBoolOption(OptionDeleteAfter, false) ||
+			stage.GetBoolOption(OptionDeleteAllAfter, false) ||
+			stage.GetStringOption(OptionUploadTiming, "") == "immediate" {
+			continue
+		}
+		fileTypes := stage.GetStringSliceOption(OptionFileTypes)
+		uploadSubtitles := stage.GetBoolOption(OptionUploadSubtitles, false)
+		for _, file := range result.OutputFiles {
+			uploaded, _ := file.Metadata["uploaded"].(bool)
+			remove, hasMarker := file.Metadata[MetadataDeleteAfterUpload].(bool)
+			if uploaded && (!hasMarker || remove) && CloudUploadIncludesFile(file, uploadSubtitles, fileTypes) {
+				ctx.UploadedPaths[file.Path] = true
+				ctx.UploadCleanupPaths[file.Path] = true
+			}
+		}
+	}
+}
+
+// CloudUploadIncludesFile 判断云上传是否处理该文件。
+func CloudUploadIncludesFile(file FileInfo, uploadSubtitles bool, fileTypes []string) bool {
+	if uploadSubtitles && strings.EqualFold(filepath.Ext(file.Path), ".ass") {
+		return true
+	}
+	if file.Deletable {
+		return false
+	}
+	if len(fileTypes) == 0 {
+		return true
+	}
+	for _, fileType := range fileTypes {
+		if strings.EqualFold(fileType, string(file.Type)) {
+			return true
+		}
+	}
+	return false
+}
+
+// deleteMarkedFiles 删除明确要求清理的文件，返回保留的文件列表。
 func (e *Executor) deleteMarkedFiles(files []FileInfo) []FileInfo {
 	var kept []FileInfo
 	deleteAll := false   // 标记是否为 deleteAll 模式
@@ -259,24 +338,13 @@ func (e *Executor) deleteMarkedFiles(files []FileInfo) []FileInfo {
 
 	for _, f := range files {
 		// 检查删除模式（CloudUploadStage 标记）
-		if f.Metadata != nil {
-			if da, ok := f.Metadata["delete_all"].(bool); ok && da {
-				deleteAll = true
-			}
-			if uploaded, ok := f.Metadata["uploaded"].(bool); ok && uploaded {
-				deleteAfter = true
-			}
+		if removeAll, _ := f.Metadata["delete_all"].(bool); removeAll {
+			deleteAll = true
 		}
+		removeUploaded, _ := f.Metadata[MetadataDeleteAfterUpload].(bool)
+		deleteAfter = deleteAfter || removeUploaded
 
-		// 判断是否应删除：Deletable 标记 或 CloudUploadStage 标记的已上传文件
-		shouldDelete := f.Deletable
-		if !shouldDelete && f.Metadata != nil {
-			if uploaded, ok := f.Metadata["uploaded"].(bool); ok && uploaded {
-				shouldDelete = true
-			}
-		}
-
-		if shouldDelete {
+		if f.Deletable || removeUploaded {
 			if err := os.Remove(f.Path); err != nil {
 				if !os.IsNotExist(err) {
 					e.logger.Warnf("pipeline cleanup: 删除文件失败 %s: %v", f.Path, err)

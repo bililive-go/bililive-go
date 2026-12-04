@@ -431,3 +431,143 @@ func TestExecute_StaleDeletableFromDB_ClearedOnFailure(t *testing.T) {
 	assert.FileExists(t, file1, "数据库残留标记应被清除，文件保留")
 	assert.FileExists(t, file2, "数据库残留标记应被清除，文件保留")
 }
+
+func TestExecute_UploadSuccessKeepsLocalFileWithoutCleanup(t *testing.T) {
+	tmpDir := t.TempDir()
+	video := createTempFile(t, tmpDir, "video.mkv")
+	subtitle := createTempFile(t, tmpDir, "video.ass")
+	config := &PipelineConfig{Stages: []StageConfig{{Name: "upload"}}}
+	stage := &mockStage{
+		name: "upload",
+		executeFn: func(ctx *PipelineContext, files []FileInfo) ([]FileInfo, error) {
+			files[0].Metadata = map[string]any{"uploaded": true}
+			ctx.UploadedPaths[files[0].Path] = true
+			return files, nil
+		},
+	}
+
+	executor := NewExecutor(logrus.StandardLogger())
+	executor.RegisterStage("upload", func(StageConfig) (Stage, error) { return stage, nil })
+	ctx := &PipelineContext{Ctx: context.Background()}
+	results, err := executor.Execute(ctx, config, []FileInfo{
+		{Path: video, Type: FileTypeVideo},
+		{Path: subtitle, Type: FileTypeOther},
+	}, 0, nil, nil)
+
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.FileExists(t, video)
+	assert.FileExists(t, subtitle)
+	assert.Len(t, results[0].OutputFiles, 2)
+	require.Len(t, ctx.LastStageFiles, 2)
+	assert.Equal(t, true, ctx.LastStageFiles[0].Metadata["uploaded"])
+}
+
+func TestExecute_UploadCleanupFollowsOnlyTheReplacedFile(t *testing.T) {
+	for _, startStage := range []int{0, 1} {
+		t.Run(fmt.Sprintf("start_stage_%d", startStage), func(t *testing.T) {
+			tmpDir := t.TempDir()
+			uploaded := createTempFile(t, t.TempDir(), "video.mkv")
+			replacement := createTempFile(t, tmpDir, "video.mkv")
+			unrelated := createTempFile(t, t.TempDir(), "video.mkv")
+
+			config := &PipelineConfig{Stages: []StageConfig{{Name: "upload"}, {Name: "replace"}}}
+			uploadStage := &mockStage{
+				name: "upload",
+				executeFn: func(ctx *PipelineContext, files []FileInfo) ([]FileInfo, error) {
+					files[0].Metadata = map[string]any{"uploaded": true, MetadataDeleteAfterUpload: true}
+					ctx.UploadedPaths[uploaded] = true
+					ctx.UploadCleanupPaths[uploaded] = true
+					return files, nil
+				},
+			}
+			replaceStage := &mockStage{
+				name: "replace",
+				executeFn: func(_ *PipelineContext, files []FileInfo) ([]FileInfo, error) {
+					files[0] = FileInfo{Path: replacement, Type: FileTypeVideo, SourcePath: uploaded}
+					return files, nil
+				},
+			}
+
+			executor := NewExecutor(logrus.StandardLogger())
+			executor.RegisterStage("upload", func(StageConfig) (Stage, error) { return uploadStage, nil })
+			executor.RegisterStage("replace", func(StageConfig) (Stage, error) { return replaceStage, nil })
+			ctx := &PipelineContext{Ctx: context.Background()}
+			input := []FileInfo{
+				{Path: uploaded, Type: FileTypeVideo},
+				{Path: unrelated, Type: FileTypeVideo},
+			}
+			if startStage == 1 {
+				input[0].Metadata = map[string]any{"uploaded": true, MetadataDeleteAfterUpload: true}
+			}
+			results, err := executor.Execute(ctx, config, input, startStage, nil, nil)
+
+			require.NoError(t, err)
+			require.Len(t, results, 2-startStage)
+			lastResult := results[len(results)-1]
+			assert.NoFileExists(t, replacement)
+			assert.FileExists(t, unrelated)
+			require.Len(t, lastResult.OutputFiles, 1)
+			assert.Equal(t, unrelated, lastResult.OutputFiles[0].Path)
+			require.Len(t, ctx.LastStageFiles, 2)
+			assert.Equal(t, true, ctx.LastStageFiles[0].Metadata["uploaded"])
+		})
+	}
+}
+
+func TestExecute_ResumeLegacyCloudUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		deleteAfter  bool
+		uploadTiming string
+		uploadRan    bool
+		wantDelete   bool
+	}{
+		{name: "delete enabled", deleteAfter: true, uploadRan: true, wantDelete: true},
+		{name: "delete disabled", uploadRan: true},
+		{name: "immediate upload", deleteAfter: true, uploadTiming: "immediate", uploadRan: true},
+		{name: "no upload performed", deleteAfter: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			video := createTempFile(t, dir, "recording.mkv")
+			cover := createTempFile(t, dir, "cover.jpg")
+			input := []FileInfo{
+				{Path: video, Type: FileTypeVideo, Metadata: map[string]any{"uploaded": true}},
+				{Path: cover, Type: FileTypeCover, Metadata: map[string]any{"uploaded": true}},
+			}
+			config := &PipelineConfig{Stages: []StageConfig{
+				{Name: StageNameCloudUpload, Options: map[string]any{
+					OptionDeleteAfter:  tc.deleteAfter,
+					OptionUploadTiming: tc.uploadTiming,
+					OptionFileTypes:    []any{string(FileTypeVideo)},
+				}},
+				{Name: "finish"},
+			}}
+			previous := []StageResult{{
+				StageName:   StageNameCloudUpload,
+				Status:      StageStatusCompleted,
+				OutputFiles: input,
+			}}
+			if tc.uploadRan {
+				previous[0].Commands = []string{"upload " + video + " to remote/recording.mkv"}
+			}
+			executor := NewExecutor(logrus.StandardLogger())
+			executor.RegisterStage("finish", func(StageConfig) (Stage, error) {
+				return &mockStage{name: "finish", executeFn: func(_ *PipelineContext, files []FileInfo) ([]FileInfo, error) {
+					return files, nil
+				}}, nil
+			})
+			ctx := &PipelineContext{Ctx: context.Background()}
+			_, err := executor.execute(ctx, config, input, 1, previous, nil, nil)
+			require.NoError(t, err)
+			if tc.wantDelete {
+				assert.NoFileExists(t, video)
+			} else {
+				assert.FileExists(t, video)
+			}
+			assert.FileExists(t, cover)
+			assert.True(t, ctx.UploadedPaths[video])
+		})
+	}
+}
