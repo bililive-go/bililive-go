@@ -171,6 +171,10 @@ node_modules
 .agent/*
 !.agent/rules/
 
+# AI 助手的本地项目记忆和定时任务锁
+/MEMORY.md
+/.claude/scheduled_tasks.lock
+
 !src/cmd/build/
 .appdata/
 external_tools/
