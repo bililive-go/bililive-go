@@ -2090,6 +2090,11 @@ func applyConfigUpdates(c *configs.Config, updates map[string]interface{}) error
 		} else if _, exists := danmaku["record_douyin_gift"]; exists && danmaku["record_douyin_gift"] == nil {
 			c.Danmaku.RecordDouyinGift = nil
 		}
+		if recordHuyaGift, ok := danmaku["record_huya_gift"].(bool); ok {
+			c.Danmaku.RecordHuyaGift = configs.BoolPtr(recordHuyaGift)
+		} else if _, exists := danmaku["record_huya_gift"]; exists && danmaku["record_huya_gift"] == nil {
+			c.Danmaku.RecordHuyaGift = nil
+		}
 		if recordGuard, ok := danmaku["record_guard"].(bool); ok {
 			c.Danmaku.RecordGuard = configs.BoolPtr(recordGuard)
 		} else if _, exists := danmaku["record_guard"]; exists && danmaku["record_guard"] == nil {
@@ -2844,6 +2849,7 @@ func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[st
 		if oc.Danmaku == nil {
 			// 从全局默认值初始化，避免未设置的字段被覆盖为零值
 			defaultCfg := configs.GetDefaultDanmakuConfig()
+			defaultCfg.RecordHuyaGift = nil // 未指定时继承上级的虎牙礼物开关
 			oc.Danmaku = &defaultCfg
 		}
 		if fontSize, ok := danmaku["font_size"].(float64); ok {
@@ -2881,6 +2887,11 @@ func applyOverridableConfigUpdates(oc *configs.OverridableConfig, updates map[st
 			oc.Danmaku.RecordDouyinGift = configs.BoolPtr(recordDouyinGift)
 		} else if _, exists := danmaku["record_douyin_gift"]; exists && danmaku["record_douyin_gift"] == nil {
 			oc.Danmaku.RecordDouyinGift = nil
+		}
+		if recordHuyaGift, ok := danmaku["record_huya_gift"].(bool); ok {
+			oc.Danmaku.RecordHuyaGift = configs.BoolPtr(recordHuyaGift)
+		} else if _, exists := danmaku["record_huya_gift"]; exists && danmaku["record_huya_gift"] == nil {
+			oc.Danmaku.RecordHuyaGift = nil
 		}
 		if recordGuard, ok := danmaku["record_guard"].(bool); ok {
 			oc.Danmaku.RecordGuard = configs.BoolPtr(recordGuard)

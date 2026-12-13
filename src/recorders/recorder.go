@@ -774,6 +774,7 @@ var (
 	_ danmakuRecorder = (*danmaku.DanmakuRecorder)(nil)
 	_ danmakuRecorder = (*danmaku.DouyinDanmakuRecorder)(nil)
 	_ danmakuRecorder = (*danmaku.DouyuDanmakuRecorder)(nil)
+	_ danmakuRecorder = (*danmaku.HuyaDanmakuRecorder)(nil)
 )
 
 // pipelineSharedState 封装可在分段重启时共享的 Pipeline 状态
@@ -1335,7 +1336,7 @@ func (r *recorder) recordSelectedStream(ctx, postProcessCtx context.Context, cfg
 	parseStartedAt := time.Now()
 	r.setStartTime(parseStartedAt)
 
-	// 弹幕录制（支持哔哩哔哩、抖音、斗鱼平台）
+	// 弹幕录制（支持哔哩哔哩、抖音、斗鱼、虎牙平台）
 	if resolvedConfig.DanmakuEnable {
 		switch r.Live.GetPlatformCNName() {
 		case "哔哩哔哩":
@@ -1353,16 +1354,14 @@ func (r *recorder) recordSelectedStream(ctx, postProcessCtx context.Context, cfg
 				func(rid, cookies, assFile string, cfg configs.DanmakuConfig, logger *logrus.Entry) danmakuRecorder {
 					return danmaku.NewDouyuDanmakuRecorder(rid, cookies, assFile, cfg, logger)
 				})
+		case "虎牙":
+			r.startDanmakuRecorder(ctx, fileName, "虎牙", resolvedConfig,
+				func(rid, _, assFile string, cfg configs.DanmakuConfig, logger *logrus.Entry) danmakuRecorder {
+					return danmaku.NewHuyaDanmakuRecorder(rid, assFile, cfg, logger)
+				})
 		}
 	} else {
-		// 弹幕未启用，清理旧的录制器
-		r.currentFileLock.Lock()
-		old := r.danmakuRec
-		r.danmakuRec = nil
-		r.currentFileLock.Unlock()
-		if old != nil {
-			old.Stop()
-		}
+		r.clearDanmakuRecorder()
 	}
 
 	// 设置当前录制文件路径
@@ -1583,9 +1582,21 @@ func (r *recorder) recordSelectedStream(ctx, postProcessCtx context.Context, cfg
 // danmakuRecorderFactory 弹幕录制器工厂函数类型
 type danmakuRecorderFactory func(roomID, cookies, outputFile string, cfg configs.DanmakuConfig, logger *logrus.Entry) danmakuRecorder
 
-// startDanmakuRecorder 弹幕录制通用启动流程：解析房间ID、创建录制器、启动、替换旧录制器。
+// clearDanmakuRecorder 在新一段开始前移除旧录制器，避免本次未能启动时重复处理上一段的字幕。
+func (r *recorder) clearDanmakuRecorder() {
+	r.currentFileLock.Lock()
+	old := r.danmakuRec
+	r.danmakuRec = nil
+	r.currentFileLock.Unlock()
+	if old != nil {
+		old.Stop()
+	}
+}
+
+// startDanmakuRecorder 解析房间 ID 并启动当前分段的弹幕录制器。
 func (r *recorder) startDanmakuRecorder(ctx context.Context, fileName, platform string, resolvedConfig configs.ResolvedConfig, factory danmakuRecorderFactory) {
-	assFile := fileName[:strings.LastIndex(fileName, ".")] + ".ass"
+	r.clearDanmakuRecorder()
+	assFile := strings.TrimSuffix(fileName, filepath.Ext(fileName)) + ".ass"
 	cookies := extractCookiesString(r.Live)
 
 	var roomID string
@@ -1598,6 +1609,10 @@ func (r *recorder) startDanmakuRecorder(ctx context.Context, fileName, platform 
 		roomID = extractDouyinRoomID(r.Live)
 	case "斗鱼":
 		roomID = extractDouyuRoomID(r.Live)
+	case "虎牙":
+		if provider, ok := r.Live.(interface{ GetRoomID() string }); ok {
+			roomID = provider.GetRoomID()
+		}
 	}
 
 	if roomID == "" {
@@ -1607,11 +1622,6 @@ func (r *recorder) startDanmakuRecorder(ctx context.Context, fileName, platform 
 
 	r.getLogger().Infof("弹幕录制已启用，房间ID: %s, 输出: %s", roomID, assFile)
 	rec := factory(roomID, cookies, assFile, resolvedConfig.Danmaku, r.getLogger().Entry)
-	if dmErr := rec.Start(ctx); dmErr != nil {
-		r.getLogger().WithError(dmErr).Warn("弹幕录制启动失败，继续录制视频")
-		return
-	}
-
 	// 设置弹幕广播回调，将消息通过 SSE 推送到前端
 	if broadcastDanmakuFunc != nil {
 		liveId := r.Live.GetLiveId()
@@ -1620,13 +1630,14 @@ func (r *recorder) startDanmakuRecorder(ctx context.Context, fileName, platform 
 		})
 	}
 
+	if dmErr := rec.Start(ctx); dmErr != nil {
+		r.getLogger().WithError(dmErr).Warn("弹幕录制启动失败，继续录制视频")
+		return
+	}
+
 	r.currentFileLock.Lock()
-	old := r.danmakuRec
 	r.danmakuRec = rec
 	r.currentFileLock.Unlock()
-	if old != nil {
-		old.Stop()
-	}
 }
 
 // stopRetryForExplicitOffline 在平台已明确给出"已下播"信号时补发一次 LiveEnd，

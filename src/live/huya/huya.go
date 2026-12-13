@@ -4,11 +4,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/live/internal"
 	"github.com/bililive-go/bililive-go/src/pkg/utils"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -33,6 +36,28 @@ type Live struct {
 	getInfoMethodIndex        int
 	getStreamInfosMethodIndex int
 	LastCdnIndex              int
+	presenterUID              atomic.Int64
+}
+
+// GetRoomID 返回虎牙弹幕订阅使用的主播 UID。网址里的房间号或别名不能用于订阅。
+func (l *Live) GetRoomID() string {
+	if uid := l.presenterUID.Load(); uid > 0 {
+		return strconv.FormatInt(uid, 10)
+	}
+	return ""
+}
+
+// 两种取流接口都带有主播信息，复用当前取流结果，避免为弹幕再次请求房间页。
+func (l *Live) setPresenterUID(info gjson.Result, streams []gjson.Result) {
+	uid := info.Get("uid").Int()
+	if uid <= 0 {
+		for _, stream := range streams {
+			if uid = stream.Get("lPresenterUid").Int(); uid > 0 {
+				break
+			}
+		}
+	}
+	l.presenterUID.Store(uid)
 }
 
 type GetInfoMethod func(l *Live, body string) (*live.Info, error)

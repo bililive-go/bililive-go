@@ -288,13 +288,17 @@ func (w *AssWriter) AddDanmaku(recvAt time.Time, username, text string, color in
 	laneHeight := w.cfg.FontSize + 4
 	marginV := (lane + w.laneStart) * laneHeight
 
-	if color <= 0 {
+	if color < 0 {
 		color = 16777215
 	}
-	assColor := rgbToAssColor(color)
+	outlineOverride := ""
+	if color == 0 {
+		// 黑字在暗场景下改用白色描边，只覆盖 RGB，保留样式中的描边宽度和透明度。
+		outlineOverride = `\3c&HFFFFFF&`
+	}
 
-	line := fmt.Sprintf("Dialogue: 0,%s,%s,Danmaku,,0,0,%d,Banner;%d;0;30,{\\c%s}%s\n",
-		formatTime(startCS), formatTime(endCS), marginV, w.bannerSpeed, assColor, escapeText(fullText))
+	line := fmt.Sprintf("Dialogue: 0,%s,%s,Danmaku,,0,0,%d,Banner;%d;0;30,{\\c%s%s}%s\n",
+		formatTime(startCS), formatTime(endCS), marginV, w.bannerSpeed, rgbToAssColor(color), outlineOverride, escapeText(fullText))
 	if _, err := w.file.WriteString(line); err != nil {
 		w.writeErr = true
 	}

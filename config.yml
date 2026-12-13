@@ -61,6 +61,7 @@ danmaku:
   record_gift: true
   record_douyu_gift: true
   record_douyin_gift: true
+  record_huya_gift: true
   record_guard: true
   record_super_chat: true
   show_username: false

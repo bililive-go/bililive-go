@@ -65,6 +65,7 @@ func GetStreamInfos_ForXingXiu(l *Live) (infos []*live.StreamUrlInfo, err error)
 	if err != nil {
 		return nil, err
 	}
+	l.setPresenterUID(data.Get("data.liveData"), streamInfoList)
 	infos = utils.GenUrlInfos(res, downloaderHeadersForXingXiu)
 	return infos, nil
 }

@@ -137,7 +137,10 @@ function parseAss(content: string): { items: DanmakuEntry[]; scrollTime: number;
         // 预览描边跟随文字透明度：libass 的 OutlineColour 与填充同 alpha，
         // 这里若用固定黑色阴影，低透明度弹幕会留一圈预览独有的黑晕。
         const shadowAlpha = (0.8 * color.a).toFixed(3);
-        const shadow = `rgba(0,0,0,${shadowAlpha})`;
+        // 黑色弹幕通过行内 \3c 指定浅色描边，只覆盖 RGB 分量。
+        const outlineMatch = raw.match(/^\{[^}]*\\3c(&H[0-9A-Fa-f]+&)/);
+        const outline = outlineMatch ? assColorParts(outlineMatch[1]) : { r: 0, g: 0, b: 0 };
+        const shadow = `rgba(${outline.r},${outline.g},${outline.b},${shadowAlpha})`;
         if (end > start && text) items.push({ start, end, color: assPartsToCss(color), shadow, text, style, align, bgColor, marginV });
     }
 

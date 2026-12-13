@@ -185,7 +185,10 @@ const DanmakuPanel: React.FC<DanmakuPanelProps> = ({ messages }) => {
     switch (msg.type) {
       case 'danmaku': {
         const contentEl = (
-          <span className="dm-content" style={msg.color ? { color: `#${msg.color.toString(16).padStart(6, '0')}` } : undefined}>
+          <span
+            className={msg.color === 0 ? 'dm-content dm-content-black' : 'dm-content'}
+            style={msg.color != null ? { color: `#${msg.color.toString(16).padStart(6, '0')}` } : undefined}
+          >
             {msg.content}
           </span>
         );
