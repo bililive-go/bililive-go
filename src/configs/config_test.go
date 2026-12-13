@@ -580,3 +580,18 @@ func TestVideoSplitValidationAtAllConfigLevels(t *testing.T) {
 	assert.NoError(t, (VideoSplitStrategies{}).Validate())
 	assert.NoError(t, (VideoSplitStrategies{MaxDuration: time.Minute}).Validate())
 }
+
+func TestDouyinStreamPreferenceInheritance(t *testing.T) {
+	cfg := Config{StreamPreference: StreamPreference{
+		Quality: stringPtr("real_origin"), Attributes: &map[string]string{"format_name": "flv"},
+	}}
+	room := &LiveRoom{Url: "https://live.douyin.com/123"}
+	assert.Equal(t, cfg.StreamPreference, cfg.ResolveConfigForRoom(room, "douyin").StreamPreference)
+	cfg.PlatformConfigs = map[string]PlatformConfig{"douyin": {
+		OverridableConfig: OverridableConfig{StreamPreference: &StreamPreference{Quality: stringPtr("origin")}},
+	}}
+	room.StreamPreference = &StreamPreference{Attributes: &map[string]string{"format_name": "hls"}}
+	got := cfg.ResolveConfigForRoom(room, "douyin").StreamPreference
+	assert.Equal(t, stringPtr("origin"), got.Quality)
+	assert.Equal(t, room.StreamPreference.Attributes, got.Attributes)
+}

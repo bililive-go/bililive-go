@@ -1749,6 +1749,7 @@ func maskProxyURL(rawURL string) string {
 // 通过合并 全局 -> 平台 -> 房间 级别的配置
 func (c *Config) ResolveConfigForRoom(room *LiveRoom, platformName string) ResolvedConfig {
 	resolved := ResolvedConfig{
+		StreamPreference:     c.StreamPreference,
 		Interval:             c.Interval,
 		OutPutPath:           c.OutPutPath,
 		FfmpegPath:           c.FfmpegPath,

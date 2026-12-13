@@ -40,8 +40,38 @@ biliLive-tools 的 `/bgo/live-info` 调用全局 `APILoadBalancer`。旧实现�
 
 ## 发布与验证范围
 
-依赖源码合并后，已构建并发布 [`biliLive-tools 4.1.0-bgo.2`](https://github.com/kira1928/biliLive-tools/releases/tag/4.1.0-bgo.2)（6 个平台资产均已完成校验），并同步更新 `remote-tools-config.json` 与 `btools_runtime.go`（默认自动升级至 `4.1.0-bgo.2`，同时保留 `4.1.0-bgo.1` 与 `3.1.2-bgo.*` 兼容回退）。
+[4.1.0-bgo.2](https://github.com/kira1928/biliLive-tools/releases/tag/4.1.0-bgo.2) 已包含上述熔断修复。当前默认工具为 [4.1.0-bgo.3](https://github.com/kira1928/biliLive-tools/releases/tag/4.1.0-bgo.3)，配套 Node.js v22.23.4。已安装的已知旧版会自动升级，显式固定的版本和自定义工具保持不变。
 
 回归测试使用可控的并发请求、虚拟时间及本地 HTTP 服务，不依赖真实抖音房间。覆盖迟到失败、迟到成功、探测并发、重置隔离、取消、正常下播、端点去重和错误脱敏。
 
 上游 444 的成因及 HTML 页面异常仍未确定。本次不把 issue 中的实验性队列和并发参数设为通用默认值，也不重新启用 Go 当前关闭的平台串行限流。大规模房间的稳态请求速率与长期漏检率仍需实际部署观察。
+
+## 选择真原画和其他抖音直播流
+
+[问题 #1268](https://github.com/bililive-go/bililive-go/issues/1268) 涉及取流接口。原接口只给出默认播放地址，即使上游同时提供多个档位，录制器也无法切换。
+
+展开直播间的「运行时信息」，在「可用流列表」中按画质、格式和编码筛选。仅提醒的房间开播后可点击「获取可用流」。点击「应用」保存下次录制的偏好，录制中点击「切换」会先保存当前文件。也可在房间配置或抖音平台配置中指定偏好。
+
+```yaml
+stream_preference:
+  quality: real_origin
+  attributes:
+    format_name: flv
+```
+
+- 默认优先选择原画 FLV（`origin`）。`ao` 是音频流，仅在明确选择时使用。
+- 本地工具接口 `GET /bgo/stream-info?platform=douyin&roomId={房间号}&streams=1` 在保留 `stream` 的同时返回 `streams`，每项包含 `quality`、`name`、`format`、`url`、`onlyAudio` 和可选的编码、分辨率、码率及帧率。旧工具只有 `stream` 时仍可录制默认流。
+- 真原画（`real_origin`）通常从 `ao` 地址移除 `only_audio=1` 得到。分辨率、编码和码率以实际探测为准，真原画和原画可能具有相同的分辨率。
+- 真原画启动探测限时 6 秒。FLV 在同一条连接上等待首帧，最多缓存 8 MiB，已读字节会继续交给下载器。HLS 检查首个媒体段中的 H.264 或 H.265 视频数据，TS 最多读取前 512 KiB，fMP4 最多读取 8 MiB，并按初始化段的轨道 ID 匹配视频样本。仅有视频轨声明或编码参数无法通过检查。
+- 探测失败或下载器退出时本次录制没有非空产出，会优先回退到原画 FLV。用户主动停止、取消录制或已经有本次产出时不会回退。
+
+### 2026-12-13 验证记录
+
+Linux amd64 上取消固定 4.1.0-bgo.2 后，BGO 自动下载并启动了 4.1.0-bgo.3。通过 Web 界面在一个仅提醒的公开房间获取到 12 路候选，应用真原画并开始录制，再切回原画。FFprobe 对同场直播的检查结果如下，未记录房间标识或带签名的地址。
+
+| 检查方式 | 原画 FLV | 真原画 FLV |
+| --- | --- | --- |
+| 同一份上游响应中的两路地址 | H.264，720×1270，2000 kb/s | HEVC，1088×1920，2560 kb/s |
+| 稍后使用正式包切换录制，检查输出文件 | H.264，1088×1920，2560 kb/s | HEVC，1088×1920，2560 kb/s |
+
+另验证了超清 HLS 和高清 FLV。固定旧版工具时仍能录制默认流。真原画缺失、HTTP 404、纯音频、无效内容等场景由本地 HTTP 服务模拟，使用 FFmpeg 录制后检查输出视频，测试见 `TestTryRecordFFmpegDouyinFallback`。

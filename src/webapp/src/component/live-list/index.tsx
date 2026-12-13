@@ -38,6 +38,17 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
     component
 }) => {
     const [filterAttrs, setFilterAttrs] = React.useState<StreamAttributes>({});
+    const [refreshing, setRefreshing] = React.useState(false);
+    const isDouyin = detail.platform_key === 'douyin';
+    const refreshStreams = async () => {
+        setRefreshing(true);
+        try {
+            await component.loadRoomDetail(liveId, true);
+            setFilterAttrs({});
+        } finally {
+            setRefreshing(false);
+        }
+    };
 
     // 提取所有属性的 key
     const allKeys = React.useMemo(() => {
@@ -48,8 +59,24 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
         availableStreamAttributes.forEach((combo: any) => {
             Object.keys(combo).forEach((key: string) => keysSet.add(key));
         });
+        if (isDouyin) {
+            return ['画质', 'format_name', 'codec', 'index'].filter(key => keysSet.has(key));
+        }
         return Array.from(keysSet);
-    }, [availableStreamAttributes]);
+    }, [availableStreamAttributes, isDouyin]);
+
+    const attributeLabel = (key: string) => {
+        if (!isDouyin) return key;
+        if (key === 'format_name') return '格式';
+        if (key === 'codec') return '编码';
+        if (key === 'index') return '线路';
+        return key;
+    };
+
+    const qualityLabel = (quality: string, name?: string) => {
+        if (!isDouyin) return quality || '未知';
+        return name && name !== quality ? `${name}（${quality}）` : quality || '默认流';
+    };
 
     // 根据当前过滤条件，计算指定属性的有效值
     const getValidValues = (key: string): string[] => {
@@ -57,7 +84,7 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
         const compatible = availableStreamAttributes.filter((combo: any) => {
             return Object.entries(filterAttrs).every(([k, v]) => {
                 if (k === key) return true;
-                return combo[k] === undefined || combo[k] === v;
+                return combo[k] === v || (!isDouyin && combo[k] === undefined);
             });
         });
         const values = new Set<string>();
@@ -144,7 +171,7 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
                                 {isCurrentStream ? <CheckCircleOutlined /> : null} #{index + 1}
                             </Tag>
                             <Tag color="purple">
-                                {stream.quality || '未知'}
+                                {qualityLabel(stream.quality, stream.description)}
                             </Tag>
                             {/* 从 attributes_for_stream_select 渲染所有属性 */}
                             {stream.attributes_for_stream_select && Object.entries(stream.attributes_for_stream_select).map(([key, value]: [string, any]) => {
@@ -163,19 +190,26 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
                                 }
                                 return (
                                     <Tag key={key} color={color}>
-                                        {key === 'codec' || key === 'format_name' ? value.toUpperCase() : `${key}: ${value}`}
+                                        {key === 'codec' || key === 'format_name' ? value.toUpperCase() : `${attributeLabel(key)}: ${value}`}
                                     </Tag>
                                 );
                             })}
                         </Space>
-                        {/* 第二行：如果有 description，单独显示 */}
-                        {stream.description && stream.description !== stream.quality && (
+                        {/* 区分平台标称参数与录制时探测到的实际参数 */}
+                        {isDouyin && (stream.width > 0 || stream.bitrate > 0 || stream.frame_rate > 0) && (
+                            <Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 4 }}>
+                                标称 {[stream.width > 0 && stream.height > 0 && `${stream.width}×${stream.height}`,
+                                    stream.bitrate > 0 && `${stream.bitrate} kb/s`,
+                                    stream.frame_rate > 0 && `${stream.frame_rate} fps`].filter(Boolean).join(' · ')}
+                            </Text>
+                        )}
+                        {!isDouyin && stream.description && stream.description !== stream.quality && (
                             <div style={{ marginTop: 4, fontSize: 12, color: '#666', paddingLeft: 8 }}>
                                 <span style={{ fontStyle: 'italic' }}>ℹ️ {stream.description}</span>
                             </div>
                         )}
                     </div>
-                    {!isCurrentStream && (
+                    {!isCurrentStream && (!isDouyin || stream.quality) && (
                         (detail.recording || detail.recording_preparing) ? (
                             <Popconfirm
                                 title="切换录制流"
@@ -226,6 +260,21 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
 
     return (
         <>
+            {isDouyin && (
+                <Space direction="vertical" style={{ marginBottom: 12 }}>
+                    {detail.status && (
+                        <Button size="small" icon={<ReloadOutlined />} loading={refreshing} onClick={refreshStreams}>
+                            {availableStreams.length ? '刷新可用流' : '获取可用流'}
+                        </Button>
+                    )}
+                    {availableStreams.some(stream => !stream.quality) && (
+                        <Text type="secondary">当前工具只返回默认流。请在工具管理中更新 biliLive-tools，或取消固定旧版。</Text>
+                    )}
+                    {availableStreams.some(stream => stream.quality === 'real_origin') && (
+                        <Text type="secondary">真原画的分辨率和编码以录制探测为准。若无法播放或只有音频，将优先回退到原画 FLV。</Text>
+                    )}
+                </Space>
+            )}
             {/* 属性过滤器 */}
             {allKeys.length > 0 && (
                 <div style={{
@@ -243,8 +292,9 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
                             const validValues = getValidValues(key);
                             return (
                                 <Space key={key} style={{ width: '100%' }}>
-                                    <label style={{ minWidth: '80px' }}>{key}:</label>
+                                    <label style={{ minWidth: '80px' }}>{attributeLabel(key)}</label>
                                     <Select
+                                        aria-label={attributeLabel(key)}
                                         value={filterAttrs[key]}
                                         onChange={(v) => handleAttrChange(key, v)}
                                         placeholder="不限制"
@@ -252,7 +302,11 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
                                         style={{ flex: 1, minWidth: '150px' }}
                                     >
                                         {validValues.map((v: string) => (
-                                            <Select.Option key={v} value={v}>{v}</Select.Option>
+                                            <Select.Option key={v} value={v}>
+                                                {isDouyin && key === '画质'
+                                                    ? qualityLabel(v, availableStreams.find(s => s.quality === v)?.description)
+                                                    : v}
+                                            </Select.Option>
                                         ))}
                                     </Select>
                                     <span style={{ color: '#999', fontSize: '12px' }}>
@@ -275,12 +329,14 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
             )}
 
             {/* 过滤后的流列表 */}
-            <List
-                size="small"
-                dataSource={filteredStreams}
-                split={false}
-                renderItem={renderStreamItem}
-            />
+            {availableStreams.length > 0 && (
+                <List
+                    size="small"
+                    dataSource={filteredStreams}
+                    split={false}
+                    renderItem={renderStreamItem}
+                />
+            )}
         </>
     );
 };
@@ -1335,8 +1391,8 @@ class LiveList extends React.Component<Props, IState> {
         });
     }
 
-    loadRoomDetail = (roomId: string) => {
-        api.getLiveDetail(roomId)
+    loadRoomDetail = (roomId: string, refreshStreams = false) => {
+        return api.getLiveDetail(roomId, refreshStreams)
             .then((detail: any) => {
                 this.setState(prevState => {
                     // 优先使用 scheduler_status 来确定刷新状态
@@ -2020,12 +2076,12 @@ class LiveList extends React.Component<Props, IState> {
                             </div>
 
                             {/* 可用流列表 - 带过滤器 */}
-                            {detail.available_streams && detail.available_streams.length > 0 && (
+                            {(detail.available_streams?.length > 0 || (detail.platform_key === 'douyin' && detail.status)) && (
                                 <>
-                                    <Divider style={{ margin: '8px 0' }}>可用流列表 ({detail.available_streams.length})</Divider>
+                                    <Divider style={{ margin: '8px 0' }}>可用流列表 ({detail.available_streams?.length || 0})</Divider>
                                     <div style={{ padding: '0 12px 8px' }}>
                                         <StreamListWithFilter
-                                            availableStreams={detail.available_streams}
+                                            availableStreams={detail.available_streams || []}
                                             availableStreamAttributes={detail.available_stream_attributes}
                                             detail={detail}
                                             liveId={liveId}

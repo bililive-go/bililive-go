@@ -19,6 +19,7 @@ type StreamHeaderInfo struct {
 	AudioBitrate int    `json:"audio_bitrate"` // 音频码率 (kbps)
 
 	// 解析来源和状态
+	HasVideoFrame  bool `json:"-"`                // 在媒体数据中发现了视频帧，轨道声明和编码配置不算
 	ParsedFromSPS  bool `json:"parsed_from_sps"`  // 分辨率是否从 SPS 解析（最可靠）
 	ParsedFromMeta bool `json:"parsed_from_meta"` // 分辨率是否从 onMetaData 解析
 
