@@ -82,10 +82,16 @@ func TestHuyaInvalidFrames(t *testing.T) {
 		OnDanmaku: func(_, _ string, _ int) { t.Fatal("不应转发无效弹幕") },
 		OnGift:    func(_, _ string, _ int) { t.Fatal("不应转发无效礼物") },
 	}
+	c.handlePush(cmdPushV2, decodeHex(t, "1902"))   // 消息数量被截断
+	c.handlePush(cmdPushV2, decodeHex(t, "1900ff")) // 消息数量为负
 	c.handlePush(cmdPushV2, decodeHex(t, "19027fffffff"))
+	// 即使内部弹幕有效，批量推送条目缺少结构结束标记时也不能转发。
+	c.handlePush(cmdPushV2, decodeHex(t, "1900010a0105781d000020"+chatBody))
 	c.handlePush(cmdPush, decodeHex(t, "00051105782d0000ff"))
 	c.handleMessage(uriDanmaku, decodeHex(t, "0a0b3600"))
 	c.handleMessage(uriGift, decodeHex(t, "2c6600f6140161"))
+	c.handleMessage(uriGift, decodeHex(t, "20ff6600f6140161")) // 礼物数量为负
+	c.handleMessage(uriGift, decodeHex(t, "22"))               // 礼物数量被截断
 }
 
 func FuzzHuyaFrame(f *testing.F) {

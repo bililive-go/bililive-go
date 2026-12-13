@@ -122,7 +122,8 @@ func (c *Client) handlePush(kind int32, data []byte) {
 			return
 		}
 		var count int32
-		if r.ReadInt32(&count, 0, true) != nil || count < 0 || int(count) > len(data) {
+		err := r.ReadInt32(&count, 0, true)
+		if err != nil || count < 0 || int(count) > len(data) {
 			return
 		}
 		for range count {
@@ -134,7 +135,10 @@ func (c *Client) handlePush(kind int32, data []byte) {
 				return
 			}
 			msg, err := readBytes(r, 1)
-			if err != nil || r.SkipToStructEnd() != nil {
+			if err != nil {
+				return
+			}
+			if r.SkipToStructEnd() != nil {
 				return
 			}
 			c.handleMessage(uri, msg)
@@ -166,9 +170,13 @@ func (c *Client) handleMessage(uri int64, data []byte) {
 		}
 		c.OnDanmaku(name, text, readColor(r))
 	case uriGift:
+		if c.OnGift == nil {
+			return
+		}
 		// SendItemSubBroadcastPacket.iItemCount 为本次赠送数量，不能用累计连击数。
 		var num int32
-		if c.OnGift == nil || r.ReadInt32(&num, 2, true) != nil || num <= 0 {
+		err := r.ReadInt32(&num, 2, true)
+		if err != nil || num <= 0 {
 			return
 		}
 		name, err := readString(r, 6, false)
