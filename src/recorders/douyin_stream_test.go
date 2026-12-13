@@ -38,21 +38,64 @@ func TestSelectDouyinStream(t *testing.T) {
 	ao := &live.StreamUrlInfo{Quality: "ao", Format: "flv"}
 	real := &live.StreamUrlInfo{Quality: "real_origin", Format: "flv"}
 	streams := []*live.StreamUrlInfo{origin, hls, ao, real}
-	selected, _ := r.selectDouyinStream(streams, configs.StreamPreference{})
-	require.Same(t, origin, selected)
+	selected, fallback := r.selectDouyinStream(streams, configs.StreamPreference{})
+	require.Same(t, real, selected)
+	require.Same(t, origin, fallback)
 	selected, _ = r.selectDouyinStream(streams, configs.StreamPreference{Quality: qualityOf("ao")})
 	require.Same(t, ao, selected)
 	preference := configs.StreamPreference{Quality: qualityOf("origin"), Attributes: &map[string]string{"format_name": "hls"}}
 	selected, _ = r.selectDouyinStream(streams, preference)
 	require.Same(t, hls, selected)
 	preference.Quality = qualityOf("real_origin")
-	selected, fallback := r.selectDouyinStream(streams, preference)
+	selected, fallback = r.selectDouyinStream(streams, preference)
 	require.Same(t, real, selected)
 	require.Same(t, origin, fallback)
 	selected, _ = r.selectDouyinStream(streams[:3], preference)
 	require.Same(t, origin, selected)
 	selected, _ = r.selectDouyinStream([]*live.StreamUrlInfo{ao}, preference)
 	require.Nil(t, selected)
+}
+
+func TestDouyinDefaultResolution(t *testing.T) {
+	origin := &live.StreamUrlInfo{Quality: "origin", Format: "flv", Width: 1920, Height: 1080}
+	real := &live.StreamUrlInfo{Quality: "real_origin", Format: "flv", Width: 1080, Height: 1920}
+	small := &live.StreamUrlInfo{Quality: "real_origin", Format: "flv", Width: 1280, Height: 720}
+	large := &live.StreamUrlInfo{Quality: "real_origin", Format: "hls", Width: 1088, Height: 1920}
+	unknown := &live.StreamUrlInfo{Quality: "real_origin", Format: "flv"}
+	unknownOrigin := &live.StreamUrlInfo{Quality: "origin", Format: "flv"}
+	legacy := &live.StreamUrlInfo{Url: &url.URL{Scheme: "https", Host: "example.com"}}
+	hls := &live.StreamUrlInfo{Quality: "origin", Format: "hls", Width: 1920, Height: 1080}
+	hd := &live.StreamUrlInfo{Quality: "hd", Format: "flv"}
+	ao := &live.StreamUrlInfo{Quality: "ao", Format: "flv"}
+	for _, tt := range []struct {
+		name           string
+		streams        []*live.StreamUrlInfo
+		want, fallback *live.StreamUrlInfo
+	}{
+		{"横竖屏等像素优先真原画", []*live.StreamUrlInfo{origin, real}, real, origin},
+		{"原画像素更多", []*live.StreamUrlInfo{small, origin}, origin, nil},
+		{"同档位选较高分辨率", []*live.StreamUrlInfo{origin, small, large}, large, origin},
+		{"真原画缺少分辨率", []*live.StreamUrlInfo{origin, unknown}, unknown, origin},
+		{"原画缺少分辨率", []*live.StreamUrlInfo{unknownOrigin, real}, real, unknownOrigin},
+		{"旧工具只提供默认流", []*live.StreamUrlInfo{legacy}, legacy, nil},
+		{"原画只有HLS", []*live.StreamUrlInfo{hd, hls, small}, hls, nil},
+		{"原画同分辨率优先FLV", []*live.StreamUrlInfo{hls, origin, small}, origin, nil},
+		{"无真原画", []*live.StreamUrlInfo{ao, hd, origin}, origin, nil},
+		{"无原画", []*live.StreamUrlInfo{nil, ao, hd, real}, real, hd},
+		{"只有真原画", []*live.StreamUrlInfo{real}, real, nil},
+		{"仅有音频", []*live.StreamUrlInfo{ao}, nil, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, fallback := (&recorder{}).selectDouyinStream(tt.streams, configs.StreamPreference{})
+			require.Same(t, tt.want, got)
+			require.Same(t, tt.fallback, fallback)
+		})
+	}
+
+	// 手动选择低分辨率档位也应生效。
+	selected, fallback := (&recorder{}).selectDouyinStream([]*live.StreamUrlInfo{origin, small}, configs.StreamPreference{Quality: qualityOf("real_origin")})
+	require.Same(t, small, selected)
+	require.Same(t, origin, fallback)
 }
 
 func TestDouyinAttributePreference(t *testing.T) {
@@ -188,7 +231,10 @@ func TestTryRecordFFmpegDouyinFallback(t *testing.T) {
 		name, quality, mode, want    string
 		realRequests, originRequests int32
 	}{
-		{"默认原画", "", "video", "origin", 0, 1},
+		{"默认真原画", "", "video", "real_origin", 1, 0},
+		{"默认原画分辨率更高", "", "origin-larger", "origin", 0, 1},
+		{"默认真原画纯音频", "", "audio", "origin", 1, 1},
+		{"手动选择原画", "origin", "video", "origin", 0, 1},
 		{"选中真原画", "real_origin", "video", "real_origin", 1, 0},
 		{"无真原画", "real_origin", "missing", "origin", 0, 1},
 		{"真原画打不开", "real_origin", "error", "origin", 1, 1},
@@ -226,7 +272,7 @@ func TestTryRecordFFmpegDouyinFallback(t *testing.T) {
 					http.ServeFile(w, req, filepath.Join(dir, "ts.m3u8"))
 				case "hls-fmp4", "hls-fmp4-audio":
 					http.ServeFile(w, req, filepath.Join(dir, "av.m3u8"))
-				case "video":
+				case "video", "origin-larger":
 					http.ServeFile(w, req, filepath.Join(dir, "real_origin.flv"))
 				case "audio":
 					_, _ = w.Write(recordingFLVFixture())
@@ -260,6 +306,10 @@ func TestTryRecordFFmpegDouyinFallback(t *testing.T) {
 				streams = append(streams, s)
 			} else if tt.mode != "missing" {
 				streams = append(streams, makeStream("real_origin", "flv"))
+			}
+			if tt.mode == "origin-larger" {
+				streams[0].Width, streams[0].Height = 160, 120
+				streams[1].Width, streams[1].Height = 128, 96
 			}
 			restore := swapTestConfig(t)
 			defer restore()

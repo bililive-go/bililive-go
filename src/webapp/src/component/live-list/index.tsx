@@ -271,7 +271,7 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
                         <Text type="secondary">当前工具只返回默认流。请在工具管理中更新 biliLive-tools，或取消固定旧版。</Text>
                     )}
                     {availableStreams.some(stream => stream.quality === 'real_origin') && (
-                        <Text type="secondary">真原画的分辨率和编码以录制探测为准。若无法播放或只有音频，将优先回退到原画 FLV。</Text>
+                        <Text type="secondary">默认优先真原画。两档标称分辨率都已知且原画像素更多时，自动选择原画。真原画不可用时优先回退到原画 FLV。实际分辨率以录制探测为准。</Text>
                     )}
                 </Space>
             )}

@@ -86,6 +86,7 @@
 普通详情请求返回最近一次取流的缓存。已开播的抖音房间可用 `GET /api/lives/{id}?refresh_streams=1` 主动刷新，也适用于仅提醒的房间。刷新不会启动或中断录制。
 
 - `available_streams` 包含画质标识、名称、格式、可选的标称参数及 `attributes_for_stream_select`。列表不包含临时播放地址。
+- 真原画（`real_origin`）的标称宽高可来自房间信息。未配置选流偏好时优先真原画，两档标称宽高都有效且原画（`origin`）的总像素数更大时选原画。
 - `available_stream_attributes` 用于筛选候选，`available_streams_updated_at` 是上次获取时间的 Unix 秒数。
 - `recorder_status.stream_quality` 表示实际选中的档位。实际视频参数见 `actual_resolution`、`actual_video_codec` 和 `actual_video_bitrate`。
 
