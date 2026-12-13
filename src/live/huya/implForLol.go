@@ -89,6 +89,7 @@ func GetStreamInfos_ForLol(l *Live) (infos []*live.StreamUrlInfo, err error) {
 	if err != nil {
 		return nil, err
 	}
+	l.setPresenterUID(streamJson.Get("data.0.gameLiveInfo"), streamInfoJsons)
 	l.LastCdnIndex = nextCdnIndex
 	return utils.GenUrlInfos(urls, downloaderHeadersForLol), nil
 }

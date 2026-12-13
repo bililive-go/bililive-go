@@ -1272,6 +1272,39 @@ func (s *stubDanmakuRecorder) IsRunning() bool                                  
 func (s *stubDanmakuRecorder) GetStatus() map[string]interface{}                     { return nil }
 func (s *stubDanmakuRecorder) SetBroadcastCallback(danmaku.DanmakuBroadcastCallback) {}
 
+type huyaLiveWithUID struct {
+	live.Live
+	uid string
+}
+
+func (l huyaLiveWithUID) GetRoomID() string { return l.uid }
+
+func TestHuyaDanmakuRetryClearsPreviousFile(t *testing.T) {
+	for _, tc := range []struct{ name, uid string }{
+		{"取流结果没有主播 UID", ""},
+		{"字幕目录不存在", "12345678901"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := livemock.NewMockLive(gomock.NewController(t))
+			l.EXPECT().GetOptions().Return(nil).AnyTimes()
+			l.EXPECT().GetLogger().Return(livelogger.New(0, nil)).AnyTimes()
+			l.EXPECT().GetRawUrl().Return("https://www.huya.com/999").AnyTimes()
+			l.EXPECT().GetLiveId().Return(types.LiveID("huya-test")).AnyTimes()
+			old := &stubDanmakuRecorder{outputFile: "previous.ass"}
+			r := &recorder{Live: huyaLiveWithUID{l, tc.uid}, danmakuRec: old}
+			output := filepath.Join(t.TempDir(), "missing", "next.flv")
+			r.startDanmakuRecorder(t.Context(), output, "虎牙", configs.ResolvedConfig{},
+				func(uid, _, assFile string, cfg configs.DanmakuConfig, logger *logrus.Entry) danmakuRecorder {
+					require.NotEmpty(t, tc.uid)
+					require.Equal(t, tc.uid, uid)
+					return danmaku.NewHuyaDanmakuRecorder(uid, assFile, cfg, logger)
+				})
+			require.Nil(t, r.danmakuRec, "本次拉流不能再次使用上一段字幕")
+			require.True(t, old.stopped)
+		})
+	}
+}
+
 func setupTryRecordCleanupTest(
 	t *testing.T,
 	parseFn func(ctx context.Context, streamInfo *live.StreamUrlInfo, l live.Live, file string) error,

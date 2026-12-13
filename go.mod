@@ -6,6 +6,7 @@ require (
 	github.com/Masterminds/semver/v3 v3.4.0
 	github.com/Masterminds/sprig v2.22.0+incompatible
 	github.com/Microsoft/go-winio v0.6.2
+	github.com/TarsCloud/TarsGo v1.4.6
 	github.com/alecthomas/kingpin v2.2.7-0.20180312062423-a39589180ebd+incompatible
 	github.com/andybalholm/brotli v1.1.0
 	github.com/bluenviron/mediacommon/v2 v2.7.2
