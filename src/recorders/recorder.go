@@ -246,19 +246,20 @@ func cleanupOrphanedDanmakuFiles(assFile string) {
 		return
 	}
 	dir := filepath.Dir(assFile)
-	base := utils.RecordingBase(filepath.Base(assFile))
-	entries, err := os.ReadDir(dir)
+	listing, err := utils.ReadRecordingDirectory(dir)
 	if err != nil {
 		return
 	}
-	videoBases := utils.RecordingVideoBases(entries)
-	for _, entry := range entries {
+	base := listing.Key(utils.RecordingBase(filepath.Base(assFile)))
+	partPrefix := listing.Key(base + "_PART")
+	videoBases := listing.VideoBases()
+	for _, entry := range listing.Entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.EqualFold(filepath.Ext(name), ".ass") {
 			continue
 		}
-		assBase := utils.RecordingBase(name)
-		if assBase != base && !strings.HasPrefix(assBase, base+"_PART") {
+		assBase := listing.Key(utils.RecordingBase(name))
+		if assBase != base && !strings.HasPrefix(assBase, partPrefix) {
 			continue
 		}
 		if !videoBases[assBase] {

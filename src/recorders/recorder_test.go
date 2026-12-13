@@ -1319,6 +1319,24 @@ func TestDanmakuWithExtensionlessRecording(t *testing.T) {
 	}
 }
 
+func TestDanmakuCleanupCase(t *testing.T) {
+	dir := t.TempDir()
+	video := filepath.Join(dir, "CLIP.01")
+	ass := filepath.Join(dir, "clip.01.ass")
+	require.NoError(t, os.WriteFile(video, []byte("FLV"), 0o600))
+	require.NoError(t, os.WriteFile(ass, nil, 0o600))
+	_, err := os.Stat(filepath.Join(dir, "clip.01"))
+	require.True(t, err == nil || os.IsNotExist(err))
+
+	cleanupOrphanedDanmakuFiles(ass)
+	if err == nil {
+		require.FileExists(t, ass, "该目录里大小写不同的名称指向同一录制")
+		require.NoError(t, os.Remove(video))
+		cleanupOrphanedDanmakuFiles(video + ".ass")
+	}
+	require.NoFileExists(t, ass)
+}
+
 func TestDanmakuRejectsUnrelatedFiles(t *testing.T) {
 	for _, tc := range []struct{ name, ass string }{
 		{"clip.txt", "clip.txt.ass"},

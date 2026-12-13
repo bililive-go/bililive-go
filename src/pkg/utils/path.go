@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"unicode/utf16"
 )
@@ -52,12 +53,58 @@ func RecordingVideoBase(path string) (string, bool) {
 	}
 }
 
-// RecordingVideoBases 从清理时已读取的目录中收集视频基名，按实际文件名匹配混合大小写的后缀。
-func RecordingVideoBases(entries []os.DirEntry) map[string]bool {
-	bases := make(map[string]bool)
+// RecordingDirectory 为同一次字幕清理提供目录快照和该目录的文件名匹配规则。
+type RecordingDirectory struct {
+	Entries    []os.DirEntry
+	ignoreCase bool
+}
+
+// ReadRecordingDirectory 用现有字幕的另一种后缀大小写探测目录，不创建临时文件。
+// 同一系统可能挂载不同的卷，不能按操作系统统一判断。
+func ReadRecordingDirectory(dir string) (RecordingDirectory, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return RecordingDirectory{}, err
+	}
+	d := RecordingDirectory{Entries: entries}
 	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(name), ".ass") {
+			continue
+		}
+		base := RecordingBase(name)
+		alternate := base + ".ass"
+		if alternate == name {
+			alternate = base + ".ASS"
+		}
+		_, err := os.Lstat(filepath.Join(dir, alternate))
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return RecordingDirectory{}, err
+		}
+		// 两种写法都出现在目录列表时，它们是不同的目录项。
+		d.ignoreCase = !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == alternate })
+		break
+	}
+	return d, nil
+}
+
+// Key 只用于匹配。打开和删除文件始终使用原始路径。
+func (d RecordingDirectory) Key(name string) string {
+	if d.ignoreCase {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
+// VideoBases 从已读取的目录中收集可关联弹幕的视频基名。
+func (d RecordingDirectory) VideoBases() map[string]bool {
+	bases := make(map[string]bool)
+	for _, entry := range d.Entries {
 		if base, ok := RecordingVideoBase(entry.Name()); ok && !entry.IsDir() {
-			bases[base] = true
+			bases[d.Key(base)] = true
 		}
 	}
 	return bases

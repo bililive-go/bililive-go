@@ -314,92 +314,66 @@ func (e *Executor) deleteMarkedFiles(files []FileInfo) []FileInfo {
 // allFiles: 原始文件列表（含已删除的视频），用于确定扫描目录
 // keptFiles: 保留的文件列表，用于检查 Pipeline 内的 .ass 文件
 func (e *Executor) cleanupOrphanedAssFiles(allFiles []FileInfo, keptFiles []FileInfo) []FileInfo {
-	// 从原始文件列表收集所有视频文件目录（即使视频已被删除）
-	videoBaseNames := map[string]bool{}
-	dirs := map[string]bool{}
+	// 按目录分组。视频可能已经删除，字幕也可能只存在于磁盘上。
+	byDirectory := map[string][]string{}
 	for _, f := range allFiles {
-		if base, ok := utils.RecordingVideoBase(f.Path); ok && f.Type == FileTypeVideo {
-			videoBaseNames[filepath.Clean(base)] = true
-			dirs[filepath.Dir(f.Path)] = true
+		if f.Type == FileTypeVideo || strings.EqualFold(filepath.Ext(f.Path), ".ass") {
+			dir := filepath.Dir(f.Path)
+			byDirectory[dir] = append(byDirectory[dir], filepath.Base(f.Path))
 		}
 	}
 
-	// 收集 Pipeline 中已知的 .ass 文件路径
-	knownAssFiles := map[string]bool{}
-	for _, f := range keptFiles {
-		if strings.ToLower(filepath.Ext(f.Path)) == ".ass" {
-			knownAssFiles[f.Path] = true
-		}
-	}
-
-	// 扫描目录中的 .ass 文件
-	// 通过视频基名匹配判断 .ass 是否属于本任务，避免误删其他任务或用户放置的字幕
-	for dir := range dirs {
-		entries, err := os.ReadDir(dir)
+	for dir, names := range byDirectory {
+		listing, err := utils.ReadRecordingDirectory(dir)
 		if err != nil {
+			e.logger.Warnf("pipeline cleanup: 无法读取录制目录 %s，跳过字幕清理: %v", dir, err)
 			continue
 		}
-		onDisk := utils.RecordingVideoBases(entries)
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			if strings.ToLower(filepath.Ext(entry.Name())) != ".ass" {
-				continue
-			}
-			assPath := filepath.Join(dir, entry.Name())
-			if knownAssFiles[assPath] {
-				continue // 已在 Pipeline 中处理
-			}
-			// 通过基名匹配判断是否属于本任务的视频文件
-			// （.ass 文件可能未被传入 Pipeline，不能依赖文件列表过滤）
-			base := utils.RecordingBase(entry.Name())
-			key := filepath.Join(dir, base)
-			if !videoBaseNames[key] {
-				continue // 基名不匹配任何本任务视频，跳过
-			}
-			if !onDisk[base] {
-				if err := os.Remove(assPath); err != nil {
-					if !os.IsNotExist(err) {
-						e.logger.Warnf("pipeline cleanup: 删除孤立 .ass 文件失败 %s: %v", assPath, err)
-					}
-				} else {
-					e.logger.Infof("pipeline cleanup: 已删除孤立 .ass 文件 %s（无关联视频）", assPath)
-				}
+		videoBaseNames := map[string]bool{}
+		knownAssFiles := map[string]bool{}
+		for _, name := range names {
+			if base, ok := utils.RecordingVideoBase(name); ok {
+				videoBaseNames[listing.Key(base)] = true
+			} else if strings.EqualFold(filepath.Ext(name), ".ass") {
+				knownAssFiles[listing.Key(name)] = true
 			}
 		}
-	}
 
-	// 处理 Pipeline 中的 .ass 文件
-	var kept []FileInfo
-	for _, f := range keptFiles {
-		ext := strings.ToLower(filepath.Ext(f.Path))
-		if ext == ".ass" {
-			// 先检查 .ass 是否还在磁盘上（可能已被 deleteMarkedFiles 删除）
-			if _, err := os.Stat(f.Path); os.IsNotExist(err) {
-				continue // 已被删除，不加入 kept
+		// 列表中的字幕和扫描发现的字幕共用一次判断，只有本任务的字幕才允许删除。
+		onDisk := listing.VideoBases()
+		for _, entry := range listing.Entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.EqualFold(filepath.Ext(name), ".ass") {
+				continue
 			}
-			dir := filepath.Dir(f.Path)
-			base := utils.RecordingBase(filepath.Base(f.Path))
-			key := filepath.Join(dir, base)
-			if !videoBaseNames[key] {
-				// 无关联视频文件，删除 .ass
-				if err := os.Remove(f.Path); err != nil {
-					if !os.IsNotExist(err) {
-						e.logger.Warnf("pipeline cleanup: 删除孤立 .ass 文件失败 %s: %v", f.Path, err)
-					}
-					kept = append(kept, f) // 删除失败则保留
-				} else {
-					e.logger.Infof("pipeline cleanup: 已删除孤立 .ass 文件 %s（无关联视频）", f.Path)
+			base := listing.Key(utils.RecordingBase(name))
+			if !videoBaseNames[base] && !knownAssFiles[listing.Key(name)] {
+				continue
+			}
+			if onDisk[base] {
+				continue
+			}
+			assPath := filepath.Join(dir, name)
+			if err := os.Remove(assPath); err != nil {
+				if !os.IsNotExist(err) {
+					e.logger.Warnf("pipeline cleanup: 删除孤立 .ass 文件失败 %s: %v", assPath, err)
 				}
 			} else {
-				kept = append(kept, f)
+				e.logger.Infof("pipeline cleanup: 已删除孤立 .ass 文件 %s（无关联视频）", assPath)
 			}
-		} else {
-			kept = append(kept, f)
 		}
 	}
 
+	// 仅从结果中移除确认已删除的字幕。目录读取或文件删除失败时保留记录。
+	var kept []FileInfo
+	for _, f := range keptFiles {
+		if strings.EqualFold(filepath.Ext(f.Path), ".ass") {
+			if _, err := os.Stat(f.Path); os.IsNotExist(err) {
+				continue
+			}
+		}
+		kept = append(kept, f)
+	}
 	return kept
 }
 
