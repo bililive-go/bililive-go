@@ -21,9 +21,10 @@ func TestBToolsNodeVersion(t *testing.T) {
 		{"旧版本二", "3.1.2-bgo.2", "", "v20.10.0", false},
 		{"4.1旧版", "4.1.0-bgo.1", "", "v22.23.4", false},
 		{"4.1 旧版二", "4.1.0-bgo.2", "", "v22.23.4", false},
-		{"新版本", "4.1.0-bgo.3", "", "v22.23.4", false},
-		{"匹配固定版本", "4.1.0-bgo.3", "v22.23.4", "v22.23.4", false},
-		{"拒绝旧运行时", "4.1.0-bgo.3", "v20.10.0", "", true},
+		{"4.1 旧版三", "4.1.0-bgo.3", "", "v22.23.4", false},
+		{"新版本", "4.1.0-bgo.4", "", "v22.23.4", false},
+		{"匹配固定版本", defaultBToolsVersion, "v22.23.4", "v22.23.4", false},
+		{"拒绝旧运行时", defaultBToolsVersion, "v20.10.0", "", true},
 		{"拒绝旧包配新运行时", "3.1.2-bgo.2", "v22.23.4", "", true},
 		{"未知版本保持选择", "custom", "", "", false},
 		{"开发版本保持选择", "dev", "v24.0.0", "", false},
@@ -78,9 +79,9 @@ func TestGetBToolsNodeSelection(t *testing.T) {
 	}{
 		{"4.1.0-bgo.1", "", "v22.23.4", false},
 		{"4.1.0-bgo.2", "", "v22.23.4", false},
-		{"4.1.0-bgo.3", "", "v22.23.4", false},
+		{defaultBToolsVersion, "", "v22.23.4", false},
 		{"3.1.2-bgo.2", "", "v20.10.0", false},
-		{"4.1.0-bgo.3", "v20.10.0", "", true},
+		{defaultBToolsVersion, "v20.10.0", "", true},
 		{"3.1.2-bgo.2", "v22.23.4", "", true},
 		{"dev", "", "", false},
 	} {
@@ -143,7 +144,7 @@ func TestBToolsReleaseConfiguration(t *testing.T) {
 		"linux":   {"amd64": "ubuntu-x64", "arm64": "ubuntu-arm64", "arm": "ubuntu-armv7"},
 		"windows": {"amd64": "windows-x64"},
 	}
-	for _, version := range []string{"4.1.0-bgo.1", "4.1.0-bgo.2", "4.1.0-bgo.3"} {
+	for _, version := range []string{"4.1.0-bgo.1", "4.1.0-bgo.2", "4.1.0-bgo.3", defaultBToolsVersion} {
 		btools := config["biliLive-tools"][version]
 		if string(btools.PathToEntry) != `"index.cjs"` {
 			t.Fatalf("%s 工具包入口应保持 index.cjs", version)
@@ -197,7 +198,7 @@ func TestGetBToolsNodeWithInstalledNode20(t *testing.T) {
 	if err != nil || selected.GetVersion() != "v20.10.0" {
 		t.Fatalf("测试前置条件应选中已有 Node20：%v", err)
 	}
-	for _, version := range []string{"4.1.0-bgo.3", "4.1.0-bgo.2", "4.1.0-bgo.1", "3.1.2-bgo.2"} {
+	for _, version := range []string{defaultBToolsVersion, "4.1.0-bgo.3", "4.1.0-bgo.2", "4.1.0-bgo.1", "3.1.2-bgo.2"} {
 		node, err := getBToolsNode(api, version)
 		if err != nil {
 			t.Fatal(err)
@@ -264,17 +265,19 @@ func TestBToolsUpgradeFromInstalledOldRelease(t *testing.T) {
 		readOnly                                  bool
 		nodePin                                   string
 	}{
-		{"旧版本一自动升级", "3.1.2-bgo.1", "", "4.1.0-bgo.3", "v22.23.4", false, ""},
-		{"旧版本二自动升级", "3.1.2-bgo.2", "", "4.1.0-bgo.3", "v22.23.4", false, ""},
-		{"4.1.0-bgo.1自动升级", "4.1.0-bgo.1", "", "4.1.0-bgo.3", "v22.23.4", false, ""},
-		{"4.1.0-bgo.2自动升级", "4.1.0-bgo.2", "", "4.1.0-bgo.3", "v22.23.4", false, ""},
+		{"旧版本一自动升级", "3.1.2-bgo.1", "", defaultBToolsVersion, "v22.23.4", false, ""},
+		{"旧版本二自动升级", "3.1.2-bgo.2", "", defaultBToolsVersion, "v22.23.4", false, ""},
+		{"4.1.0-bgo.1自动升级", "4.1.0-bgo.1", "", defaultBToolsVersion, "v22.23.4", false, ""},
+		{"4.1.0-bgo.2自动升级", "4.1.0-bgo.2", "", defaultBToolsVersion, "v22.23.4", false, ""},
+		{"4.1.0-bgo.3自动升级", "4.1.0-bgo.3", "", defaultBToolsVersion, "v22.23.4", false, ""},
+		{"固定4.1.0-bgo.3允许回退", "4.1.0-bgo.3", "4.1.0-bgo.3", "4.1.0-bgo.3", "v22.23.4", false, ""},
 		{"固定4.1.0-bgo.2允许回退", "4.1.0-bgo.2", "4.1.0-bgo.2", "4.1.0-bgo.2", "v22.23.4", false, ""},
-		{"只读旧包自动升级", "3.1.2-bgo.2", "", "4.1.0-bgo.3", "v22.23.4", true, ""},
+		{"只读旧包自动升级", "3.1.2-bgo.2", "", defaultBToolsVersion, "v22.23.4", true, ""},
 		{"固定旧版允许回退", "3.1.2-bgo.2", "3.1.2-bgo.2", "3.1.2-bgo.2", "v20.10.0", false, ""},
 		{"固定4.1.0-bgo.1允许回退", "4.1.0-bgo.1", "4.1.0-bgo.1", "4.1.0-bgo.1", "v22.23.4", false, ""},
-		{"固定新版忽略旧安装", "3.1.2-bgo.2", "4.1.0-bgo.3", "4.1.0-bgo.3", "v22.23.4", false, ""},
+		{"固定新版忽略旧安装", "3.1.2-bgo.2", defaultBToolsVersion, defaultBToolsVersion, "v22.23.4", false, ""},
 		{"不存在的固定版本保留原行为", "3.1.2-bgo.2", "missing-version", "3.1.2-bgo.2", "v20.10.0", false, ""},
-		{"旧Node固定冲突应报错", "3.1.2-bgo.2", "", "4.1.0-bgo.3", "", false, "v20.10.0"},
+		{"旧Node固定冲突应报错", "3.1.2-bgo.2", "", defaultBToolsVersion, "", false, "v20.10.0"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			api := setupBToolsSelectionTest(t)
@@ -313,7 +316,7 @@ func TestBToolsUpgradeFromInstalledOldRelease(t *testing.T) {
 			if err != nil || node.GetVersion() != tt.wantNode {
 				t.Fatalf("Node 版本选择不符合预期 %s：%v，%v", tt.wantNode, node, err)
 			}
-			if tt.wantTool == "4.1.0-bgo.3" && (btools.DoesToolExist() || node.DoesToolExist()) {
+			if tt.wantTool == defaultBToolsVersion && (btools.DoesToolExist() || node.DoesToolExist()) {
 				t.Fatal("新版工具包和 Node22 应进入下载分支，不能复用旧安装")
 			}
 			if !old.DoesToolExist() {
@@ -329,7 +332,7 @@ func TestBToolsUpgradeFromInstalledOldRelease(t *testing.T) {
 func TestBToolsSelectionPreservesCustomAndDevelopmentVersions(t *testing.T) {
 	t.Run("自定义已安装包", func(t *testing.T) {
 		api := setupBToolsSelectionTest(t)
-		custom := *api.GetConfig().ToolConfigs["biliLive-tools@4.1.0-bgo.3"]
+		custom := *api.GetConfig().ToolConfigs["biliLive-tools@"+defaultBToolsVersion]
 		custom.Version = "custom-bgo"
 		api.AddToolConfig(&custom)
 		installBToolsTestEntry(t, api, remotetools.GetRootFolder(), "biliLive-tools", custom.Version)
@@ -370,7 +373,7 @@ func TestBToolsSelectionPreservesCustomAndDevelopmentVersions(t *testing.T) {
 
 // 异常 API 返回值必须在选择器边界转成错误，不能传给调用方触发空指针。
 func TestBToolsRuntimeRejectsNil(t *testing.T) {
-	for _, version := range []string{"4.1.0-bgo.3", "custom"} {
+	for _, version := range []string{defaultBToolsVersion, "custom"} {
 		api := &fakeBToolsNodeAPI{returnNil: true}
 		if tool, err := getBToolsNode(api, version); tool != nil || err == nil {
 			t.Fatalf("%s: 空 Node 应返回错误，实际 %v, %v", version, tool, err)
@@ -379,7 +382,7 @@ func TestBToolsRuntimeRejectsNil(t *testing.T) {
 	if tool, err := getBTools(&fakeBToolsNodeAPI{returnNil: true}); tool != nil || err == nil {
 		t.Fatalf("空工具应返回错误，实际 %v, %v", tool, err)
 	}
-	for _, version := range []string{"3.1.2-bgo.1", "3.1.2-bgo.2", "4.1.0-bgo.1", "4.1.0-bgo.2"} {
+	for _, version := range []string{"3.1.2-bgo.1", "3.1.2-bgo.2", "4.1.0-bgo.1", "4.1.0-bgo.2", "4.1.0-bgo.3"} {
 		api := &nilUpgradeBToolsAPI{fakeBToolsNodeAPI: fakeBToolsNodeAPI{tool: &fakeBToolsRuntimeTool{version: version}}}
 		if tool, err := getBTools(api); tool != nil || err == nil {
 			t.Fatalf("%s: 空升级工具应返回错误，实际 %v, %v", version, tool, err)

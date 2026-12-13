@@ -14,7 +14,7 @@ const detail = {
 
 const streams = [
   { quality: 'origin', description: '原画', format: 'flv', width: 720, height: 1270 },
-  { quality: 'real_origin', description: '真原画', format: 'flv' },
+  { quality: 'real_origin', description: '真原画', format: 'flv', width: 1088, height: 1920 },
   { quality: 'real_origin', description: '真原画', format: 'flv', index: '1' },
   { quality: 'origin', description: '原画', format: 'hls' },
 ].map(s => ({
@@ -46,6 +46,7 @@ test('仅提醒房间按需获取候选，按画质筛选并保存真原画', as
   await panel.getByRole('combobox', { name: '线路' }).click();
   await page.locator('.ant-select-item-option-content').filter({ hasText: /^0$/ }).click();
   await expect(panel.getByText('筛选结果：1 / 4 个流')).toBeVisible();
+  await expect(panel.getByText('标称 1088×1920')).toBeVisible();
   await expect(panel.getByText('线路: 0')).toBeVisible();
   const request = page.waitForRequest(req => req.url().endsWith('/douyin-test/switchStream'));
   await panel.locator('.ant-list-item').filter({ hasText: '真原画（real_origin）' }).getByRole('button').click();

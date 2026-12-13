@@ -179,6 +179,17 @@ func parseStreamURL(raw string) *url.URL {
 	return u
 }
 
+// 两个维度都有效时才采用标称值，确保在 32 位平台及计算总像素时也不会溢出。
+func parseStreamResolution(resolution string) (int, int) {
+	w, h, _ := strings.Cut(resolution, "x")
+	width, wErr := strconv.ParseUint(w, 10, 31)
+	height, hErr := strconv.ParseUint(h, 10, 31)
+	if wErr != nil || hErr != nil || width == 0 || height == 0 {
+		return 0, 0
+	}
+	return int(width), int(height)
+}
+
 func (resp streamInfoResp) streamInfos() ([]*live.StreamUrlInfo, error) {
 	streams := make([]*live.StreamUrlInfo, 0, len(resp.Streams))
 	seen := make(map[string]bool)
@@ -209,9 +220,7 @@ func (resp streamInfoResp) streamInfos() ([]*live.StreamUrlInfo, error) {
 		if codec != "" {
 			attrs["codec"] = codec
 		}
-		w, h, _ := strings.Cut(s.Resolution, "x")
-		width, _ := strconv.Atoi(w)
-		height, _ := strconv.Atoi(h)
+		width, height := parseStreamResolution(s.Resolution)
 		streams = append(streams, &live.StreamUrlInfo{
 			Url: u, Name: s.Name, Description: s.Name, Quality: s.Quality, Format: s.Format,
 			Codec: codec, Width: width, Height: height, FrameRate: s.FPS, Bitrate: s.BitRate / 1000,

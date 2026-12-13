@@ -23,7 +23,7 @@ func TestDouyinStreamCandidates(t *testing.T) {
 			{"quality":"origin","name":"原画","format":"hls","url":"https://cdn/origin.m3u8"},
 			{"quality":"real_origin","format":"flv","url":"https://cdn/a.flv?only_audio=1"},
 			{"quality":"real_origin","format":"flv","url":"https://cdn/b.flv","onlyAudio":true},
-			{"quality":"real_origin","name":"真原画","format":"flv","url":"https://cdn/a.flv?sig=a%2Fb+c"},
+			{"quality":"real_origin","name":"真原画","format":"flv","url":"https://cdn/a.flv?sig=a%2Fb+c","resolution":"1088x1920"},
 			{"quality":"ao","name":"音频流","format":"flv","url":"https://cdn/a.flv?only_audio=1","onlyAudio":true},
 			{"quality":"hd","format":"hls","url":"invalid"},
 			{"quality":"ld","format":"flv","url":"rtmp://cdn/path"}
@@ -47,9 +47,19 @@ func TestDouyinStreamCandidates(t *testing.T) {
 	assert.Equal(t, "hls", got[1].AttributesForStreamSelect["format_name"])
 	assert.Equal(t, "real_origin", got[2].AttributesForStreamSelect["画质"])
 	assert.Equal(t, "真原画", got[2].Description)
+	assert.Equal(t, 1088, got[2].Width)
+	assert.Equal(t, 1920, got[2].Height)
 	assert.Equal(t, "https://cdn/a.flv?sig=a%2Fb+c", got[2].Url.String())
 	assert.Empty(t, got[2].Codec)
 	assert.Equal(t, "ao", got[3].Quality)
+}
+
+func TestInvalidDouyinResolution(t *testing.T) {
+	for _, raw := range []string{"", "0x720", "-640x480", "720x", "720xabc", "720x1280x2", "999999999999999999999x720"} {
+		w, h := parseStreamResolution(raw)
+		assert.Zero(t, w, raw)
+		assert.Zero(t, h, raw)
+	}
 }
 
 func TestDouyinLegacyStream(t *testing.T) {

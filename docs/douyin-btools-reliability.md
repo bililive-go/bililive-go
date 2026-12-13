@@ -40,7 +40,7 @@ biliLive-tools 的 `/bgo/live-info` 调用全局 `APILoadBalancer`。旧实现�
 
 ## 发布与验证范围
 
-[4.1.0-bgo.2](https://github.com/kira1928/biliLive-tools/releases/tag/4.1.0-bgo.2) 已包含上述熔断修复。当前默认工具为 [4.1.0-bgo.3](https://github.com/kira1928/biliLive-tools/releases/tag/4.1.0-bgo.3)，配套 Node.js v22.23.4。已安装的已知旧版会自动升级，显式固定的版本和自定义工具保持不变。
+[4.1.0-bgo.2](https://github.com/kira1928/biliLive-tools/releases/tag/4.1.0-bgo.2) 已包含上述熔断修复。当前默认工具为 [4.1.0-bgo.4](https://github.com/kira1928/biliLive-tools/releases/tag/4.1.0-bgo.4)，配套 Node.js v22.23.4。已安装的已知旧版会自动升级，显式固定的版本和自定义工具保持不变。
 
 回归测试使用可控的并发请求、虚拟时间及本地 HTTP 服务，不依赖真实抖音房间。覆盖迟到失败、迟到成功、探测并发、重置隔离、取消、正常下播、端点去重和错误脱敏。
 
@@ -59,9 +59,9 @@ stream_preference:
     format_name: flv
 ```
 
-- 默认优先选择原画 FLV（`origin`）。`ao` 是音频流，仅在明确选择时使用。
+- 未设置选流偏好时优先真原画（`real_origin`）。仅当两档标称宽高都有效且原画（`origin`）的总像素数更大时，默认选择原画。同档位优先分辨率较高的线路，像素数相同时优先 FLV。`ao` 是音频流，仅在明确选择时使用。
 - 本地工具接口 `GET /bgo/stream-info?platform=douyin&roomId={房间号}&streams=1` 在保留 `stream` 的同时返回 `streams`，每项包含 `quality`、`name`、`format`、`url`、`onlyAudio` 和可选的编码、分辨率、码率及帧率。旧工具只有 `stream` 时仍可录制默认流。
-- 真原画（`real_origin`）通常从 `ao` 地址移除 `only_audio=1` 得到。分辨率、编码和码率以实际探测为准，真原画和原画可能具有相同的分辨率。
+- 真原画（`real_origin`）通常从 `ao` 地址移除 `only_audio=1` 得到。缺少独立的分辨率时，工具使用房间的 `stream_url.extra.width` 和 `height` 作为真原画的标称宽高。选流时无需额外连接直播流，实际分辨率、编码和码率以录制探测为准。
 - 真原画启动探测限时 6 秒。FLV 在同一条连接上等待首帧，最多缓存 8 MiB，已读字节会继续交给下载器。HLS 检查首个媒体段中的 H.264 或 H.265 视频数据，TS 最多读取前 512 KiB，fMP4 最多读取 8 MiB，并按初始化段的轨道 ID 匹配视频样本。仅有视频轨声明或编码参数无法通过检查。
 - 探测失败或下载器退出时本次录制没有非空产出，会优先回退到原画 FLV。用户主动停止、取消录制或已经有本次产出时不会回退。
 
