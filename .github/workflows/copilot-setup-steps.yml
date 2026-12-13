@@ -25,10 +25,17 @@ jobs:
     # You can define any steps you want, and they will run before the agent starts.
     # If you do not check out your code, Copilot will do this for you.
     steps:
-      - name: Install Chinese fonts
+      - name: Install Chinese fonts and FFmpeg
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y fonts-noto-cjk
+          # 两个包都来自 Ubuntu。只在本步骤使用系统源，避免第三方源的 403 中断审查。
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [[ ! -s "$sources" ]]; then
+            sources=/etc/apt/sources.list
+          fi
+          ubuntu_only=(-o "Dir::Etc::sourcelist=$sources" -o "Dir::Etc::sourceparts=-")
+          sudo apt-get "${ubuntu_only[@]}" update
+          sudo apt-get "${ubuntu_only[@]}" install -y fonts-noto-cjk ffmpeg
 
       - name: Checkout code
         uses: actions/checkout@v5
@@ -48,9 +55,6 @@ jobs:
 
       - name: Verify Go version
         run: go version
-
-      - name: Install ffmpeg
-        run: sudo apt-get install -y ffmpeg
 
       - name: Install golangci-lint
         uses: golangci/golangci-lint-action@v6
