@@ -58,7 +58,6 @@ const (
 	fixFlvMultiPartIndexSuffix = "001"
 	convertMp4TempPrefix       = ".converting_"
 	burnSubtitlesTempPrefix    = ".burning_"
-	burnSubtitlesOutputSuffix  = ".burned"
 )
 
 // fastFailThreshold 判断一次尝试是否真的拉到了流：解析持续时间短于它就按"秒退"处理。
@@ -487,10 +486,7 @@ func candidateOutputFilePathsForValidation(
 	}
 
 	if onRecordFinished.BurnSubtitles {
-		mkvPath := replaceFileExt(pipelineInputPath, ".mkv")
-		if strings.EqualFold(filepath.Ext(pipelineInputPath), ".mkv") {
-			mkvPath = appendFileNameSuffix(mkvPath, burnSubtitlesOutputSuffix)
-		}
+		mkvPath := utils.BurnedVideoPath(pipelineInputPath)
 		addCandidate(prependFileNamePrefix(mkvPath, burnSubtitlesTempPrefix))
 		pipelineInputPath = mkvPath
 	}

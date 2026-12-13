@@ -94,3 +94,17 @@ func TestRecordingPath(t *testing.T) {
 		}
 	}
 }
+
+func TestBurnedVideoPath(t *testing.T) {
+	for source, want := range map[string]string{
+		"clip.01":     "clip.01.mkv",
+		"clip.01.flv": "clip.01.mkv",
+		"clip.01.mkv": "clip.01.burned.mkv",
+		"clip.01.MKV": "clip.01.burned.mkv",
+		"clip.01.MkV": "clip.01.burned.mkv",
+	} {
+		if got := BurnedVideoPath(source); got != want {
+			t.Errorf("烧录 %q 得到路径 %q，期望 %q", source, got, want)
+		}
+	}
+}

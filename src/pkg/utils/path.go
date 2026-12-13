@@ -32,6 +32,15 @@ func RecordingBase(path string) string {
 	return strings.TrimSuffix(path, RecordingExt(path))
 }
 
+// BurnedVideoPath 供路径预检和字幕烧录共用。即使文件系统忽略大小写，成品也必须与源文件分开。
+func BurnedVideoPath(source string) string {
+	base := RecordingBase(source)
+	if strings.EqualFold(filepath.Ext(source), ".mkv") {
+		return base + ".burned.mkv"
+	}
+	return base + ".mkv"
+}
+
 // RecordingVideoBase 只为可关联弹幕的视频返回基名，排除封面、文本和字幕本身。
 func RecordingVideoBase(path string) (string, bool) {
 	ext := RecordingExt(path)
