@@ -1272,6 +1272,104 @@ func (s *stubDanmakuRecorder) IsRunning() bool                                  
 func (s *stubDanmakuRecorder) GetStatus() map[string]interface{}                     { return nil }
 func (s *stubDanmakuRecorder) SetBroadcastCallback(danmaku.DanmakuBroadcastCallback) {}
 
+func TestStartDanmakuRecorderOutputPath(t *testing.T) {
+	for _, tc := range []struct{ video, ass string }{
+		{"recording", "recording.ass"},
+		{filepath.Join("v1.0", "recording"), filepath.Join("v1.0", "recording.ass")},
+		{"recording.01", "recording.01.ass"},
+		{"live.2023.10.01", "live.2023.10.01.ass"},
+		{"recording.01.flv", "recording.01.ass"},
+	} {
+		t.Run(tc.video, func(t *testing.T) {
+			l := livemock.NewMockLive(gomock.NewController(t))
+			l.EXPECT().GetOptions().Return(nil).AnyTimes()
+			l.EXPECT().GetLogger().Return(livelogger.New(0, nil)).AnyTimes()
+			l.EXPECT().GetRawUrl().Return("https://live.douyin.com/123").AnyTimes()
+			l.EXPECT().GetLiveId().Return(types.LiveID("douyin-test")).AnyTimes()
+			r := &recorder{Live: l}
+			r.startDanmakuRecorder(t.Context(), tc.video, "抖音", configs.ResolvedConfig{},
+				func(_, _, file string, _ configs.DanmakuConfig, _ *logrus.Entry) danmakuRecorder {
+					return &stubDanmakuRecorder{outputFile: file}
+				})
+			require.NotNil(t, r.danmakuRec)
+			require.Equal(t, tc.ass, r.danmakuRec.OutputFile())
+		})
+	}
+}
+
+func TestDanmakuWithExtensionlessRecording(t *testing.T) {
+	for _, name := range []string{"clip", "clip.01", "live.2023.10.01"} {
+		t.Run(name, func(t *testing.T) {
+			video := filepath.Join(t.TempDir(), name)
+			ass := video + ".ass"
+			require.NoError(t, os.WriteFile(video, []byte("FLV"), 0o600))
+			require.NoError(t, os.WriteFile(ass, []byte("[Script Info]"), 0o600))
+			cleanupOrphanedDanmakuFiles(ass)
+			require.FileExists(t, ass, "快速断流时应保留已有录制的弹幕")
+
+			files := []notify.RecordingFileDetail{{Name: name}, {Name: name + ".ass"}}
+			assert.Equal(t, files, filterOrphanedAssFromDetails(files))
+			assert.Empty(t, filterOrphanedAssFromDetails(files[1:]))
+
+			require.NoError(t, os.Remove(video))
+			require.NoError(t, os.Mkdir(video, 0o700))
+			cleanupOrphanedDanmakuFiles(ass)
+			assert.NoFileExists(t, ass, "同名目录不能当作录制文件")
+		})
+	}
+}
+
+func TestFilterOrphanedAssFromDetailsCase(t *testing.T) {
+	for _, name := range []string{"CLIP.01.flv", "CLIP.01", "CLIP.01.MKV"} {
+		t.Run(name, func(t *testing.T) {
+			video := notify.RecordingFileDetail{Name: name, Size: 1024, Uploaded: true}
+			subtitle := notify.RecordingFileDetail{Name: "clip.01.Ass", Size: 128}
+			files := []notify.RecordingFileDetail{
+				subtitle, {Name: "clip.02.ass"}, video, {Name: "clip.ASS"},
+			}
+			// 视频可能已经上传。保留匹配字幕的原始写法、元数据和顺序，不能串到别的编号。
+			assert.Equal(t, []notify.RecordingFileDetail{subtitle, video}, filterOrphanedAssFromDetails(files))
+		})
+	}
+}
+
+func TestDanmakuCleanupCase(t *testing.T) {
+	dir := t.TempDir()
+	video := filepath.Join(dir, "CLIP.01")
+	ass := filepath.Join(dir, "clip.01.ass")
+	require.NoError(t, os.WriteFile(video, []byte("FLV"), 0o600))
+	require.NoError(t, os.WriteFile(ass, nil, 0o600))
+	_, err := os.Stat(filepath.Join(dir, "clip.01"))
+	require.True(t, err == nil || os.IsNotExist(err))
+
+	cleanupOrphanedDanmakuFiles(ass)
+	if err == nil {
+		require.FileExists(t, ass, "该目录里大小写不同的名称指向同一录制")
+		require.NoError(t, os.Remove(video))
+		cleanupOrphanedDanmakuFiles(video + ".ass")
+	}
+	require.NoFileExists(t, ass)
+}
+
+func TestDanmakuRejectsUnrelatedFiles(t *testing.T) {
+	for _, tc := range []struct{ name, ass string }{
+		{"clip.txt", "clip.txt.ass"},
+		{"clip.jpg", "clip.jpg.ass"},
+		{"clip.02", "clip.01.ass"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			name, ass := tc.name, tc.ass
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("data"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, ass), nil, 0o600))
+			cleanupOrphanedDanmakuFiles(filepath.Join(dir, ass))
+			assert.NoFileExists(t, filepath.Join(dir, ass))
+			files := []notify.RecordingFileDetail{{Name: name}, {Name: ass}}
+			assert.Equal(t, files[:1], filterOrphanedAssFromDetails(files))
+		})
+	}
+}
+
 type huyaLiveWithUID struct {
 	live.Live
 	uid string

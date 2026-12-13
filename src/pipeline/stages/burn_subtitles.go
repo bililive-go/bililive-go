@@ -105,15 +105,7 @@ func (s *BurnSubtitlesStage) Execute(ctx *pipeline.PipelineContext, input []pipe
 			continue
 		}
 
-		// 确定输出文件名（.mkv）
-		ext := strings.ToLower(filepath.Ext(file.Path))
-		base := strings.TrimSuffix(file.Path, ext)
-		outputPath := base + ".mkv"
-
-		// 如果输出路径与输入路径相同（已经是 .mkv），使用临时名
-		if outputPath == file.Path {
-			outputPath = base + ".burned.mkv"
-		}
+		outputPath := utils.BurnedVideoPath(file.Path)
 
 		// 临时文件路径
 		dir := filepath.Dir(outputPath)
@@ -215,7 +207,7 @@ func (s *BurnSubtitlesStage) Execute(ctx *pipeline.PipelineContext, input []pipe
 		}
 
 		// 可选：标记源视频文件为可删除（由 Executor 在管道全部成功后统一删除）
-		if s.deleteSource && file.Path != outputPath {
+		if s.deleteSource && !strings.EqualFold(file.Path, outputPath) {
 			file.Deletable = true
 			s.logs += fmt.Sprintf("已标记源视频文件待删除: %s\n", file.Path)
 			ctx.Logger.Infof("已标记源视频文件待删除: %s", file.Path)
@@ -231,8 +223,7 @@ func (s *BurnSubtitlesStage) Execute(ctx *pipeline.PipelineContext, input []pipe
 
 // findAssFile 查找与视频文件同名的 .ass 字幕文件
 func (s *BurnSubtitlesStage) findAssFile(videoPath string) string {
-	ext := strings.ToLower(filepath.Ext(videoPath))
-	base := strings.TrimSuffix(videoPath, ext)
+	base := utils.RecordingBase(videoPath)
 	assPath := base + ".ass"
 	if _, err := os.Stat(assPath); err == nil {
 		return assPath

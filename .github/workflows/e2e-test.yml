@@ -54,19 +54,28 @@ jobs:
           path: test-output/.appdata
           key: bililive-tools-${{ runner.os }}-v1
       
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      
       - name: Install Node dependencies
         run: yarn install --frozen-lockfile
-      
+
+      - name: Install FFmpeg and Playwright dependencies
+        shell: bash
+        run: |
+          # Playwright 也会通过 sudo 调用 apt-get。仅在本步骤内使用 Ubuntu 源，
+          # 避免无关的第三方源返回 403 时中断依赖安装。
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [[ ! -s "$sources" ]]; then
+            sources=/etc/apt/sources.list
+          fi
+          config=$(sudo mktemp /etc/apt/apt.conf.d/99-bgo-XXXXXX)
+          trap 'sudo unlink "$config"' EXIT
+          printf 'Dir::Etc::sourcelist "%s";\nDir::Etc::sourceparts "-";\n' "$sources" | sudo tee "$config" >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          npx playwright install-deps chromium
+
       - name: Install Playwright browsers
         if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: npx playwright install --with-deps chromium
-      
-      - name: Install Playwright deps only
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
+        run: npx playwright install chromium
       
       - name: Pre-download osrp-stream-tester
         run: go install github.com/kira1928/osrp-stream-tester/cmd/stream-tester@latest

@@ -58,7 +58,6 @@ const (
 	fixFlvMultiPartIndexSuffix = "001"
 	convertMp4TempPrefix       = ".converting_"
 	burnSubtitlesTempPrefix    = ".burning_"
-	burnSubtitlesOutputSuffix  = ".burned"
 )
 
 // fastFailThreshold 判断一次尝试是否真的拉到了流：解析持续时间短于它就按"秒退"处理。
@@ -114,7 +113,7 @@ func detectStreamFormat(format string, u *url.URL) string {
 
 // replaceFileExt 安全替换输出文件的扩展名；无扩展名时直接追加，兼容任意长度后缀及带点目录路径。
 func replaceFileExt(fileName, ext string) string {
-	return strings.TrimSuffix(fileName, filepath.Ext(fileName)) + ext
+	return utils.RecordingBase(fileName) + ext
 }
 
 // for test
@@ -239,9 +238,6 @@ func cloneLiveInfoForPostProcess(info *live.Info) *live.Info {
 	return &cloned
 }
 
-// videoExtensions 用于匹配弹幕文件对应的视频文件
-var videoExtensions = []string{".flv", ".mkv", ".ts", ".mp4"}
-
 // cleanupOrphanedDanmakuFiles 清理没有对应视频文件的 ASS 弹幕文件。
 // 视频流快速失败时（如 404），弹幕录制器可能已创建 .ass 文件但视频未生成，
 // 遗留的孤立 .ass 文件会在前端显示为无效录制，需要清理。
@@ -250,34 +246,24 @@ func cleanupOrphanedDanmakuFiles(assFile string) {
 		return
 	}
 	dir := filepath.Dir(assFile)
-	base := strings.TrimSuffix(filepath.Base(assFile), ".ass")
-
-	entries, err := os.ReadDir(dir)
+	listing, err := utils.ReadRecordingDirectory(dir)
 	if err != nil {
 		return
 	}
-	for _, entry := range entries {
-		if entry.IsDir() {
+	base := listing.Key(utils.RecordingBase(filepath.Base(assFile)))
+	partPrefix := listing.Key(base + "_PART")
+	videoBases := listing.VideoBases()
+	for _, entry := range listing.Entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(name), ".ass") {
 			continue
 		}
-		name := entry.Name()
-		ext := strings.ToLower(filepath.Ext(name))
-		if ext == ".ass" {
-			assBase := strings.TrimSuffix(name, ".ass")
-			if assBase != base && !strings.HasPrefix(assBase, base+"_PART") {
-				continue
-			}
-			// 检查是否有同名视频文件
-			hasVideo := false
-			for _, vext := range videoExtensions {
-				if _, err := os.Stat(filepath.Join(dir, assBase+vext)); err == nil {
-					hasVideo = true
-					break
-				}
-			}
-			if !hasVideo {
-				os.Remove(filepath.Join(dir, name))
-			}
+		assBase := listing.Key(utils.RecordingBase(name))
+		if assBase != base && !strings.HasPrefix(assBase, partPrefix) {
+			continue
+		}
+		if !videoBases[assBase] {
+			os.Remove(filepath.Join(dir, name))
 		}
 	}
 }
@@ -501,10 +487,7 @@ func candidateOutputFilePathsForValidation(
 	}
 
 	if onRecordFinished.BurnSubtitles {
-		mkvPath := replaceFileExt(pipelineInputPath, ".mkv")
-		if strings.EqualFold(filepath.Ext(pipelineInputPath), ".mkv") {
-			mkvPath = appendFileNameSuffix(mkvPath, burnSubtitlesOutputSuffix)
-		}
+		mkvPath := utils.BurnedVideoPath(pipelineInputPath)
 		addCandidate(prependFileNamePrefix(mkvPath, burnSubtitlesTempPrefix))
 		pipelineInputPath = mkvPath
 	}
@@ -1596,7 +1579,7 @@ func (r *recorder) clearDanmakuRecorder() {
 // startDanmakuRecorder 解析房间 ID 并启动当前分段的弹幕录制器。
 func (r *recorder) startDanmakuRecorder(ctx context.Context, fileName, platform string, resolvedConfig configs.ResolvedConfig, factory danmakuRecorderFactory) {
 	r.clearDanmakuRecorder()
-	assFile := strings.TrimSuffix(fileName, filepath.Ext(fileName)) + ".ass"
+	assFile := replaceFileExt(fileName, ".ass")
 	cookies := extractCookiesString(r.Live)
 
 	var roomID string
@@ -2087,21 +2070,18 @@ func collectSourceNames(sourceNames map[string]bool, fileSets ...[]pipeline.File
 // 当 DAA/executor 删除了视频但 .ass 从 recordedFiles 加入 merged 时，
 // 需要清理这些孤立的 .ass，避免通知误显为本地保留
 func filterOrphanedAssFromDetails(details []notify.RecordingFileDetail) []notify.RecordingFileDetail {
-	videoExts := map[string]bool{".flv": true, ".mp4": true, ".mkv": true, ".ts": true}
+	// 摘要只有文件名，文件也可能已上传并从本地删除。仅在摘要内忽略基名大小写，
+	// 保留原始显示名称，不影响磁盘清理按目录匹配的规则。
 	videoBases := map[string]bool{}
 	for _, d := range details {
-		ext := strings.ToLower(filepath.Ext(d.Name))
-		if videoExts[ext] {
-			base := strings.TrimSuffix(d.Name, ext)
-			videoBases[base] = true
+		if base, ok := utils.RecordingVideoBase(d.Name); ok {
+			videoBases[strings.ToLower(base)] = true
 		}
 	}
 	var result []notify.RecordingFileDetail
 	for _, d := range details {
-		ext := strings.ToLower(filepath.Ext(d.Name))
-		if ext == ".ass" {
-			base := strings.TrimSuffix(d.Name, ".ass")
-			if !videoBases[base] {
+		if strings.EqualFold(filepath.Ext(d.Name), ".ass") {
+			if !videoBases[strings.ToLower(utils.RecordingBase(d.Name))] {
 				continue // 无关联视频，跳过
 			}
 		}

@@ -251,6 +251,11 @@ func (p *Parser) ParseLiveStream(ctx context.Context, streamUrlInfo *live.Stream
 
 	args = append(args, p.videoSplitArgs(live)...)
 
+	// 自定义模板可以不写扩展名。保留原路径，显式使用默认录制模板的 FLV 封装。
+	// HLS 和纯音频输出由录制器分别指定 .ts 和 .aac。
+	if utils.RecordingExt(file) == "" && !p.audioOnly {
+		args = append(args, "-f", "flv")
+	}
 	args = append(args, file)
 
 	// p.cmd operations need p.cmdLock

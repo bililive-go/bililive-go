@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -770,4 +771,80 @@ func TestGetLiveRefreshDouyinStreams(t *testing.T) {
 	assert.Contains(t, body, "real_origin")
 	assert.Contains(t, body, "available_stream_attributes")
 	assert.NotContains(t, body, "secret")
+}
+
+func setupRecordingFiles(t *testing.T, names ...string) func(string) string {
+	t.Helper()
+	prev := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(prev) })
+	cfg := configs.NewConfig()
+	cfg.OutPutPath = t.TempDir()
+	configs.SetCurrentConfig(cfg)
+	file := func(name string) string { return filepath.Join(cfg.OutPutPath, name) }
+	for _, name := range names {
+		require.NoError(t, os.WriteFile(file(name), []byte(name), 0o600))
+	}
+	return file
+}
+
+func listedSubtitles(t *testing.T) map[string]string {
+	t.Helper()
+	list := httptest.NewRecorder()
+	getFileInfo(list, httptest.NewRequest(http.MethodGet, "/", nil))
+	var response struct {
+		Files []struct {
+			Name         string `json:"name"`
+			SubtitleFile string `json:"subtitle_file"`
+		} `json:"files"`
+	}
+	require.NoError(t, json.Unmarshal(list.Body.Bytes(), &response))
+	files := make(map[string]string)
+	for _, f := range response.Files {
+		files[f.Name] = f.SubtitleFile
+	}
+	require.Len(t, files, len(response.Files))
+	return files
+}
+
+func TestGetFileInfoSubtitleCase(t *testing.T) {
+	file := setupRecordingFiles(t, "CLIP.01.flv", "clip.01.Ass", "clip.02.ass")
+
+	// 目录忽略大小写时应关联字幕，并返回磁盘上原始的文件名。
+	_, err := os.Stat(file("clip.01.flv"))
+	if err == nil {
+		require.Equal(t, map[string]string{"CLIP.01.flv": "clip.01.Ass"}, listedSubtitles(t))
+		return
+	}
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Equal(t, map[string]string{"CLIP.01.flv": ""}, listedSubtitles(t))
+
+	// 两份仅大小写不同的录制可以并存，各自只能匹配自己的字幕。
+	for _, name := range []string{"clip.01.flv", "CLIP.01.ass"} {
+		require.NoError(t, os.WriteFile(file(name), []byte(name), 0o600))
+	}
+	require.Equal(t, map[string]string{
+		"CLIP.01.flv": "CLIP.01.ass",
+		"clip.01.flv": "clip.01.Ass",
+	}, listedSubtitles(t))
+}
+
+func TestNumberedRecordingSubtitle(t *testing.T) {
+	file := setupRecordingFiles(t, "clip.01", "clip.01.ass", "clip.ass")
+
+	// 列表隐藏独立字幕文件，同时存在 clip.ass 时也必须匹配完整编号。
+	require.Equal(t, map[string]string{"clip.01": "clip.01.ass"}, listedSubtitles(t))
+
+	// 文件列表重命名时沿用原文件最后一段，字幕必须与最终路径匹配。
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(`{"new_name":"new"}`))
+	renameFile(httptest.NewRecorder(), mux.SetURLVars(req, map[string]string{"path": "clip.01"}))
+	require.FileExists(t, file("new.01"))
+	require.FileExists(t, file("new.01.ass"))
+	require.NoFileExists(t, file("clip.01.ass"))
+	require.FileExists(t, file("clip.ass"))
+
+	req = httptest.NewRequest(http.MethodDelete, "/", nil)
+	deleteFile(httptest.NewRecorder(), mux.SetURLVars(req, map[string]string{"path": "new.01"}))
+	require.NoFileExists(t, file("new.01"))
+	require.NoFileExists(t, file("new.01.ass"))
+	require.FileExists(t, file("clip.ass"))
 }

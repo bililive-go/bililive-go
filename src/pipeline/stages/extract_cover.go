@@ -12,6 +12,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/pipeline"
 	"github.com/bililive-go/bililive-go/src/pkg/metadata"
 	"github.com/bililive-go/bililive-go/src/pkg/openlist"
+	"github.com/bililive-go/bililive-go/src/pkg/utils"
 	"github.com/bililive-go/bililive-go/src/tools"
 )
 
@@ -186,11 +187,11 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 		assAdded := map[string]bool{}
 		var discovered []pipeline.FileInfo
 		for _, f := range input {
-			ext := strings.ToLower(filepath.Ext(f.Path))
-			if ext != ".flv" && ext != ".mp4" && ext != ".mkv" && ext != ".ts" {
+			base, ok := utils.RecordingVideoBase(f.Path)
+			if !ok || f.Type != pipeline.FileTypeVideo {
 				continue
 			}
-			assPath := strings.TrimSuffix(f.Path, ext) + ".ass"
+			assPath := base + ".ass"
 			if assAdded[assPath] {
 				continue
 			}
@@ -367,11 +368,11 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 			//   但 delete_all 意图是删除所有文件，应包含字幕）
 			assAdded := map[string]bool{}
 			for _, f := range output {
-				ext := strings.ToLower(filepath.Ext(f.Path))
-				if ext != ".flv" && ext != ".mp4" && ext != ".mkv" && ext != ".ts" {
+				base, ok := utils.RecordingVideoBase(f.Path)
+				if !ok || f.Type != pipeline.FileTypeVideo {
 					continue
 				}
-				assPath := strings.TrimSuffix(f.Path, ext) + ".ass"
+				assPath := base + ".ass"
 				if assAdded[assPath] {
 					continue
 				}
@@ -435,11 +436,11 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 				if !uploadedIndices[i] {
 					continue // 仅处理已上传成功的视频文件
 				}
-				ext := strings.ToLower(filepath.Ext(f.Path))
-				if ext != ".flv" && ext != ".mp4" && ext != ".mkv" && ext != ".ts" {
+				base, ok := utils.RecordingVideoBase(f.Path)
+				if !ok || f.Type != pipeline.FileTypeVideo {
 					continue
 				}
-				assPath := strings.TrimSuffix(f.Path, ext) + ".ass"
+				assPath := base + ".ass"
 				if _, err := os.Stat(assPath); err == nil {
 					alreadyInOutput := false
 					for _, of := range output {

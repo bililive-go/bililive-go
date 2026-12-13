@@ -431,3 +431,86 @@ func TestExecute_StaleDeletableFromDB_ClearedOnFailure(t *testing.T) {
 	assert.FileExists(t, file1, "数据库残留标记应被清除，文件保留")
 	assert.FileExists(t, file2, "数据库残留标记应被清除，文件保留")
 }
+
+func TestCleanupOrphanedAssFilesNumberedRecording(t *testing.T) {
+	dir := t.TempDir()
+	video := createTempFile(t, dir, "clip.01")
+	ass := createTempFile(t, dir, "clip.01.ass")
+	other := createTempFile(t, dir, "clip.ass")
+	task := []FileInfo{NewVideoFileInfo(video)}
+	executor := NewExecutor(nil)
+	executor.cleanupOrphanedAssFiles(task, task)
+	require.FileExists(t, ass)
+
+	require.NoError(t, os.Remove(video))
+	replacement := createTempFile(t, dir, "clip.01.Mp4")
+	executor.cleanupOrphanedAssFiles(task, nil)
+	require.FileExists(t, ass, "转换后仍有同编号的视频")
+	require.NoError(t, os.Remove(replacement))
+	executor.cleanupOrphanedAssFiles(task, nil)
+	require.NoFileExists(t, ass)
+	require.FileExists(t, other, "不应删除其他录制的字幕")
+}
+
+func TestCleanupOrphanedAssFilesCase(t *testing.T) {
+	dir := t.TempDir()
+	video := createTempFile(t, dir, "CLIP.01.flv")
+	ass := createTempFile(t, dir, "clip.01.Ass")
+	other := createTempFile(t, dir, "clip.02.ass")
+	// 以测试目录实际的查找结果为准，同一系统可挂载不同类型的卷。
+	_, err := os.Stat(filepath.Join(dir, "clip.01.flv"))
+	require.True(t, err == nil || os.IsNotExist(err))
+	ignoreCase := err == nil
+	task := []FileInfo{NewVideoFileInfo(video)}
+	executor := NewExecutor(nil)
+
+	executor.cleanupOrphanedAssFiles(task, task)
+	require.FileExists(t, ass, "视频仍存在或字幕属于其他任务")
+	require.NoError(t, os.Remove(video))
+	executor.cleanupOrphanedAssFiles(task, nil)
+	if ignoreCase {
+		require.NoFileExists(t, ass, "应删除本任务残留的字幕")
+	} else {
+		require.FileExists(t, ass, "小写文件属于其他任务")
+	}
+	require.FileExists(t, other)
+}
+
+func TestCleanupOrphanedAssFilesKeptCase(t *testing.T) {
+	dir := t.TempDir()
+	video := createTempFile(t, dir, "CLIP.01.flv")
+	ass := createTempFile(t, dir, "clip.01.ass")
+	_, err := os.Stat(filepath.Join(dir, "clip.01.flv"))
+	require.True(t, err == nil || os.IsNotExist(err))
+	if os.IsNotExist(err) {
+		// 区分大小写时两个录制可并存，本任务也有自己的字幕。
+		createTempFile(t, dir, "CLIP.01.ass")
+	}
+	task := []FileInfo{NewVideoFileInfo(video), {Path: ass, Type: FileTypeOther}}
+	kept := NewExecutor(nil).cleanupOrphanedAssFiles(task, task)
+	if err == nil {
+		require.Equal(t, task, kept)
+		require.FileExists(t, ass)
+		require.NoError(t, os.Remove(video))
+		require.Empty(t, NewExecutor(nil).cleanupOrphanedAssFiles(task, task[1:]))
+		require.NoFileExists(t, ass)
+	} else {
+		require.Equal(t, task[:1], kept)
+		require.NoFileExists(t, ass)
+		require.FileExists(t, filepath.Join(dir, "CLIP.01.ass"))
+	}
+}
+
+func TestCleanupOrphanedAssFilesDistinctCase(t *testing.T) {
+	dir := t.TempDir()
+	upper := createTempFile(t, dir, "clip.01.ASS")
+	lower := filepath.Join(dir, "clip.01.ass")
+	if _, err := os.Stat(lower); err == nil {
+		t.Skip("当前目录不允许仅大小写不同的两个字幕共存")
+	}
+	createTempFile(t, dir, "clip.01.ass")
+	task := []FileInfo{NewVideoFileInfo(filepath.Join(dir, "CLIP.01.flv"))}
+	NewExecutor(nil).cleanupOrphanedAssFiles(task, nil)
+	require.FileExists(t, upper)
+	require.FileExists(t, lower)
+}

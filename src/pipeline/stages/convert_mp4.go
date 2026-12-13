@@ -95,7 +95,7 @@ func (s *ConvertMp4Stage) Execute(ctx *pipeline.PipelineContext, input []pipelin
 		}
 
 		// 确定输出文件名
-		base := strings.TrimSuffix(file.Path, ext)
+		base := utils.RecordingBase(file.Path)
 		outputPath := base + ".mp4"
 
 		// 临时文件路径

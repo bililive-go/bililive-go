@@ -2,8 +2,10 @@ package utils
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"unicode/utf16"
 )
@@ -15,6 +17,98 @@ const (
 	windowsMaxDirPathLength   = 247
 	windowsMaxComponentLength = 255
 )
+
+// RecordingExt 返回录制文件的扩展名。模板末尾的纯数字是编号或日期的一部分，
+// 如 clip.01 和 live.2023.10.01 都没有扩展名，而 clip.01.flv 的扩展名为 .flv。
+func RecordingExt(path string) string {
+	ext := filepath.Ext(path)
+	if len(ext) > 1 && strings.Trim(ext[1:], "0123456789") == "" {
+		return ""
+	}
+	return ext
+}
+
+// RecordingBase 去掉录制扩展名，保留目录和编号，供字幕、封面和转封装共用。
+func RecordingBase(path string) string {
+	return strings.TrimSuffix(path, RecordingExt(path))
+}
+
+// BurnedVideoPath 供路径预检和字幕烧录共用。即使文件系统忽略大小写，成品也必须与源文件分开。
+func BurnedVideoPath(source string) string {
+	base := RecordingBase(source)
+	if strings.EqualFold(filepath.Ext(source), ".mkv") {
+		return base + ".burned.mkv"
+	}
+	return base + ".mkv"
+}
+
+// RecordingVideoBase 只为可关联弹幕的视频返回基名，排除封面、文本和字幕本身。
+func RecordingVideoBase(path string) (string, bool) {
+	ext := RecordingExt(path)
+	switch strings.ToLower(ext) {
+	case ".flv", ".mkv", ".ts", ".mp4", "":
+		return strings.TrimSuffix(path, ext), true
+	default:
+		return "", false
+	}
+}
+
+// RecordingDirectory 为文件列表和字幕清理提供目录快照及文件名匹配规则。
+type RecordingDirectory struct {
+	Entries    []os.DirEntry
+	ignoreCase bool
+}
+
+// ReadRecordingDirectory 用现有字幕的另一种后缀大小写探测目录，不创建临时文件。
+// 探测失败时返回已读目录和错误，列表仍可精确匹配，清理操作应跳过该目录。
+func ReadRecordingDirectory(dir string) (RecordingDirectory, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return RecordingDirectory{}, err
+	}
+	d := RecordingDirectory{Entries: entries}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(name), ".ass") {
+			continue
+		}
+		base := RecordingBase(name)
+		alternate := base + ".ass"
+		if alternate == name {
+			alternate = base + ".ASS"
+		}
+		_, err := os.Lstat(filepath.Join(dir, alternate))
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return d, err
+		}
+		// 两种写法都出现在目录列表时，它们是不同的目录项。
+		d.ignoreCase = !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == alternate })
+		break
+	}
+	return d, nil
+}
+
+// Key 只用于匹配。打开和删除文件始终使用原始路径。
+func (d RecordingDirectory) Key(name string) string {
+	if d.ignoreCase {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
+// VideoBases 从已读取的目录中收集可关联弹幕的视频基名。
+func (d RecordingDirectory) VideoBases() map[string]bool {
+	bases := make(map[string]bool)
+	for _, entry := range d.Entries {
+		if base, ok := RecordingVideoBase(entry.Name()); ok && !entry.IsDir() {
+			bases[d.Key(base)] = true
+		}
+	}
+	return bases
+}
 
 // ValidateOutputFilePath 在 Windows 上检查输出文件路径是否能被资源管理器等
 // 仍受传统 MAX_PATH 限制的程序可靠处理。其他平台不施加 Windows 路径限制。

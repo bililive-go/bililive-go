@@ -77,3 +77,34 @@ func TestValidateOutputFilePathOnCurrentPlatform(t *testing.T) {
 		t.Fatalf("普通输出路径不应校验失败: %v", err)
 	}
 }
+
+func TestRecordingPath(t *testing.T) {
+	for _, tc := range []struct{ path, base, ext string }{
+		{"room", "room", ""},
+		{"v1.0/room.01", "v1.0/room.01", ""},
+		{"live.2023.10.01", "live.2023.10.01", ""},
+		{"room.01.FLV", "room.01", ".FLV"},
+		{"room.01.ts", "room.01", ".ts"},
+		{"room.01.txt", "room.01", ".txt"},
+		{"room.1a", "room", ".1a"},
+		{"room.", "room", "."},
+	} {
+		if base, ext := RecordingBase(tc.path), RecordingExt(tc.path); base != tc.base || ext != tc.ext {
+			t.Errorf("路径 %q 拆分为 %q 和 %q，期望 %q 和 %q", tc.path, base, ext, tc.base, tc.ext)
+		}
+	}
+}
+
+func TestBurnedVideoPath(t *testing.T) {
+	for source, want := range map[string]string{
+		"clip.01":     "clip.01.mkv",
+		"clip.01.flv": "clip.01.mkv",
+		"clip.01.mkv": "clip.01.burned.mkv",
+		"clip.01.MKV": "clip.01.burned.mkv",
+		"clip.01.MkV": "clip.01.burned.mkv",
+	} {
+		if got := BurnedVideoPath(source); got != want {
+			t.Errorf("烧录 %q 得到路径 %q，期望 %q", source, got, want)
+		}
+	}
+}
