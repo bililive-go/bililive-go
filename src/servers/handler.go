@@ -3206,8 +3206,8 @@ func getFileInfo(writer http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	files, err := os.ReadDir(absPath)
-	if err != nil {
+	listing, err := utils.ReadRecordingDirectory(absPath)
+	if err != nil && listing.Entries == nil {
 		writeJSON(writer, commonResp{
 			ErrMsg: "获取目录失败",
 		})
@@ -3223,21 +3223,21 @@ func getFileInfo(writer http.ResponseWriter, r *http.Request) {
 		Uploaded     bool   `json:"uploaded,omitempty"`
 	}
 
-	// First pass: separate ASS files and build base-name -> ASS file map
-	assFiles := make(map[string]string) // baseName (no ext) -> ass filename
+	// 按目录的大小写规则建立索引，返回给前端的字幕名保留磁盘上的原始写法。
+	assFiles := make(map[string]string)
 	type fileEntry struct {
 		dir  os.DirEntry
 		info os.FileInfo
 	}
 	var validFiles []fileEntry
-	for _, file := range files {
+	for _, file := range listing.Entries {
 		info, err := file.Info()
 		if err != nil {
 			continue
 		}
 		name := file.Name()
-		if !file.IsDir() && strings.HasSuffix(strings.ToLower(name), ".ass") {
-			assFiles[utils.RecordingBase(name)] = name
+		if !file.IsDir() && strings.EqualFold(filepath.Ext(name), ".ass") {
+			assFiles[listing.Key(utils.RecordingBase(name))] = name
 		} else {
 			validFiles = append(validFiles, fileEntry{dir: file, info: info})
 		}
@@ -3254,7 +3254,7 @@ func getFileInfo(writer http.ResponseWriter, r *http.Request) {
 		if !fe.dir.IsDir() {
 			jf.Size = fe.info.Size()
 			// 与字幕生成使用相同的基名，避免 clip.01 误关联到 clip.ass。
-			jf.SubtitleFile = assFiles[utils.RecordingBase(jf.Name)]
+			jf.SubtitleFile = assFiles[listing.Key(utils.RecordingBase(jf.Name))]
 			// Check if this file has been uploaded to cloud
 			relPath := fe.dir.Name()
 			if path != "" {

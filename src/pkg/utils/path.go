@@ -53,14 +53,14 @@ func RecordingVideoBase(path string) (string, bool) {
 	}
 }
 
-// RecordingDirectory 为同一次字幕清理提供目录快照和该目录的文件名匹配规则。
+// RecordingDirectory 为文件列表和字幕清理提供目录快照及文件名匹配规则。
 type RecordingDirectory struct {
 	Entries    []os.DirEntry
 	ignoreCase bool
 }
 
 // ReadRecordingDirectory 用现有字幕的另一种后缀大小写探测目录，不创建临时文件。
-// 同一系统可能挂载不同的卷，不能按操作系统统一判断。
+// 探测失败时返回已读目录和错误，列表仍可精确匹配，清理操作应跳过该目录。
 func ReadRecordingDirectory(dir string) (RecordingDirectory, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -82,7 +82,7 @@ func ReadRecordingDirectory(dir string) (RecordingDirectory, error) {
 			break
 		}
 		if err != nil {
-			return RecordingDirectory{}, err
+			return d, err
 		}
 		// 两种写法都出现在目录列表时，它们是不同的目录项。
 		d.ignoreCase = !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.Name() == alternate })
