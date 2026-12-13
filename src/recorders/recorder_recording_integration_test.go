@@ -175,6 +175,14 @@ func TestTryRecordNativeHTTPOutput(t *testing.T) {
 // TestTryRecordFFmpegMediaOutput 验证真实 recorder 与 FFmpeg parser 的媒体产物。
 // 工具缺失时明确跳过；CI 可用 BGO_REQUIRE_MEDIA_TESTS=1 禁止静默跳过。
 func TestTryRecordFFmpegMediaOutput(t *testing.T) {
+	for _, name := range []string{"recording.flv", "recording"} {
+		t.Run(name, func(t *testing.T) {
+			testFFmpegMediaOutput(t, name)
+		})
+	}
+}
+
+func testFFmpegMediaOutput(t *testing.T, fileName string) {
 	isolateRecordingTestProxyEnv(t)
 	ffmpegPath, ffprobePath := requireMediaTools(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -211,7 +219,7 @@ func TestTryRecordFFmpegMediaOutput(t *testing.T) {
 	defer restore()
 	cfg := configs.GetCurrentConfig()
 	cfg.OutPutPath = t.TempDir()
-	cfg.OutputTmpl = "recording.flv"
+	cfg.OutputTmpl = fileName
 	cfg.FfmpegPath = ffmpegPath
 	cfg.Feature.DownloaderType = configs.DownloaderFFmpeg
 	cfg.Feature.EnableFlvProxySegment = false
@@ -268,7 +276,7 @@ func TestTryRecordFFmpegMediaOutput(t *testing.T) {
 	if strings.Contains(logger.GetLogs(), "failed to parse live stream") {
 		t.Fatalf("真实 FFmpeg 录制失败: %s", logger.GetLogs())
 	}
-	output := filepath.Join(cfg.OutPutPath, "recording.flv")
+	output := filepath.Join(cfg.OutPutPath, fileName)
 	stat, err := os.Stat(output)
 	if err != nil || stat.Size() == 0 {
 		t.Fatalf("未产生非空录制文件: %v", err)

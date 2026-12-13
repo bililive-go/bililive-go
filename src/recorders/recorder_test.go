@@ -1272,6 +1272,52 @@ func (s *stubDanmakuRecorder) IsRunning() bool                                  
 func (s *stubDanmakuRecorder) GetStatus() map[string]interface{}                     { return nil }
 func (s *stubDanmakuRecorder) SetBroadcastCallback(danmaku.DanmakuBroadcastCallback) {}
 
+func TestStartDanmakuRecorderOutputPath(t *testing.T) {
+	for _, tc := range []struct{ video, ass string }{
+		{"recording", "recording.ass"},
+		{filepath.Join("v1.0", "recording"), filepath.Join("v1.0", "recording.ass")},
+		{"recording.01.flv", "recording.01.ass"},
+	} {
+		t.Run(tc.video, func(t *testing.T) {
+			l := livemock.NewMockLive(gomock.NewController(t))
+			l.EXPECT().GetOptions().Return(nil).AnyTimes()
+			l.EXPECT().GetLogger().Return(livelogger.New(0, nil)).AnyTimes()
+			l.EXPECT().GetRawUrl().Return("https://live.douyin.com/123").AnyTimes()
+			l.EXPECT().GetLiveId().Return(types.LiveID("douyin-test")).AnyTimes()
+			r := &recorder{Live: l}
+			r.startDanmakuRecorder(t.Context(), tc.video, "抖音", configs.ResolvedConfig{},
+				func(_, _, file string, _ configs.DanmakuConfig, _ *logrus.Entry) danmakuRecorder {
+					return &stubDanmakuRecorder{outputFile: file}
+				})
+			require.NotNil(t, r.danmakuRec)
+			require.Equal(t, tc.ass, r.danmakuRec.OutputFile())
+		})
+	}
+}
+
+func TestDanmakuWithExtensionlessRecording(t *testing.T) {
+	dir := t.TempDir()
+	video := filepath.Join(dir, "clip")
+	ass := video + ".ass"
+	require.NoError(t, os.WriteFile(video, []byte("FLV"), 0o600))
+	require.NoError(t, os.WriteFile(ass, []byte("[Script Info]"), 0o600))
+	require.NoError(t, os.WriteFile(video+"_PART001.txt", []byte("备注"), 0o600))
+	require.NoError(t, os.WriteFile(video+"_PART001.txt.ass", nil, 0o600))
+
+	cleanupOrphanedDanmakuFiles(ass)
+	assert.FileExists(t, ass, "快速断流时已有无扩展名的录制文件，应保留弹幕")
+	assert.NoFileExists(t, video+"_PART001.txt.ass", "带后缀的同名文件不能当作无扩展名录制")
+
+	files := []notify.RecordingFileDetail{{Name: "clip"}, {Name: "clip.ass"}}
+	assert.Equal(t, files, filterOrphanedAssFromDetails(files))
+	assert.Empty(t, filterOrphanedAssFromDetails(files[1:]))
+
+	require.NoError(t, os.Remove(video))
+	require.NoError(t, os.Mkdir(video, 0o700))
+	cleanupOrphanedDanmakuFiles(ass)
+	assert.NoFileExists(t, ass, "同名目录不能当作录制文件")
+}
+
 type huyaLiveWithUID struct {
 	live.Live
 	uid string

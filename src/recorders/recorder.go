@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -239,8 +240,8 @@ func cloneLiveInfoForPostProcess(info *live.Info) *live.Info {
 	return &cloned
 }
 
-// videoExtensions 用于匹配弹幕文件对应的视频文件
-var videoExtensions = []string{".flv", ".mkv", ".ts", ".mp4"}
+// 弹幕清理和录制摘要都要识别自定义模板生成的无扩展名视频。
+var videoExtensions = []string{".flv", ".mkv", ".ts", ".mp4", ""}
 
 // cleanupOrphanedDanmakuFiles 清理没有对应视频文件的 ASS 弹幕文件。
 // 视频流快速失败时（如 404），弹幕录制器可能已创建 .ass 文件但视频未生成，
@@ -270,7 +271,11 @@ func cleanupOrphanedDanmakuFiles(assFile string) {
 			// 检查是否有同名视频文件
 			hasVideo := false
 			for _, vext := range videoExtensions {
-				if _, err := os.Stat(filepath.Join(dir, assBase+vext)); err == nil {
+				// clip.01.ass 的视频应是 clip.01.flv 等，clip.01 本身已有扩展名。
+				if vext == "" && filepath.Ext(assBase) != "" {
+					continue
+				}
+				if _, _, ok := statOutputFile(filepath.Join(dir, assBase+vext)); ok {
 					hasVideo = true
 					break
 				}
@@ -1596,7 +1601,7 @@ func (r *recorder) clearDanmakuRecorder() {
 // startDanmakuRecorder 解析房间 ID 并启动当前分段的弹幕录制器。
 func (r *recorder) startDanmakuRecorder(ctx context.Context, fileName, platform string, resolvedConfig configs.ResolvedConfig, factory danmakuRecorderFactory) {
 	r.clearDanmakuRecorder()
-	assFile := strings.TrimSuffix(fileName, filepath.Ext(fileName)) + ".ass"
+	assFile := replaceFileExt(fileName, ".ass")
 	cookies := extractCookiesString(r.Live)
 
 	var roomID string
@@ -2087,20 +2092,19 @@ func collectSourceNames(sourceNames map[string]bool, fileSets ...[]pipeline.File
 // 当 DAA/executor 删除了视频但 .ass 从 recordedFiles 加入 merged 时，
 // 需要清理这些孤立的 .ass，避免通知误显为本地保留
 func filterOrphanedAssFromDetails(details []notify.RecordingFileDetail) []notify.RecordingFileDetail {
-	videoExts := map[string]bool{".flv": true, ".mp4": true, ".mkv": true, ".ts": true}
 	videoBases := map[string]bool{}
 	for _, d := range details {
-		ext := strings.ToLower(filepath.Ext(d.Name))
-		if videoExts[ext] {
+		ext := filepath.Ext(d.Name)
+		if slices.Contains(videoExtensions, strings.ToLower(ext)) {
 			base := strings.TrimSuffix(d.Name, ext)
 			videoBases[base] = true
 		}
 	}
 	var result []notify.RecordingFileDetail
 	for _, d := range details {
-		ext := strings.ToLower(filepath.Ext(d.Name))
-		if ext == ".ass" {
-			base := strings.TrimSuffix(d.Name, ".ass")
+		ext := filepath.Ext(d.Name)
+		if strings.EqualFold(ext, ".ass") {
+			base := strings.TrimSuffix(d.Name, ext)
 			if !videoBases[base] {
 				continue // 无关联视频，跳过
 			}
