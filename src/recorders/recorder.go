@@ -2070,18 +2070,18 @@ func collectSourceNames(sourceNames map[string]bool, fileSets ...[]pipeline.File
 // 当 DAA/executor 删除了视频但 .ass 从 recordedFiles 加入 merged 时，
 // 需要清理这些孤立的 .ass，避免通知误显为本地保留
 func filterOrphanedAssFromDetails(details []notify.RecordingFileDetail) []notify.RecordingFileDetail {
+	// 摘要只有文件名，文件也可能已上传并从本地删除。仅在摘要内忽略基名大小写，
+	// 保留原始显示名称，不影响磁盘清理按目录匹配的规则。
 	videoBases := map[string]bool{}
 	for _, d := range details {
 		if base, ok := utils.RecordingVideoBase(d.Name); ok {
-			videoBases[base] = true
+			videoBases[strings.ToLower(base)] = true
 		}
 	}
 	var result []notify.RecordingFileDetail
 	for _, d := range details {
-		ext := filepath.Ext(d.Name)
-		if strings.EqualFold(ext, ".ass") {
-			base := strings.TrimSuffix(d.Name, ext)
-			if !videoBases[base] {
+		if strings.EqualFold(filepath.Ext(d.Name), ".ass") {
+			if !videoBases[strings.ToLower(utils.RecordingBase(d.Name))] {
 				continue // 无关联视频，跳过
 			}
 		}

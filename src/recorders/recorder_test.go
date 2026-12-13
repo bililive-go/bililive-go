@@ -1319,6 +1319,20 @@ func TestDanmakuWithExtensionlessRecording(t *testing.T) {
 	}
 }
 
+func TestFilterOrphanedAssFromDetailsCase(t *testing.T) {
+	for _, name := range []string{"CLIP.01.flv", "CLIP.01", "CLIP.01.MKV"} {
+		t.Run(name, func(t *testing.T) {
+			video := notify.RecordingFileDetail{Name: name, Size: 1024, Uploaded: true}
+			subtitle := notify.RecordingFileDetail{Name: "clip.01.Ass", Size: 128}
+			files := []notify.RecordingFileDetail{
+				subtitle, {Name: "clip.02.ass"}, video, {Name: "clip.ASS"},
+			}
+			// 视频可能已经上传。保留匹配字幕的原始写法、元数据和顺序，不能串到别的编号。
+			assert.Equal(t, []notify.RecordingFileDetail{subtitle, video}, filterOrphanedAssFromDetails(files))
+		})
+	}
+}
+
 func TestDanmakuCleanupCase(t *testing.T) {
 	dir := t.TempDir()
 	video := filepath.Join(dir, "CLIP.01")
