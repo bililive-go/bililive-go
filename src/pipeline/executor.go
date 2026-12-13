@@ -12,6 +12,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/pkg/metadata"
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
+	"github.com/bililive-go/bililive-go/src/pkg/utils"
 	"github.com/sirupsen/logrus"
 )
 
@@ -317,12 +318,9 @@ func (e *Executor) cleanupOrphanedAssFiles(allFiles []FileInfo, keptFiles []File
 	videoBaseNames := map[string]bool{}
 	dirs := map[string]bool{}
 	for _, f := range allFiles {
-		ext := strings.ToLower(filepath.Ext(f.Path))
-		if ext == ".flv" || ext == ".mp4" || ext == ".mkv" || ext == ".ts" {
-			dir := filepath.Dir(f.Path)
-			base := strings.TrimSuffix(filepath.Base(f.Path), ext)
-			videoBaseNames[filepath.Join(dir, base)] = true
-			dirs[dir] = true
+		if base, ok := utils.RecordingVideoBase(f.Path); ok && f.Type == FileTypeVideo {
+			videoBaseNames[filepath.Clean(base)] = true
+			dirs[filepath.Dir(f.Path)] = true
 		}
 	}
 
@@ -341,6 +339,7 @@ func (e *Executor) cleanupOrphanedAssFiles(allFiles []FileInfo, keptFiles []File
 		if err != nil {
 			continue
 		}
+		onDisk := utils.RecordingVideoBases(entries)
 		for _, entry := range entries {
 			if entry.IsDir() {
 				continue
@@ -354,20 +353,12 @@ func (e *Executor) cleanupOrphanedAssFiles(allFiles []FileInfo, keptFiles []File
 			}
 			// 通过基名匹配判断是否属于本任务的视频文件
 			// （.ass 文件可能未被传入 Pipeline，不能依赖文件列表过滤）
-			base := strings.TrimSuffix(entry.Name(), ".ass")
+			base := utils.RecordingBase(entry.Name())
 			key := filepath.Join(dir, base)
 			if !videoBaseNames[key] {
 				continue // 基名不匹配任何本任务视频，跳过
 			}
-			// 检查磁盘上是否有同名视频文件
-			hasVideo := false
-			for _, ext := range []string{".flv", ".mp4", ".mkv", ".ts"} {
-				if _, err := os.Stat(key + ext); err == nil {
-					hasVideo = true
-					break
-				}
-			}
-			if !hasVideo {
+			if !onDisk[base] {
 				if err := os.Remove(assPath); err != nil {
 					if !os.IsNotExist(err) {
 						e.logger.Warnf("pipeline cleanup: 删除孤立 .ass 文件失败 %s: %v", assPath, err)
@@ -389,7 +380,7 @@ func (e *Executor) cleanupOrphanedAssFiles(allFiles []FileInfo, keptFiles []File
 				continue // 已被删除，不加入 kept
 			}
 			dir := filepath.Dir(f.Path)
-			base := strings.TrimSuffix(filepath.Base(f.Path), ".ass")
+			base := utils.RecordingBase(filepath.Base(f.Path))
 			key := filepath.Join(dir, base)
 			if !videoBaseNames[key] {
 				// 无关联视频文件，删除 .ass

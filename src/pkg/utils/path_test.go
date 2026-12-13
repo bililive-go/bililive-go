@@ -77,3 +77,20 @@ func TestValidateOutputFilePathOnCurrentPlatform(t *testing.T) {
 		t.Fatalf("普通输出路径不应校验失败: %v", err)
 	}
 }
+
+func TestRecordingPath(t *testing.T) {
+	for _, tc := range []struct{ path, base, ext string }{
+		{"room", "room", ""},
+		{"v1.0/room.01", "v1.0/room.01", ""},
+		{"live.2023.10.01", "live.2023.10.01", ""},
+		{"room.01.FLV", "room.01", ".FLV"},
+		{"room.01.ts", "room.01", ".ts"},
+		{"room.01.txt", "room.01", ".txt"},
+		{"room.1a", "room", ".1a"},
+		{"room.", "room", "."},
+	} {
+		if base, ext := RecordingBase(tc.path), RecordingExt(tc.path); base != tc.base || ext != tc.ext {
+			t.Errorf("路径 %q 拆分为 %q 和 %q，期望 %q 和 %q", tc.path, base, ext, tc.base, tc.ext)
+		}
+	}
+}

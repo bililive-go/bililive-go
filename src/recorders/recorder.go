@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -115,7 +114,7 @@ func detectStreamFormat(format string, u *url.URL) string {
 
 // replaceFileExt 安全替换输出文件的扩展名；无扩展名时直接追加，兼容任意长度后缀及带点目录路径。
 func replaceFileExt(fileName, ext string) string {
-	return strings.TrimSuffix(fileName, filepath.Ext(fileName)) + ext
+	return utils.RecordingBase(fileName) + ext
 }
 
 // for test
@@ -240,9 +239,6 @@ func cloneLiveInfoForPostProcess(info *live.Info) *live.Info {
 	return &cloned
 }
 
-// 弹幕清理和录制摘要都要识别自定义模板生成的无扩展名视频。
-var videoExtensions = []string{".flv", ".mkv", ".ts", ".mp4", ""}
-
 // cleanupOrphanedDanmakuFiles 清理没有对应视频文件的 ASS 弹幕文件。
 // 视频流快速失败时（如 404），弹幕录制器可能已创建 .ass 文件但视频未生成，
 // 遗留的孤立 .ass 文件会在前端显示为无效录制，需要清理。
@@ -251,38 +247,23 @@ func cleanupOrphanedDanmakuFiles(assFile string) {
 		return
 	}
 	dir := filepath.Dir(assFile)
-	base := strings.TrimSuffix(filepath.Base(assFile), ".ass")
-
+	base := utils.RecordingBase(filepath.Base(assFile))
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
+	videoBases := utils.RecordingVideoBases(entries)
 	for _, entry := range entries {
-		if entry.IsDir() {
+		name := entry.Name()
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(name), ".ass") {
 			continue
 		}
-		name := entry.Name()
-		ext := strings.ToLower(filepath.Ext(name))
-		if ext == ".ass" {
-			assBase := strings.TrimSuffix(name, ".ass")
-			if assBase != base && !strings.HasPrefix(assBase, base+"_PART") {
-				continue
-			}
-			// 检查是否有同名视频文件
-			hasVideo := false
-			for _, vext := range videoExtensions {
-				// clip.01.ass 的视频应是 clip.01.flv 等，clip.01 本身已有扩展名。
-				if vext == "" && filepath.Ext(assBase) != "" {
-					continue
-				}
-				if _, _, ok := statOutputFile(filepath.Join(dir, assBase+vext)); ok {
-					hasVideo = true
-					break
-				}
-			}
-			if !hasVideo {
-				os.Remove(filepath.Join(dir, name))
-			}
+		assBase := utils.RecordingBase(name)
+		if assBase != base && !strings.HasPrefix(assBase, base+"_PART") {
+			continue
+		}
+		if !videoBases[assBase] {
+			os.Remove(filepath.Join(dir, name))
 		}
 	}
 }
@@ -2094,9 +2075,7 @@ func collectSourceNames(sourceNames map[string]bool, fileSets ...[]pipeline.File
 func filterOrphanedAssFromDetails(details []notify.RecordingFileDetail) []notify.RecordingFileDetail {
 	videoBases := map[string]bool{}
 	for _, d := range details {
-		ext := filepath.Ext(d.Name)
-		if slices.Contains(videoExtensions, strings.ToLower(ext)) {
-			base := strings.TrimSuffix(d.Name, ext)
+		if base, ok := utils.RecordingVideoBase(d.Name); ok {
 			videoBases[base] = true
 		}
 	}

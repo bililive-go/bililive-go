@@ -3381,8 +3381,8 @@ func renameFile(writer http.ResponseWriter, r *http.Request) {
 
 	// 同步重命名关联的 ASS 弹幕文件
 	if !info.IsDir() {
-		oldBase := strings.TrimSuffix(oldAbsPath, filepath.Ext(oldAbsPath))
-		newBase := strings.TrimSuffix(newAbsPath, filepath.Ext(newAbsPath))
+		oldBase := utils.RecordingBase(oldAbsPath)
+		newBase := utils.RecordingBase(newAbsPath)
 		oldAss := oldBase + ".ass"
 		newAss := newBase + ".ass"
 		if _, err := os.Stat(oldAss); err == nil {
@@ -3441,7 +3441,7 @@ func deleteFile(writer http.ResponseWriter, r *http.Request) {
 
 	// 删除关联的 ASS 弹幕文件
 	if !isDir {
-		assPath := strings.TrimSuffix(absPath, filepath.Ext(absPath)) + ".ass"
+		assPath := utils.RecordingBase(absPath) + ".ass"
 		if _, err := os.Stat(assPath); err == nil {
 			os.Remove(assPath)
 		}
@@ -3544,8 +3544,8 @@ func batchRenameFiles(writer http.ResponseWriter, r *http.Request) {
 			results = append(results, Result{Path: path, Success: true, Message: "成功"})
 			// 同步重命名关联的 ASS 弹幕文件
 			if !info.IsDir() {
-				oldBase := strings.TrimSuffix(oldAbsPath, filepath.Ext(oldAbsPath))
-				newBase := strings.TrimSuffix(newAbsPath, filepath.Ext(newAbsPath))
+				oldBase := utils.RecordingBase(oldAbsPath)
+				newBase := utils.RecordingBase(newAbsPath)
 				oldAss := oldBase + ".ass"
 				newAss := newBase + ".ass"
 				if _, err := os.Stat(oldAss); err == nil {
@@ -3618,7 +3618,7 @@ func batchDeleteFiles(writer http.ResponseWriter, r *http.Request) {
 
 		// 删除关联的 ASS 弹幕文件
 		if !isDir {
-			assPath := strings.TrimSuffix(absPath, filepath.Ext(absPath)) + ".ass"
+			assPath := utils.RecordingBase(absPath) + ".ass"
 			if _, err := os.Stat(assPath); err == nil {
 				os.Remove(assPath)
 			}

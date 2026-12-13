@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -770,4 +771,30 @@ func TestGetLiveRefreshDouyinStreams(t *testing.T) {
 	assert.Contains(t, body, "real_origin")
 	assert.Contains(t, body, "available_stream_attributes")
 	assert.NotContains(t, body, "secret")
+}
+
+func TestNumberedRecordingSubtitle(t *testing.T) {
+	prev := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(prev) })
+	cfg := configs.NewConfig()
+	cfg.OutPutPath = t.TempDir()
+	configs.SetCurrentConfig(cfg)
+	file := func(name string) string { return filepath.Join(cfg.OutPutPath, name) }
+	for _, name := range []string{"clip.01", "clip.01.ass", "clip.ass"} {
+		require.NoError(t, os.WriteFile(file(name), []byte(name), 0o600))
+	}
+
+	// 文件列表重命名时沿用原文件最后一段，字幕必须与最终路径匹配。
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(`{"new_name":"new"}`))
+	renameFile(httptest.NewRecorder(), mux.SetURLVars(req, map[string]string{"path": "clip.01"}))
+	require.FileExists(t, file("new.01"))
+	require.FileExists(t, file("new.01.ass"))
+	require.NoFileExists(t, file("clip.01.ass"))
+	require.FileExists(t, file("clip.ass"))
+
+	req = httptest.NewRequest(http.MethodDelete, "/", nil)
+	deleteFile(httptest.NewRecorder(), mux.SetURLVars(req, map[string]string{"path": "new.01"}))
+	require.NoFileExists(t, file("new.01"))
+	require.NoFileExists(t, file("new.01.ass"))
+	require.FileExists(t, file("clip.ass"))
 }

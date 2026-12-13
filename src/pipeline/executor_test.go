@@ -431,3 +431,23 @@ func TestExecute_StaleDeletableFromDB_ClearedOnFailure(t *testing.T) {
 	assert.FileExists(t, file1, "数据库残留标记应被清除，文件保留")
 	assert.FileExists(t, file2, "数据库残留标记应被清除，文件保留")
 }
+
+func TestCleanupOrphanedAssFilesNumberedRecording(t *testing.T) {
+	dir := t.TempDir()
+	video := createTempFile(t, dir, "clip.01")
+	ass := createTempFile(t, dir, "clip.01.ass")
+	other := createTempFile(t, dir, "clip.ass")
+	task := []FileInfo{NewVideoFileInfo(video)}
+	executor := NewExecutor(nil)
+	executor.cleanupOrphanedAssFiles(task, task)
+	require.FileExists(t, ass)
+
+	require.NoError(t, os.Remove(video))
+	replacement := createTempFile(t, dir, "clip.01.Mp4")
+	executor.cleanupOrphanedAssFiles(task, nil)
+	require.FileExists(t, ass, "转换后仍有同编号的视频")
+	require.NoError(t, os.Remove(replacement))
+	executor.cleanupOrphanedAssFiles(task, nil)
+	require.NoFileExists(t, ass)
+	require.FileExists(t, other, "不应删除其他录制的字幕")
+}

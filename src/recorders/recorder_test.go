@@ -1276,6 +1276,8 @@ func TestStartDanmakuRecorderOutputPath(t *testing.T) {
 	for _, tc := range []struct{ video, ass string }{
 		{"recording", "recording.ass"},
 		{filepath.Join("v1.0", "recording"), filepath.Join("v1.0", "recording.ass")},
+		{"recording.01", "recording.01.ass"},
+		{"live.2023.10.01", "live.2023.10.01.ass"},
 		{"recording.01.flv", "recording.01.ass"},
 	} {
 		t.Run(tc.video, func(t *testing.T) {
@@ -1296,26 +1298,44 @@ func TestStartDanmakuRecorderOutputPath(t *testing.T) {
 }
 
 func TestDanmakuWithExtensionlessRecording(t *testing.T) {
-	dir := t.TempDir()
-	video := filepath.Join(dir, "clip")
-	ass := video + ".ass"
-	require.NoError(t, os.WriteFile(video, []byte("FLV"), 0o600))
-	require.NoError(t, os.WriteFile(ass, []byte("[Script Info]"), 0o600))
-	require.NoError(t, os.WriteFile(video+"_PART001.txt", []byte("备注"), 0o600))
-	require.NoError(t, os.WriteFile(video+"_PART001.txt.ass", nil, 0o600))
+	for _, name := range []string{"clip", "clip.01", "live.2023.10.01"} {
+		t.Run(name, func(t *testing.T) {
+			video := filepath.Join(t.TempDir(), name)
+			ass := video + ".ass"
+			require.NoError(t, os.WriteFile(video, []byte("FLV"), 0o600))
+			require.NoError(t, os.WriteFile(ass, []byte("[Script Info]"), 0o600))
+			cleanupOrphanedDanmakuFiles(ass)
+			require.FileExists(t, ass, "快速断流时应保留已有录制的弹幕")
 
-	cleanupOrphanedDanmakuFiles(ass)
-	assert.FileExists(t, ass, "快速断流时已有无扩展名的录制文件，应保留弹幕")
-	assert.NoFileExists(t, video+"_PART001.txt.ass", "带后缀的同名文件不能当作无扩展名录制")
+			files := []notify.RecordingFileDetail{{Name: name}, {Name: name + ".ass"}}
+			assert.Equal(t, files, filterOrphanedAssFromDetails(files))
+			assert.Empty(t, filterOrphanedAssFromDetails(files[1:]))
 
-	files := []notify.RecordingFileDetail{{Name: "clip"}, {Name: "clip.ass"}}
-	assert.Equal(t, files, filterOrphanedAssFromDetails(files))
-	assert.Empty(t, filterOrphanedAssFromDetails(files[1:]))
+			require.NoError(t, os.Remove(video))
+			require.NoError(t, os.Mkdir(video, 0o700))
+			cleanupOrphanedDanmakuFiles(ass)
+			assert.NoFileExists(t, ass, "同名目录不能当作录制文件")
+		})
+	}
+}
 
-	require.NoError(t, os.Remove(video))
-	require.NoError(t, os.Mkdir(video, 0o700))
-	cleanupOrphanedDanmakuFiles(ass)
-	assert.NoFileExists(t, ass, "同名目录不能当作录制文件")
+func TestDanmakuRejectsUnrelatedFiles(t *testing.T) {
+	for _, tc := range []struct{ name, ass string }{
+		{"clip.txt", "clip.txt.ass"},
+		{"clip.jpg", "clip.jpg.ass"},
+		{"clip.02", "clip.01.ass"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			name, ass := tc.name, tc.ass
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("data"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, ass), nil, 0o600))
+			cleanupOrphanedDanmakuFiles(filepath.Join(dir, ass))
+			assert.NoFileExists(t, filepath.Join(dir, ass))
+			files := []notify.RecordingFileDetail{{Name: name}, {Name: ass}}
+			assert.Equal(t, files[:1], filterOrphanedAssFromDetails(files))
+		})
+	}
 }
 
 type huyaLiveWithUID struct {

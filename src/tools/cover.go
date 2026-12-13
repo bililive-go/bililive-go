@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"strings"
 
 	"github.com/bililive-go/bililive-go/src/pkg/utils"
 	"github.com/sirupsen/logrus"
@@ -17,8 +15,7 @@ import (
 // 返回封面文件路径，如果提取失败返回空字符串和错误
 func ExtractCover(ctx context.Context, videoPath string) (string, error) {
 	// 构建输出文件路径
-	ext := filepath.Ext(videoPath)
-	coverPath := strings.TrimSuffix(videoPath, ext) + ".jpg"
+	coverPath := utils.RecordingBase(videoPath) + ".jpg"
 
 	return ExtractCoverTo(ctx, videoPath, coverPath)
 }
@@ -87,8 +84,7 @@ func ExtractCoverTo(ctx context.Context, videoPath, coverPath string) (string, e
 // newVideoPath: 新视频文件路径（封面文件将改名以匹配此文件）
 func RenameCover(oldVideoPath, newVideoPath string) error {
 	// 构建旧封面路径
-	oldExt := filepath.Ext(oldVideoPath)
-	oldCoverPath := strings.TrimSuffix(oldVideoPath, oldExt) + ".jpg"
+	oldCoverPath := utils.RecordingBase(oldVideoPath) + ".jpg"
 
 	// 检查旧封面是否存在
 	if _, err := os.Stat(oldCoverPath); os.IsNotExist(err) {
@@ -97,8 +93,7 @@ func RenameCover(oldVideoPath, newVideoPath string) error {
 	}
 
 	// 构建新封面路径
-	newExt := filepath.Ext(newVideoPath)
-	newCoverPath := strings.TrimSuffix(newVideoPath, newExt) + ".jpg"
+	newCoverPath := utils.RecordingBase(newVideoPath) + ".jpg"
 
 	// 如果路径相同，无需操作
 	if oldCoverPath == newCoverPath {

@@ -2,6 +2,7 @@ package utils
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -15,6 +16,43 @@ const (
 	windowsMaxDirPathLength   = 247
 	windowsMaxComponentLength = 255
 )
+
+// RecordingExt 返回录制文件的扩展名。模板末尾的纯数字是编号或日期的一部分，
+// 如 clip.01 和 live.2023.10.01 都没有扩展名，而 clip.01.flv 的扩展名为 .flv。
+func RecordingExt(path string) string {
+	ext := filepath.Ext(path)
+	if len(ext) > 1 && strings.Trim(ext[1:], "0123456789") == "" {
+		return ""
+	}
+	return ext
+}
+
+// RecordingBase 去掉录制扩展名，保留目录和编号，供字幕、封面和转封装共用。
+func RecordingBase(path string) string {
+	return strings.TrimSuffix(path, RecordingExt(path))
+}
+
+// RecordingVideoBase 只为可关联弹幕的视频返回基名，排除封面、文本和字幕本身。
+func RecordingVideoBase(path string) (string, bool) {
+	ext := RecordingExt(path)
+	switch strings.ToLower(ext) {
+	case ".flv", ".mkv", ".ts", ".mp4", "":
+		return strings.TrimSuffix(path, ext), true
+	default:
+		return "", false
+	}
+}
+
+// RecordingVideoBases 从清理时已读取的目录中收集视频基名，按实际文件名匹配混合大小写的后缀。
+func RecordingVideoBases(entries []os.DirEntry) map[string]bool {
+	bases := make(map[string]bool)
+	for _, entry := range entries {
+		if base, ok := RecordingVideoBase(entry.Name()); ok && !entry.IsDir() {
+			bases[base] = true
+		}
+	}
+	return bases
+}
 
 // ValidateOutputFilePath 在 Windows 上检查输出文件路径是否能被资源管理器等
 // 仍受传统 MAX_PATH 限制的程序可靠处理。其他平台不施加 Windows 路径限制。

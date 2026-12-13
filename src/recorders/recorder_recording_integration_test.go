@@ -175,7 +175,7 @@ func TestTryRecordNativeHTTPOutput(t *testing.T) {
 // TestTryRecordFFmpegMediaOutput 验证真实 recorder 与 FFmpeg parser 的媒体产物。
 // 工具缺失时明确跳过；CI 可用 BGO_REQUIRE_MEDIA_TESTS=1 禁止静默跳过。
 func TestTryRecordFFmpegMediaOutput(t *testing.T) {
-	for _, name := range []string{"recording.flv", "recording"} {
+	for _, name := range []string{"recording.flv", "recording", "recording.01"} {
 		t.Run(name, func(t *testing.T) {
 			testFFmpegMediaOutput(t, name)
 		})

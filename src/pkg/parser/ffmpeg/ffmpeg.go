@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -254,7 +253,7 @@ func (p *Parser) ParseLiveStream(ctx context.Context, streamUrlInfo *live.Stream
 
 	// 自定义模板可以不写扩展名。保留原路径，显式使用默认录制模板的 FLV 封装。
 	// HLS 和纯音频输出由录制器分别指定 .ts 和 .aac。
-	if filepath.Ext(file) == "" && !p.audioOnly {
+	if utils.RecordingExt(file) == "" && !p.audioOnly {
 		args = append(args, "-f", "flv")
 	}
 	args = append(args, file)
