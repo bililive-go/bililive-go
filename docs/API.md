@@ -81,6 +81,27 @@
     }
     ```
         
+### 抖音直播间的可用流
+
+普通详情请求返回最近一次取流的缓存。已开播的抖音房间可用 `GET /api/lives/{id}?refresh_streams=1` 主动刷新，也适用于仅提醒的房间。刷新不会启动或中断录制。
+
+- `available_streams` 包含画质标识、名称、格式、可选的标称参数及 `attributes_for_stream_select`。列表不包含临时播放地址。
+- `available_stream_attributes` 用于筛选候选，`available_streams_updated_at` 是上次获取时间的 Unix 秒数。
+- `recorder_status.stream_quality` 表示实际选中的档位。实际视频参数见 `actual_resolution`、`actual_video_codec` 和 `actual_video_bitrate`。
+
+## `POST /api/lives/{id}/switchStream` 切换录制流
+
+将所选条目的 `quality` 和 `attributes_for_stream_select` 分别作为 `quality` 和 `attributes` 提交。例如，以下请求选择抖音真原画 FLV。
+
+```json
+{
+  "quality": "real_origin",
+  "attributes": {"画质": "real_origin", "format_name": "flv"}
+}
+```
+
+选择会保存到房间的 `stream_preference`。已在录制的房间会保存当前文件并重新开始录制。其余房间在下次录制时使用新偏好。真原画缺失、无法播放或只有音频时，优先回退至原画 FLV，已保存的偏好不变。
+
 ## `POST /api/lives` Add live
 - Request:  
     ```text

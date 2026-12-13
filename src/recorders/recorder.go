@@ -1041,7 +1041,12 @@ func (r *recorder) tryRecordWithPostProcessContext(ctx, postProcessCtx context.C
 	fileName := filepath.Join(resolvedConfig.OutPutPath, buf.String())
 
 	// 按本轮固定下来的偏好选流
-	streamInfo := r.selectPreferredStream(streamInfos, preference)
+	var streamInfo, fallback *live.StreamUrlInfo
+	if platformKey == configs.PlatformKeyDouyin {
+		streamInfo, fallback = r.selectDouyinStream(streamInfos, preference)
+	} else {
+		streamInfo = r.selectPreferredStream(streamInfos, preference)
+	}
 	if streamInfo == nil || streamInfo.Url == nil {
 		// 选中的这一路没有播放地址：延迟解析的列表里除被解析的那一路之外只有元信息。
 		// 走到这里说明本轮的输入已经不再自洽，绝不能继续往下解引用 Url，
@@ -1054,6 +1059,23 @@ func (r *recorder) tryRecordWithPostProcessContext(ctx, postProcessCtx context.C
 		r.logStreamURLRetry(err, r.pendingRetryInterval())
 		return
 	}
+	// 回退仅改变本次录制使用的流，保留完整列表供面板展示和下次重试。
+	r.updateAvailableStreams(ctx, streamInfos)
+	requireVideo := platformKey == configs.PlatformKeyDouyin && streamInfo.Quality == "real_origin"
+	retry := r.recordSelectedStream(ctx, postProcessCtx, cfg, resolvedConfig, info, fileName, streamInfo, requireVideo)
+	if retry && fallback != nil && ctx.Err() == nil && !r.isUserStopped() {
+		r.getLogger().Warnf("抖音真原画不可用，回退至 %s (%s)", fallback.Quality, fallback.Format)
+		r.actualStreamInfo.Store(nil)
+		r.recordSelectedStream(ctx, postProcessCtx, cfg, resolvedConfig, info, fileName, fallback, false)
+	}
+}
+
+// recordSelectedStream 只在所选流不可播放时请求回退，配置错误或正常停止不触发换流。
+// 重新走一遍文件名、下载器和代理选择，确保从 HLS 回退到 FLV 时三者一致。
+func (r *recorder) recordSelectedStream(ctx, postProcessCtx context.Context, cfg *configs.Config,
+	resolvedConfig configs.ResolvedConfig, info *live.Info, fileName string,
+	streamInfo *live.StreamUrlInfo, requireVideo bool) (retryWithFallback bool) {
+	var err error
 	url := streamInfo.Url
 
 	if isStreamHLS(streamInfo.Format, url) {
@@ -1089,9 +1111,6 @@ func (r *recorder) tryRecordWithPostProcessContext(ctx, postProcessCtx context.C
 	r.clearRecordingError()
 
 	r.saveCurrentStreamInfo(streamInfo)
-	// 更新缓存中的可用流信息（用于 API 展示）。这里不能把本轮持有的旧 info 整体
-	// 写回缓存，否则并发的房间选项更新可能被旧 AudioOnly 覆盖。
-	r.updateAvailableStreams(ctx, streamInfos)
 
 	// 保存原始流 URL 和 Headers（供前端调试展示）
 	r.currentFileLock.Lock()
@@ -1198,8 +1217,15 @@ func (r *recorder) tryRecordWithPostProcessContext(ctx, postProcessCtx context.C
 			probeConfig.Reconnect = streamprobe.NewReconnectConfig(time.Duration(resolvedConfig.TimeoutInUs) * time.Microsecond)
 		}
 
+		if requireVideo {
+			probeConfig.VideoStartTimeout = douyinVideoStartTimeout
+		}
 		probe := streamprobe.New(probeConfig)
 		if probeErr := probe.Start(ctx); probeErr != nil {
+			if requireVideo {
+				r.getLogger().Warn("抖音真原画 FLV 连接失败或未检测到视频帧")
+				return true
+			}
 			// 探测代理启动失败不应影响录制，回退到直连上游
 			if reconnect {
 				r.getLogger().WithError(probeErr).Warn("流探测代理启动失败，将直接连接上游（本次录制不支持断线重连）")
@@ -1228,6 +1254,15 @@ func (r *recorder) tryRecordWithPostProcessContext(ctx, postProcessCtx context.C
 			}
 			url = probe.LocalURL()
 		}
+	} else if requireVideo && isStreamHLS(streamInfo.Format, originalURL) {
+		probeCtx, cancel := context.WithTimeout(ctx, douyinVideoStartTimeout)
+		hlsInfo, probeErr := streamprobe.ProbeHLS(probeCtx, url, streamInfo.HeadersForDownloader, nil)
+		cancel()
+		if probeErr != nil || hlsInfo == nil || hlsInfo.VideoCodec == "" || hlsInfo.VideoCodec == "unknown" {
+			r.getLogger().Warn("抖音真原画 HLS 连接失败或未检测到视频")
+			return true
+		}
+		r.actualStreamInfo.Store(hlsInfo)
 	} else if isStreamHLS(streamInfo.Format, originalURL) {
 		if r.Live.GetPlatformCNName() == "SOOP" {
 			hlsFilterProxy, proxyErr := hlsproxy.New(url, streamInfo.HeadersForDownloader, true)
@@ -1392,7 +1427,8 @@ func (r *recorder) tryRecordWithPostProcessContext(ctx, postProcessCtx context.C
 		// 先清理 0 字节视频文件，再检测本次尝试产出的非空输出；
 		// 避免 0 字节视频文件被误判为“存在对应视频文件”从而阻碍孤立 .ass 清理。
 		removeEmptyRecordingOutputs(fileName, downloaderType)
-		if len(cmdStr) > 0 {
+		// 真原画已经写出非空文件时不能用同名的回退录制覆盖它。
+		if len(cmdStr) > 0 || requireVideo {
 			outputFiles = resolveRecordedOutputFiles(fileName, downloaderType, resolvedConfig.OnRecordFinished.FixFlvAtFirst, r.getLogger(), existingOutputs)
 		}
 		if len(outputFiles) == 0 {
@@ -1400,7 +1436,7 @@ func (r *recorder) tryRecordWithPostProcessContext(ctx, postProcessCtx context.C
 			if elapsed := time.Since(parseStartedAt); elapsed < fastFailThreshold {
 				cleanupOrphanedDanmakuFiles(dmFile)
 			}
-			return
+			return requireVideo && !r.lastAttemptHeldStream
 		}
 		r.getLogger().Warnf("录制结束时发生错误，但检测到 %d 个输出文件，继续后处理", len(outputFiles))
 	}
@@ -1408,7 +1444,7 @@ func (r *recorder) tryRecordWithPostProcessContext(ctx, postProcessCtx context.C
 	// 无有效视频输出时直接跳过后处理，同时不再累积无关联视频的 .ass 弹幕文件
 	if len(outputFiles) == 0 {
 		r.getLogger().Warn("没有找到任何输出文件，跳过后处理")
-		return
+		return requireVideo && !r.lastAttemptHeldStream
 	}
 
 	// 录制成功或主动停止挽救路径，均需累积非空弹幕文件（避免摘要与分段交接遗漏弹幕）
@@ -1537,6 +1573,7 @@ func (r *recorder) tryRecordWithPostProcessContext(ctx, postProcessCtx context.C
 			r.getLogger().Infof("pipeline task enqueued: %d files, stages: %v", len(outputFiles), stageNames)
 		}
 	}
+	return false
 }
 
 // danmakuRecorderFactory 弹幕录制器工厂函数类型
@@ -2702,12 +2739,24 @@ func (r *recorder) saveCurrentStreamInfo(s *live.StreamUrlInfo) {
 		return
 	}
 
+	streamInfo := describeStream(s)
+	r.currentFileLock.Lock()
+	r.currentStreamInfo = streamInfo
+	r.currentFileLock.Unlock()
+}
+
+// cachedAvailableStreamsUpdater 让 WrappedLive 在同一房间的缓存协调锁下合并可用流字段。
+type cachedAvailableStreamsUpdater interface {
+	UpdateCachedAvailableStreams(streams []*live.AvailableStreamInfo, updatedAt int64) error
+}
+
+func describeStream(s *live.StreamUrlInfo) *live.AvailableStreamInfo {
 	// 格式
 	format := detectStreamFormat(s.Format, s.Url)
 
 	// 编码
 	codec := s.Codec
-	if codec == "" {
+	if codec == "" && s.Quality != "real_origin" && s.Quality != "ao" {
 		codec = "h264"
 	}
 
@@ -2717,7 +2766,7 @@ func (r *recorder) saveCurrentStreamInfo(s *live.StreamUrlInfo) {
 		bitrate = s.Vbitrate
 	}
 
-	streamInfo := &live.AvailableStreamInfo{
+	return &live.AvailableStreamInfo{
 		Format:                    format,
 		Quality:                   s.Quality,
 		QualityName:               live.GetQualityName(s.Quality),
@@ -2730,54 +2779,22 @@ func (r *recorder) saveCurrentStreamInfo(s *live.StreamUrlInfo) {
 		AudioCodec:                s.AudioCodec,
 		AttributesForStreamSelect: s.AttributesForStreamSelect,
 	}
-
-	r.currentFileLock.Lock()
-	r.currentStreamInfo = streamInfo
-	r.currentFileLock.Unlock()
 }
 
-// cachedAvailableStreamsUpdater 让 WrappedLive 在同一房间的缓存协调锁下合并可用流字段。
-type cachedAvailableStreamsUpdater interface {
-	UpdateCachedAvailableStreams(streams []*live.AvailableStreamInfo, updatedAt int64) error
+// DescribeStreams 只返回可公开展示的选流参数，不携带播放地址、签名或下载请求头。
+func DescribeStreams(streams []*live.StreamUrlInfo) []*live.AvailableStreamInfo {
+	available := make([]*live.AvailableStreamInfo, 0, len(streams))
+	for _, s := range streams {
+		if s != nil {
+			available = append(available, describeStream(s))
+		}
+	}
+	return available
 }
 
 // updateAvailableStreams 更新缓存中的可用流信息。
 func (r *recorder) updateAvailableStreams(ctx context.Context, streamInfos []*live.StreamUrlInfo) {
-	availableStreams := make([]*live.AvailableStreamInfo, 0, len(streamInfos))
-
-	for _, s := range streamInfos {
-		// 格式
-		format := detectStreamFormat(s.Format, s.Url)
-
-		// 编码
-		codec := s.Codec
-		if codec == "" {
-			codec = "h264"
-		}
-
-		// 码率
-		bitrate := s.Bitrate
-		if bitrate == 0 && s.Vbitrate > 0 {
-			bitrate = s.Vbitrate
-		}
-
-		stream := &live.AvailableStreamInfo{
-			Format:                    format,
-			Quality:                   s.Quality,
-			QualityName:               live.GetQualityName(s.Quality),
-			Description:               s.Description,
-			Width:                     s.Width,
-			Height:                    s.Height,
-			Bitrate:                   bitrate,
-			FrameRate:                 s.FrameRate,
-			Codec:                     codec,
-			AudioCodec:                s.AudioCodec,
-			AttributesForStreamSelect: s.AttributesForStreamSelect,
-		}
-
-		availableStreams = append(availableStreams, stream)
-	}
-
+	availableStreams := DescribeStreams(streamInfos)
 	updatedAt := time.Now().Unix()
 
 	// 生产路径中的 Live 是 WrappedLive，由它与 GetInfo、配置热更新串行合并缓存。
@@ -2822,7 +2839,7 @@ type AvailableStreamSaver interface {
 // saveAvailableStreamsToDatabase 保存可用流信息到数据库
 func (r *recorder) saveAvailableStreamsToDatabase(ctx context.Context, streams []*live.AvailableStreamInfo) {
 	inst := instance.GetInstance(ctx)
-	if inst.LiveStateStore == nil {
+	if inst == nil || inst.LiveStateStore == nil {
 		return
 	}
 

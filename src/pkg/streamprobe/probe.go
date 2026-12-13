@@ -34,6 +34,10 @@ type Config struct {
 	// 用于 URL 路径看不出格式时的判断，见 LooksLikeFLV。
 	Format string
 
+	// VideoStartTimeout 非零时，连接和首个 FLV 视频帧必须在此期限内到达。
+	// 选流成功后继续使用同一条连接，不限制后续录制时长。
+	VideoStartTimeout time.Duration
+
 	// OnProbed 探测完成回调
 	// 在成功解析到流信息后调用
 	OnProbed func(info *StreamHeaderInfo)
@@ -101,6 +105,11 @@ func New(cfg Config) *StreamProbe {
 // 3. 通过回调返回解析到的流信息
 func (p *StreamProbe) Start(ctx context.Context) error {
 	p.ctx, p.cancel = context.WithCancel(ctx)
+	var timer *time.Timer
+	if p.config.VideoStartTimeout > 0 {
+		timer = time.AfterFunc(p.config.VideoStartTimeout, p.cancel)
+		defer timer.Stop()
+	}
 
 	// 1. 连接上游流
 	if err := p.connectUpstream(); err != nil {
@@ -110,6 +119,10 @@ func (p *StreamProbe) Start(ctx context.Context) error {
 
 	// 2. 探测流头信息
 	p.probeStreamHeader()
+	if timer != nil && (!timer.Stop() || !p.flvProbed || p.ctx.Err() != nil) {
+		p.Stop()
+		return errors.New("未能在限定时间内获取 FLV 视频帧")
+	}
 
 	// 3. 启动本地代理
 	if err := p.startLocalServer(); err != nil {
@@ -197,7 +210,7 @@ func (p *StreamProbe) openUpstream(ctx context.Context) (*http.Response, error) 
 func (p *StreamProbe) probeStreamHeader() {
 	// 判断是否为 FLV 流
 	if p.isFLVStream() {
-		info, bufferedData, err := parseFLVStreamInfo(p.upstreamBody, maxProbeTags)
+		info, bufferedData, err := parseFLVStreamInfo(p.upstreamBody, maxProbeTags, p.config.VideoStartTimeout > 0)
 		if err != nil {
 			p.notifyError(err, "FLV 流头解析失败")
 			// 如果是 ErrNotFLV，说明不是 FLV 格式，尝试作为原始数据通过

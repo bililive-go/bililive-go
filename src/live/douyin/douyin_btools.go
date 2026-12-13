@@ -6,6 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/bililive-go/bililive-go/src/live"
@@ -66,39 +69,48 @@ type liveInfoResp struct {
 }
 
 type streamInfoResp struct {
-	Stream string `json:"stream"`
+	Stream  string         `json:"stream"`
+	Streams []btoolsStream `json:"streams"`
+}
+
+type btoolsStream struct {
+	Quality    string  `json:"quality"`
+	Name       string  `json:"name"`
+	Format     string  `json:"format"`
+	URL        string  `json:"url"`
+	OnlyAudio  bool    `json:"onlyAudio"`
+	Codec      string  `json:"codec"`
+	Resolution string  `json:"resolution"`
+	BitRate    int     `json:"bitRate"` // 抖音返回 bit/s
+	FPS        float64 `json:"fps"`
 }
 
 func NewBtoolsLive(live *Live) btoolsLive {
-	return btoolsLive{
-		Live:     live,
-		roomId:   "",
-		hostName: "",
-		roomName: "",
-	}
+	return btoolsLive{Live: live}
 }
 
 type btoolsLive struct {
 	*Live
-	roomId   string
-	hostName string
-	roomName string
+	mu     sync.Mutex
+	roomId string
 }
 
-func (l *btoolsLive) updateChannelInfo() (err error) {
-	var channelInfo ChannelInfo
-	channelInfo, err = l.fetchChannelInfo()
+// 首次状态查询、录制和手动刷新可能并发请求同一个短链。只缓存成功解析的房间号。
+func (l *btoolsLive) ensureChannelInfo() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.roomId != "" {
+		return nil
+	}
+	channelInfo, err := l.fetchChannelInfo()
 	if err != nil {
-		return
+		return err
 	}
 	if channelInfo.Id == "" {
-		err = fmt.Errorf("无法获取频道信息")
-		return
+		return fmt.Errorf("无法获取频道信息")
 	}
-	l.hostName = channelInfo.Owner
-	l.roomName = channelInfo.Title
 	l.roomId = channelInfo.Id
-	return
+	return nil
 }
 
 func (l *btoolsLive) fetchChannelInfo() (channelInfo ChannelInfo, err error) {
@@ -112,11 +124,8 @@ func (l *btoolsLive) fetchChannelInfo() (channelInfo ChannelInfo, err error) {
 }
 
 func (l *btoolsLive) fetchLiveInfo() (liveInfo liveInfoResp, err error) {
-	if l.roomId == "" {
-		err = l.updateChannelInfo()
-		if err != nil {
-			return
-		}
+	if err = l.ensureChannelInfo(); err != nil {
+		return
 	}
 
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d/bgo/live-info?platform=douyin&roomId=%s", btoolsConsts.port, url.QueryEscape(l.roomId))
@@ -131,14 +140,11 @@ func (l *btoolsLive) fetchLiveInfo() (liveInfo liveInfoResp, err error) {
 }
 
 func (l *btoolsLive) fetchStreamInfo() (streamInfo streamInfoResp, err error) {
-	if l.roomId == "" {
-		err = l.updateChannelInfo()
-		if err != nil {
-			return
-		}
+	if err = l.ensureChannelInfo(); err != nil {
+		return
 	}
 
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/bgo/stream-info?platform=douyin&roomId=%s", btoolsConsts.port, url.QueryEscape(l.roomId))
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/bgo/stream-info?platform=douyin&streams=1&roomId=%s", btoolsConsts.port, url.QueryEscape(l.roomId))
 	body, err := doBToolsRequest(endpoint)
 	if err != nil {
 		return streamInfo, err
@@ -149,47 +155,78 @@ func (l *btoolsLive) fetchStreamInfo() (streamInfo streamInfoResp, err error) {
 	return streamInfo, nil
 }
 
-func (l *btoolsLive) GetInfo() (info *live.Info, err error) {
-	ret := &live.Info{
-		Live:     l.Live,
-		HostName: l.hostName,
-		RoomName: l.roomName,
-		Status:   false,
-	}
-
-	var liveInfo liveInfoResp
-	liveInfo, err = l.fetchLiveInfo()
+func (l *btoolsLive) GetInfo() (*live.Info, error) {
+	info, err := l.fetchLiveInfo()
 	if err != nil {
-		return
+		return nil, err
 	}
-	ret.Status = liveInfo.Living
-	ret.HostName = liveInfo.Owner
-	ret.RoomName = liveInfo.Title
-
-	return ret, nil
+	return &live.Info{Live: l.Live, Status: info.Living, HostName: info.Owner, RoomName: info.Title}, nil
 }
 
-func (l *btoolsLive) GetStreamInfos() (us []*live.StreamUrlInfo, err error) {
-	if l.roomId == "" {
-		err = l.updateChannelInfo()
-		if err != nil {
-			return
-		}
-	}
-	var streamInfo streamInfoResp
-	streamInfo, err = l.fetchStreamInfo()
+func (l *btoolsLive) GetStreamInfos() ([]*live.StreamUrlInfo, error) {
+	resp, err := l.fetchStreamInfo()
 	if err != nil {
-		return
+		return nil, err
 	}
-	u, parseErr := url.Parse(streamInfo.Stream)
-	if parseErr != nil {
-		err = parseErr
-		return
+	return resp.streamInfos()
+}
+
+func parseStreamURL(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return nil
+	}
+	return u
+}
+
+func (resp streamInfoResp) streamInfos() ([]*live.StreamUrlInfo, error) {
+	streams := make([]*live.StreamUrlInfo, 0, len(resp.Streams))
+	seen := make(map[string]bool)
+	indices := make(map[string]int)
+	for _, s := range resp.Streams {
+		if s.Quality == "" || (s.Format != "flv" && s.Format != "hls") {
+			continue
+		}
+		u := parseStreamURL(s.URL)
+		if u == nil || ((s.OnlyAudio || u.Query().Get("only_audio") == "1") && s.Quality != "ao") {
+			continue
+		}
+		key := s.Quality + "/" + s.Format
+		if seen[key+s.URL] {
+			continue
+		}
+		seen[key+s.URL] = true
+		attrs := map[string]string{"画质": s.Quality, "format_name": s.Format}
+		if indices[key] > 0 {
+			attrs["index"] = strconv.Itoa(indices[key])
+		}
+		indices[key]++
+		codec := strings.ToLower(s.Codec)
+		switch codec {
+		case "264", "avc":
+			codec = "h264"
+		case "265", "hevc":
+			codec = "h265"
+		}
+		if codec != "" {
+			attrs["codec"] = codec
+		}
+		w, h, _ := strings.Cut(s.Resolution, "x")
+		width, _ := strconv.Atoi(w)
+		height, _ := strconv.Atoi(h)
+		streams = append(streams, &live.StreamUrlInfo{
+			Url: u, Name: s.Name, Description: s.Name, Quality: s.Quality, Format: s.Format,
+			Codec: codec, Width: width, Height: height, FrameRate: s.FPS, Bitrate: s.BitRate / 1000,
+			AttributesForStreamSelect: attrs,
+		})
+	}
+	if len(streams) != 0 {
+		return streams, nil
 	}
 
-	return []*live.StreamUrlInfo{
-		{
-			Url: u,
-		},
-	}, nil
+	// 固定旧工具时只有 stream，无法推断档位和编码。不要把新接口明确排除的音频地址重新带回。
+	if u := parseStreamURL(resp.Stream); u != nil && len(resp.Streams) == 0 {
+		return []*live.StreamUrlInfo{{Url: u}}, nil
+	}
+	return nil, fmt.Errorf("抖音未返回可用的直播流")
 }

@@ -96,9 +96,23 @@ func readFlvTagHeader(r io.Reader) (*flvTagHeader, []byte, error) {
 	return tag, buf, nil
 }
 
+// 必须看到编码后的视频帧。FLV 头、脚本中的宽高和解码器配置都可能出现在纯音频响应中。
+func isVideoFrame(data []byte) bool {
+	if len(data) <= 5 || (data[0]>>4)&7 == frameTypeCommandFrame {
+		return false
+	}
+	if data[0]&0x80 != 0 {
+		// Enhanced FLV 的 CodedFrames 和 CodedFramesX。
+		packet := data[0] & 0x0f
+		return packet == 1 || packet == 3
+	}
+	codec := data[0] & 0x0f
+	return (codec == codecAVC || codec == codecHEVC) && data[1] == avcNALU
+}
+
 // parseFLVStreamInfo 从 FLV 流的前几个 tag 中解析流信息
 // 最多读取 maxTags 个 tag，避免在遇到问题时无限读取
-func parseFLVStreamInfo(r io.Reader, maxTags int) (*StreamHeaderInfo, []byte, error) {
+func parseFLVStreamInfo(r io.Reader, maxTags int, requireVideo bool) (*StreamHeaderInfo, []byte, error) {
 	info := &StreamHeaderInfo{}
 
 	// 解析 FLV 头
@@ -114,6 +128,7 @@ func parseFLVStreamInfo(r io.Reader, maxTags int) (*StreamHeaderInfo, []byte, er
 
 	// 读取 tag，直到获取到足够的信息或达到上限
 	gotVideo := false
+	gotFrame := false
 	gotAudio := false
 	gotScript := false
 
@@ -146,6 +161,7 @@ func parseFLVStreamInfo(r io.Reader, maxTags int) (*StreamHeaderInfo, []byte, er
 				gotScript = true
 			}
 		case flvTagVideo:
+			gotFrame = gotFrame || isVideoFrame(tagData)
 			if !gotVideo {
 				parseVideoTag(tagData, info)
 				if info.ParsedFromSPS || info.Unsupported {
@@ -160,11 +176,14 @@ func parseFLVStreamInfo(r io.Reader, maxTags int) (*StreamHeaderInfo, []byte, er
 		}
 
 		// 已获取所有需要的信息
-		if (gotVideo || info.Unsupported) && gotAudio && gotScript {
+		if (gotVideo || info.Unsupported) && gotAudio && gotScript && (!requireVideo || gotFrame) {
 			break
 		}
 	}
 
+	if requireVideo && !gotFrame {
+		return nil, nil, errors.New("未探测到 FLV 视频帧")
+	}
 	return info, buffered, nil
 }
 

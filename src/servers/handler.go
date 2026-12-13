@@ -210,6 +210,22 @@ func getLive(writer http.ResponseWriter, r *http.Request) {
 	// 获取平台key
 	platformKey := configs.GetPlatformKeyFromUrl(liveObj.GetRawUrl())
 
+	// 普通详情轮询只读缓存。仅用户主动刷新时查询一次抖音，兼顾只监控、不录制的房间。
+	if platformKey == configs.PlatformKeyDouyin && info.Status && r.URL.Query().Get("refresh_streams") == "1" {
+		streams, err := liveObj.GetStreamInfos()
+		if err != nil || len(streams) == 0 {
+			writeJsonWithStatusCode(writer, http.StatusBadGateway, commonResp{
+				ErrNo: http.StatusBadGateway, ErrMsg: "未能获取抖音直播流，请稍后重试",
+			})
+			return
+		}
+		info.AvailableStreams = recorders.DescribeStreams(streams)
+		info.AvailableStreamsUpdatedAt = time.Now().Unix()
+		if wrapped, ok := liveObj.(*live.WrappedLive); ok {
+			_ = wrapped.UpdateCachedAvailableStreams(info.AvailableStreams, info.AvailableStreamsUpdatedAt)
+		}
+	}
+
 	// 解析最终生效的配置
 	resolvedConfig := cfg.ResolveConfigForRoom(room, platformKey)
 

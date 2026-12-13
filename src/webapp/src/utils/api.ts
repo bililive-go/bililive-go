@@ -205,8 +205,9 @@ class API {
      * 获取直播间详细信息和有效配置
      * @param id 直播间id
      */
-    getLiveDetail(id: string) {
-        return utils.requestGet(`${BASE_URL}/lives/${id}`);
+    getLiveDetail(id: string, refreshStreams = false) {
+        const query = refreshStreams ? '?refresh_streams=1' : '';
+        return utils.requestGet(`${BASE_URL}/lives/${id}${query}`);
     }
 
     /**

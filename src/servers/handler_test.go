@@ -730,3 +730,44 @@ func TestGotifyConfigUpdatesValidation(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.False(t, configs.GetCurrentConfig().Notify.Gotify.Enable)
 }
+
+func TestGetLiveRefreshDouyinStreams(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
+	const roomURL = "https://live.douyin.com/123"
+	const id types.LiveID = "douyin-test"
+	cfg := configs.NewConfig()
+	cfg.File = ""
+	cfg.LiveRooms = []configs.LiveRoom{{Url: roomURL, NotifyOnly: true}}
+	configs.SetCurrentConfig(cfg)
+	ctrl := gomock.NewController(t)
+	room := livemock.NewMockLive(ctrl)
+	room.EXPECT().GetLiveId().Return(id).AnyTimes()
+	room.EXPECT().GetRawUrl().Return(roomURL).AnyTimes()
+	room.EXPECT().GetPlatformCNName().Return("抖音").AnyTimes()
+	room.EXPECT().GetLastStartTime().Return(time.Time{}).AnyTimes()
+	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info](),
+		ListenerManager: &handlerStubListenerManager{hasFn: func(types.LiveID) bool { return true }},
+		RecorderManager: &removalTrackingRecorderManager{}}
+	inst.Ctx = ctxWithInstance(inst)
+	inst.Lives.Set(id, room)
+	inst.Cache.Set(room, &live.Info{Live: room, Status: true})
+	getDetail := func(query string) string {
+		req := httptest.NewRequest(http.MethodGet, "/api/lives/douyin-test"+query, nil).WithContext(inst.Ctx)
+		req = mux.SetURLVars(req, map[string]string{"id": string(id)})
+		w := httptest.NewRecorder()
+		getLive(w, req)
+		require.Equal(t, http.StatusOK, w.Code)
+		return w.Body.String()
+	}
+	require.NotContains(t, getDetail(""), "available_streams")
+	room.EXPECT().GetStreamInfos().Return([]*live.StreamUrlInfo{{
+		Url:     &url.URL{Scheme: "https", Host: "cdn", RawQuery: "sig=secret"},
+		Quality: "real_origin", Format: "flv", HeadersForDownloader: map[string]string{"Cookie": "secret"},
+		AttributesForStreamSelect: map[string]string{"画质": "real_origin", "format_name": "flv"},
+	}}, nil)
+	body := getDetail("?refresh_streams=1")
+	assert.Contains(t, body, "real_origin")
+	assert.Contains(t, body, "available_stream_attributes")
+	assert.NotContains(t, body, "secret")
+}
