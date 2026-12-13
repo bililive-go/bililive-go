@@ -3237,9 +3237,7 @@ func getFileInfo(writer http.ResponseWriter, r *http.Request) {
 		}
 		name := file.Name()
 		if !file.IsDir() && strings.HasSuffix(strings.ToLower(name), ".ass") {
-			// Register ASS file by base name (without extension)
-			baseName := name[:len(name)-4]
-			assFiles[baseName] = name
+			assFiles[utils.RecordingBase(name)] = name
 		} else {
 			validFiles = append(validFiles, fileEntry{dir: file, info: info})
 		}
@@ -3255,14 +3253,8 @@ func getFileInfo(writer http.ResponseWriter, r *http.Request) {
 		}
 		if !fe.dir.IsDir() {
 			jf.Size = fe.info.Size()
-			// Check if this file has an associated ASS subtitle
-			baseName := fe.dir.Name()
-			if idx := strings.LastIndex(baseName, "."); idx > 0 {
-				baseName = baseName[:idx]
-			}
-			if assName, ok := assFiles[baseName]; ok {
-				jf.SubtitleFile = assName
-			}
+			// 与字幕生成使用相同的基名，避免 clip.01 误关联到 clip.ass。
+			jf.SubtitleFile = assFiles[utils.RecordingBase(jf.Name)]
 			// Check if this file has been uploaded to cloud
 			relPath := fe.dir.Name()
 			if path != "" {

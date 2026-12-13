@@ -784,6 +784,20 @@ func TestNumberedRecordingSubtitle(t *testing.T) {
 		require.NoError(t, os.WriteFile(file(name), []byte(name), 0o600))
 	}
 
+	// 列表隐藏独立字幕文件，同时存在 clip.ass 时也必须匹配完整编号。
+	list := httptest.NewRecorder()
+	getFileInfo(list, httptest.NewRequest(http.MethodGet, "/", nil))
+	var response struct {
+		Files []struct {
+			Name         string `json:"name"`
+			SubtitleFile string `json:"subtitle_file"`
+		} `json:"files"`
+	}
+	require.NoError(t, json.Unmarshal(list.Body.Bytes(), &response))
+	require.Len(t, response.Files, 1)
+	require.Equal(t, "clip.01", response.Files[0].Name)
+	require.Equal(t, "clip.01.ass", response.Files[0].SubtitleFile)
+
 	// 文件列表重命名时沿用原文件最后一段，字幕必须与最终路径匹配。
 	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString(`{"new_name":"new"}`))
 	renameFile(httptest.NewRecorder(), mux.SetURLVars(req, map[string]string{"path": "clip.01"}))
