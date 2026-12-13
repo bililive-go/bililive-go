@@ -5,10 +5,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -19,7 +23,11 @@ import (
 	"github.com/bililive-go/bililive-go/src/live"
 	livemock "github.com/bililive-go/bililive-go/src/live/mock"
 	"github.com/bililive-go/bililive-go/src/pkg/events"
+	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
+	"github.com/bililive-go/bililive-go/src/pkg/parser"
+	parsermock "github.com/bililive-go/bililive-go/src/pkg/parser/mock"
 	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
+	"github.com/bililive-go/bililive-go/src/pkg/streamprobe"
 	"github.com/bililive-go/bililive-go/src/types"
 )
 
@@ -47,7 +55,123 @@ func TestSelectDouyinStream(t *testing.T) {
 	require.Nil(t, selected)
 }
 
-// 用真实 FLV 和 FFmpeg 校验最终产物，同时保证选中真原画后复用探测连接。
+func TestDouyinAttributePreference(t *testing.T) {
+	stream := func(quality, codec, index string) *live.StreamUrlInfo {
+		return &live.StreamUrlInfo{Quality: quality, Format: "flv", Codec: codec, AttributesForStreamSelect: map[string]string{
+			"画质": quality, "format_name": "flv", "codec": codec, "index": index,
+		}}
+	}
+	origin := stream("origin", "h264", "0")
+	real := stream("real_origin", "h265", "0")
+	backup := stream("real_origin", "h265", "1")
+	streams := []*live.StreamUrlInfo{origin, real, backup}
+	r := &recorder{}
+	pref := configs.StreamPreference{Attributes: &map[string]string{"画质": "real_origin", "format_name": "flv", "codec": "h264"}}
+	selected, fallback := r.selectDouyinStream(streams, pref)
+	require.Same(t, real, selected)
+	require.Same(t, origin, fallback)
+	require.Nil(t, pref.Quality)
+
+	// 显式画质优先，旧属性不能反向覆盖它。
+	pref.Quality = qualityOf("origin")
+	selected, _ = r.selectDouyinStream(streams, pref)
+	require.Same(t, origin, selected)
+
+	parent := &configs.StreamPreference{Attributes: &backup.AttributesForStreamSelect}
+	child := &configs.StreamPreference{Attributes: &real.AttributesForStreamSelect}
+	selected, _ = r.selectDouyinStream(streams, *parent)
+	require.Same(t, backup, selected)
+	selected, _ = r.selectDouyinStream(streams, *configs.MergeStreamPreference(parent, child))
+	require.Same(t, real, selected)
+}
+
+// 用虚拟时钟模拟下载器长时间阻塞后退出，等待时长不能代替本次产出判断。
+func TestDouyinFallbackAfterSlowDownload(t *testing.T) {
+	restore := swapTestConfig(t)
+	defer restore()
+	cfg := configs.GetCurrentConfig()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	cfg.FfmpegPath = exe
+	cfg.Feature.DownloaderType = configs.DownloaderFFmpeg
+	resolved := cfg.ResolveConfigForRoom(&configs.LiveRoom{}, configs.PlatformKeyDouyin)
+	original := newParser
+	defer func() { newParser = original }()
+	for _, tt := range []struct {
+		name               string
+		err                error
+		stale, stop, retry bool
+	}{
+		{"超时报错", context.DeadlineExceeded, false, false, true},
+		{"正常退出但无产出", nil, false, false, true},
+		{"只有同名旧文件", nil, true, false, true},
+		{"主动停止", context.Canceled, false, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "recording.flv")
+			if tt.stale {
+				require.NoError(t, os.WriteFile(file, []byte("旧文件"), 0o600))
+			}
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				room := livemock.NewMockLive(ctrl)
+				room.EXPECT().GetRawUrl().Return("https://live.douyin.com/123").AnyTimes()
+				room.EXPECT().GetLogger().Return(testLogger()).AnyTimes()
+				r := &recorder{Live: room, parserLock: new(sync.RWMutex), stop: make(chan struct{})}
+				p := parsermock.NewMockParser(ctrl)
+				newParser = func(*url.URL, configs.DownloaderType, map[string]string, *livelogger.LiveLogger) (parser.Parser, error) {
+					return p, nil
+				}
+				// 单独验证下载结果，跳过 FLV/HLS 网络探测。
+				s := &live.StreamUrlInfo{Url: &url.URL{Scheme: "https", Host: "example.com"}, Quality: "real_origin"}
+				p.EXPECT().ParseLiveStream(gomock.Any(), s, room, file).DoAndReturn(func(context.Context, *live.StreamUrlInfo, live.Live, string) error {
+					time.Sleep(fastFailThreshold + time.Second)
+					if tt.stop {
+						close(r.stop)
+					}
+					return tt.err
+				})
+				retry := r.recordSelectedStream(t.Context(), t.Context(), cfg, resolved, &live.Info{}, file, s, true)
+				require.True(t, r.lastAttemptHeldStream)
+				require.Equal(t, tt.retry, retry)
+			})
+		})
+	}
+}
+
+// 构造保留视频轨声明、媒体段中却只有音频的两种 HLS。
+func makeDouyinHLSFixtures(t *testing.T, ffmpegPath, dir string) {
+	t.Helper()
+	run := func(args ...string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, ffmpegPath, append([]string{"-nostdin", "-v", "error"}, args...)...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	// 把音频放在轨道 1，纯音频媒体段与双轨 init 中的音频轨 ID 一致。
+	run("-i", "real_origin.flv", "-f", "lavfi", "-i", "anullsrc", "-t", "1", "-map", "1:a", "-map", "0:v",
+		"-c:a", "aac", "-c:v", "copy", "-f", "hls", "-hls_segment_type", "fmp4", "av.m3u8")
+	run("-f", "lavfi", "-i", "anullsrc", "-t", "1", "-c:a", "aac", "-f", "hls", "-hls_segment_type", "fmp4",
+		"-hls_fmp4_init_filename", "audio-init.mp4", "audio.m3u8")
+	run("-i", "av.m3u8", "-map", "0:v", "-map", "0:a", "-c", "copy", "-f", "hls", "-mpegts_start_pid", "256", "ts.m3u8")
+	// 从 TS 中移除所有视频包，保留 PAT、PMT 和音频包。
+	data, err := os.ReadFile(filepath.Join(dir, "ts0.ts"))
+	require.NoError(t, err)
+	var audio []byte
+	for len(data) >= 188 {
+		if pid := int(data[1]&0x1f)<<8 | int(data[2]); pid != 256 {
+			audio = append(audio, data[:188]...)
+		}
+		data = data[188:]
+	}
+	require.NotEmpty(t, audio)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "audio.ts"), audio, 0o600))
+}
+
+// 用真实 FLV、HLS 和 FFmpeg 校验最终产物，同时保证选中真原画后复用 FLV 探测连接。
 func TestTryRecordFFmpegDouyinFallback(t *testing.T) {
 	isolateRecordingTestProxyEnv(t)
 	ffmpegPath, ffprobePath := requireMediaTools(t)
@@ -59,6 +183,7 @@ func TestTryRecordFFmpegDouyinFallback(t *testing.T) {
 		cancel()
 		require.NoError(t, err, string(out))
 	}
+	makeDouyinHLSFixtures(t, ffmpegPath, dir)
 	for _, tt := range []struct {
 		name, quality, mode, want    string
 		realRequests, originRequests int32
@@ -70,17 +195,37 @@ func TestTryRecordFFmpegDouyinFallback(t *testing.T) {
 		{"真原画纯音频", "real_origin", "audio", "origin", 1, 1},
 		{"真原画内容无效", "real_origin", "invalid", "origin", 1, 1},
 		{"真原画HLS失效", "real_origin", "hls", "origin", 1, 1},
+		{"TS有视频帧", "real_origin", "hls-ts", "real_origin", 2, 0},
+		{"TS仅PMT声明视频轨", "real_origin", "hls-ts-audio", "origin", 1, 1},
+		{"fMP4有视频帧", "real_origin", "hls-fmp4", "real_origin", 2, 0},
+		{"fMP4仅init声明视频轨", "real_origin", "hls-fmp4-audio", "origin", 1, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var realRequests, originRequests atomic.Int32
+			isHLS := strings.HasPrefix(tt.mode, "hls")
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				if req.URL.Path == "/origin.flv" {
 					originRequests.Add(1)
 					http.ServeFile(w, req, filepath.Join(dir, "origin.flv"))
 					return
 				}
+				if isHLS && req.URL.Path != "/real_origin.m3u8" {
+					file := filepath.Base(req.URL.Path)
+					if tt.mode == "hls-ts-audio" && file == "ts0.ts" {
+						file = "audio.ts"
+					}
+					if tt.mode == "hls-fmp4-audio" && file == "av0.m4s" {
+						file = "audio0.m4s"
+					}
+					http.ServeFile(w, req, filepath.Join(dir, file))
+					return
+				}
 				realRequests.Add(1)
 				switch tt.mode {
+				case "hls-ts", "hls-ts-audio":
+					http.ServeFile(w, req, filepath.Join(dir, "ts.m3u8"))
+				case "hls-fmp4", "hls-fmp4-audio":
+					http.ServeFile(w, req, filepath.Join(dir, "av.m3u8"))
 				case "video":
 					http.ServeFile(w, req, filepath.Join(dir, "real_origin.flv"))
 				case "audio":
@@ -99,8 +244,20 @@ func TestTryRecordFFmpegDouyinFallback(t *testing.T) {
 					AttributesForStreamSelect: map[string]string{"画质": quality, "format_name": format}}
 			}
 			streams := []*live.StreamUrlInfo{makeStream("origin", "flv")}
-			if tt.mode == "hls" {
-				streams = append(streams, makeStream("real_origin", "hls"))
+			if isHLS {
+				s := makeStream("real_origin", "hls")
+				s.Url.Path = "/real_origin.m3u8"
+				if strings.HasSuffix(tt.mode, "-audio") {
+					// 普通元数据探测能读出视频编码，严格探测必须确认没有视频样本。
+					meta, err := streamprobe.ProbeHLS(t.Context(), s.Url, nil, nil)
+					require.NoError(t, err)
+					require.NotEmpty(t, meta.VideoCodec)
+					checked, err := streamprobe.ProbeHLSVideo(t.Context(), s.Url, nil)
+					require.NoError(t, err)
+					require.False(t, checked.HasVideoFrame)
+					realRequests.Store(0)
+				}
+				streams = append(streams, s)
 			} else if tt.mode != "missing" {
 				streams = append(streams, makeStream("real_origin", "flv"))
 			}
@@ -144,10 +301,14 @@ func TestTryRecordFFmpegDouyinFallback(t *testing.T) {
 			cached, err := inst.Cache.Get(room)
 			require.NoError(t, err)
 			require.Len(t, cached.AvailableStreams, len(streams))
-			out, err := exec.CommandContext(ctx, ffprobePath, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width", "-of", "csv=p=0", filepath.Join(cfg.OutPutPath, "douyin.flv")).CombinedOutput()
+			output := "douyin.flv"
+			if isHLS && tt.want == "real_origin" {
+				output = "douyin.ts"
+			}
+			out, err := exec.CommandContext(ctx, ffprobePath, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width", "-of", "csv=p=0", filepath.Join(cfg.OutPutPath, output)).CombinedOutput()
 			require.NoError(t, err, string(out))
 			if tt.want == "real_origin" {
-				require.Equal(t, "320\n", string(out))
+				require.True(t, strings.HasPrefix(string(out), "320\n"), string(out))
 			} else {
 				require.Equal(t, "160\n", string(out))
 			}

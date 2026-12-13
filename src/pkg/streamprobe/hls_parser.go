@@ -15,6 +15,8 @@ import (
 
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
+	"github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4"
+	"github.com/bluenviron/mediacommon/v2/pkg/formats/mp4/codecs"
 
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	"github.com/bililive-go/bililive-go/src/pkg/proxy"
@@ -24,7 +26,7 @@ import (
 const (
 	tsPacketSize   = 188
 	tsSyncByte     = 0x47
-	tsMaxReadBytes = 64 * 1024 // 最多读取 64KB 的 TS 数据
+	tsMaxReadBytes = 64 * 1024 // 普通元数据探测只读取 64KB
 
 	// PES stream type
 	streamTypeH264 = 0x1B
@@ -54,6 +56,7 @@ func probeHLSStreamInfo(
 	m3u8URL *url.URL,
 	headers map[string]string,
 	logger *livelogger.LiveLogger,
+	requireVideo bool,
 ) (*StreamHeaderInfo, error) {
 	// 1. 读取 m3u8 内容
 	m3u8Content, err := io.ReadAll(m3u8Body)
@@ -66,9 +69,19 @@ func probeHLSStreamInfo(
 	// 2. 检测是 fMP4 格式还是 TS 格式
 	//    fMP4 格式的 m3u8 包含 #EXT-X-MAP 标签指向 init 段
 	initURL, err := parseEXTXMap(content, m3u8URL)
-	if err == nil && initURL != "" {
-		// fMP4 格式：下载 init 段并解析 moov box
-		return probeFMP4Init(ctx, initURL, headers, logger)
+	if err != nil {
+		return nil, err
+	}
+	if initURL != "" {
+		// 仅在选流需要验证视频时额外读取媒体段。普通异步探测仍然只下载 init 段。
+		var mediaURL string
+		if requireVideo {
+			mediaURL, err = parseFirstSegmentURL(content, m3u8URL)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return probeFMP4Init(ctx, initURL, mediaURL, headers, logger)
 	}
 
 	// TS 格式：走原有逻辑
@@ -82,7 +95,12 @@ func probeHLSStreamInfo(
 	}
 
 	// 下载 TS 分段头部
-	tsData, err := downloadSegmentHeader(ctx, segmentURL, headers, tsMaxReadBytes)
+	maxBytes := tsMaxReadBytes
+	if requireVideo {
+		// 给视频前面的音频和编码参数留出空间。
+		maxBytes = 512 << 10
+	}
+	tsData, err := downloadSegmentHeader(ctx, segmentURL, headers, maxBytes)
 	if err != nil {
 		return nil, fmt.Errorf("下载 TS 分段头部失败: %w", err)
 	}
@@ -138,7 +156,7 @@ func parseEXTXMap(content string, baseURL *url.URL) (string, error) {
 }
 
 // probeFMP4Init 下载 fMP4 init 段并解析编解码器信息
-func probeFMP4Init(ctx context.Context, initURL string, headers map[string]string, logger *livelogger.LiveLogger) (*StreamHeaderInfo, error) {
+func probeFMP4Init(ctx context.Context, initURL, mediaURL string, headers map[string]string, logger *livelogger.LiveLogger) (*StreamHeaderInfo, error) {
 	if logger != nil {
 		logger.Infof("HLS 探测 (fMP4): 下载 init 段: %s", initURL)
 	}
@@ -157,8 +175,60 @@ func probeFMP4Init(ctx context.Context, initURL string, headers map[string]strin
 	if err != nil {
 		return nil, fmt.Errorf("解析 fMP4 init 段失败: %w", err)
 	}
+	if mediaURL != "" && info.VideoCodec != "" {
+		media, err := downloadSegmentHeader(ctx, mediaURL, headers, 8<<20)
+		if err != nil {
+			return nil, fmt.Errorf("下载 fMP4 媒体段失败: %w", err)
+		}
+		info.HasVideoFrame, err = fmp4HasVideoFrame(initData, media)
+		if err != nil {
+			return nil, fmt.Errorf("检查 fMP4 视频样本失败: %w", err)
+		}
+	}
 
 	return info, nil
+}
+
+// 只检查 init 中声明的视频轨对应的媒体样本，排除音频轨和只包含参数集的样本。
+func fmp4HasVideoFrame(initData, media []byte) (bool, error) {
+	var init fmp4.Init
+	if err := init.Unmarshal(bytes.NewReader(initData)); err != nil {
+		return false, err
+	}
+	var parts fmp4.Parts
+	if err := parts.Unmarshal(media); err != nil {
+		return false, err
+	}
+	videoTracks := make(map[int]func([]byte) bool)
+	for _, track := range init.Tracks {
+		switch track.Codec.(type) {
+		case *codecs.H264:
+			videoTracks[track.ID] = isH264VideoNAL
+		case *codecs.H265:
+			videoTracks[track.ID] = isH265VideoNAL
+		}
+	}
+	for _, part := range parts {
+		for _, track := range part.Tracks {
+			isVideo := videoTracks[track.ID]
+			if isVideo == nil {
+				continue
+			}
+			for _, sample := range track.Samples {
+				// H.264 和 H.265 的 MP4 样本都使用长度前缀分隔 NAL。
+				var nals h264.AVCC
+				if err := nals.Unmarshal(sample.Payload); err != nil {
+					continue
+				}
+				for _, nal := range nals {
+					if isVideo(nal) {
+						return true, nil
+					}
+				}
+			}
+		}
+	}
+	return false, nil
 }
 
 // parseFMP4InitSegment 解析 fMP4 init 段（包含 moov box）
@@ -244,13 +314,13 @@ func parseTrakBox(data []byte, info *StreamHeaderInfo) {
 	case "avc1", "avc3":
 		info.VideoCodec = "h264"
 		// avc1 box: 78 字节固定头部后面跟子 box（包括 avcC）
-		if int(entrySize) <= len(entryData) {
+		if entrySize >= 86 && entrySize <= uint64(len(entryData)) {
 			parseAvcCBox(entryData[86:int(entrySize)], info)
 		}
 	case "hev1", "hvc1":
 		info.VideoCodec = "h265"
 		// hev1/hvc1 box: 78 字节固定头部后面跟子 box（包括 hvcC）
-		if int(entrySize) <= len(entryData) {
+		if entrySize >= 86 && entrySize <= uint64(len(entryData)) {
 			parseHvcCBox(entryData[86:int(entrySize)], info)
 		}
 	case "mp4a":
@@ -392,11 +462,17 @@ func readBoxHeader(data []byte) (uint64, string, int) {
 			return 0, "", 0
 		}
 		size = binary.BigEndian.Uint64(data[8:16])
+		if size < 16 || size > uint64(len(data)) {
+			return 0, "", 0
+		}
 		return size, boxType, 16
 	}
 	if size == 0 {
 		// box 延伸到文件末尾
 		size = uint64(len(data))
+	}
+	if size < 8 || size > uint64(len(data)) {
+		return 0, "", 0
 	}
 	return size, boxType, 8
 }
@@ -426,10 +502,10 @@ func parseFirstSegmentURL(content string, baseURL *url.URL) (string, error) {
 		return segmentURL, nil
 	}
 
-	return "", errors.New("m3u8 中未找到 TS 分段")
+	return "", errors.New("m3u8 中未找到媒体分段")
 }
 
-// downloadSegmentHeader 下载 TS 分段的头部数据
+// downloadSegmentHeader 限量下载 HLS 分段数据
 func downloadSegmentHeader(ctx context.Context, segmentURL string, headers map[string]string, maxBytes int) ([]byte, error) {
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
@@ -699,7 +775,7 @@ func parseTSData(data []byte) (*StreamHeaderInfo, error) {
 
 // findTSSyncOffset 在数据中查找 TS sync byte 对齐位置
 func findTSSyncOffset(data []byte) int {
-	for i := 0; i < len(data)-tsPacketSize*3; i++ {
+	for i := 0; i <= len(data)-tsPacketSize*3; i++ {
 		if data[i] == tsSyncByte &&
 			data[i+tsPacketSize] == tsSyncByte &&
 			data[i+tsPacketSize*2] == tsSyncByte {
@@ -707,6 +783,23 @@ func findTSSyncOffset(data []byte) int {
 		}
 	}
 	return -1
+}
+
+// 只有携带图像数据的 VCL NAL 才能证明有视频帧，排除只有 NAL 头或参数集的响应。
+func isH264VideoNAL(nal []byte) bool {
+	if len(nal) <= 1 || nal[0]&0x80 != 0 {
+		return false
+	}
+	typ := nal[0] & 0x1f
+	return typ >= nalTypeNonIDR && typ <= nalTypeIDR
+}
+
+func isH265VideoNAL(nal []byte) bool {
+	if len(nal) <= 2 || nal[0]&0x80 != 0 || nal[1]&7 == 0 {
+		return false
+	}
+	typ := (nal[0] >> 1) & 0x3f
+	return typ <= 9 || (typ >= 16 && typ <= 21)
 }
 
 // parseH264NALUnits 从 Annex B 字节流中提取 H.264 NAL units
@@ -717,7 +810,8 @@ func parseH264NALUnits(data []byte, info *StreamHeaderInfo) {
 			continue
 		}
 		nalType := nal[0] & 0x1F
-		if nalType == nalTypeSPS {
+		info.HasVideoFrame = info.HasVideoFrame || isH264VideoNAL(nal)
+		if nalType == nalTypeSPS && !info.ParsedFromSPS {
 			// 使用 mediacommon 解析 SPS
 			var sps h264.SPS
 			if err := sps.Unmarshal(nal); err == nil {
@@ -728,7 +822,9 @@ func parseH264NALUnits(data []byte, info *StreamHeaderInfo) {
 				}
 				info.ParsedFromSPS = true
 			}
-			return
+		}
+		if info.ParsedFromSPS && info.HasVideoFrame {
+			break
 		}
 	}
 }
@@ -741,7 +837,8 @@ func parseH265NALUnits(data []byte, info *StreamHeaderInfo) {
 			continue
 		}
 		nalType := (nal[0] >> 1) & 0x3F
-		if nalType == hevcNalTypeSPS {
+		info.HasVideoFrame = info.HasVideoFrame || isH265VideoNAL(nal)
+		if nalType == hevcNalTypeSPS && !info.ParsedFromSPS {
 			var sps h265.SPS
 			if err := sps.Unmarshal(nal); err == nil {
 				info.Width = sps.Width()
@@ -751,63 +848,38 @@ func parseH265NALUnits(data []byte, info *StreamHeaderInfo) {
 				}
 				info.ParsedFromSPS = true
 			}
-			return
+		}
+		if info.ParsedFromSPS && info.HasVideoFrame {
+			break
 		}
 	}
 }
 
-// extractNALUnits 从 Annex B 字节流提取 NAL units
-// Annex B 格式使用 00 00 01 或 00 00 00 01 作为起始码
+// extractNALUnits 从第一个起始码开始解析，避免把四字节起始码的前导零算作前一帧的负载。
 func extractNALUnits(data []byte) [][]byte {
-	var nals [][]byte
-	startCode3 := []byte{0, 0, 1}
-	startCode4 := []byte{0, 0, 0, 1}
-
-	// 找到所有起始码位置
-	var positions []int
-	for i := 0; i < len(data)-3; i++ {
-		if bytes.Equal(data[i:i+3], startCode3) {
-			// 检查是否是 4 字节起始码
-			if i > 0 && data[i-1] == 0 {
-				continue // 已经被 4 字节起始码处理
-			}
-			positions = append(positions, i+3)
-		} else if i < len(data)-4 && bytes.Equal(data[i:i+4], startCode4) {
-			positions = append(positions, i+4)
-		}
+	start := bytes.Index(data, []byte{0, 0, 1})
+	if start < 0 {
+		return nil
 	}
-
-	// 提取每个 NAL unit
-	for i, start := range positions {
-		var end int
-		if i+1 < len(positions) {
-			// 下一个起始码前面可能有 00 00 00 01 或 00 00 01
-			end = positions[i+1]
-			// 回退到起始码之前
-			for end > start && data[end-1] == 0 {
-				end--
-			}
-			// 处理可能的 3 字节起始码
-			if end >= 3 && bytes.Equal(data[end-3:end], startCode3) {
-				end -= 3
-			} else if end >= 4 && bytes.Equal(data[end-4:end], startCode4) {
-				end -= 4
-			}
-		} else {
-			end = len(data)
-		}
-
-		if end > start {
-			nals = append(nals, data[start:end])
-		}
+	var nals h264.AnnexB
+	if err := nals.Unmarshal(data[start:]); err != nil {
+		return nil
 	}
-
 	return nals
 }
 
 // ProbeHLS 独立的 HLS 流探测函数（不经过 StreamProbe 代理）
-// 流程：下载 m3u8 → 解析第一个 TS 分段 URL → 下载 TS 头部 → 解析 SPS
+// 获取 TS 首段头部或 fMP4 初始化段中的元数据。
 func ProbeHLS(ctx context.Context, m3u8URL *url.URL, headers map[string]string, logger *livelogger.LiveLogger) (*StreamHeaderInfo, error) {
+	return probeHLS(ctx, m3u8URL, headers, logger, false)
+}
+
+// ProbeHLSVideo 在选流时检查媒体段中是否存在实际视频帧。
+func ProbeHLSVideo(ctx context.Context, m3u8URL *url.URL, headers map[string]string) (*StreamHeaderInfo, error) {
+	return probeHLS(ctx, m3u8URL, headers, nil, true)
+}
+
+func probeHLS(ctx context.Context, m3u8URL *url.URL, headers map[string]string, logger *livelogger.LiveLogger, requireVideo bool) (*StreamHeaderInfo, error) {
 	if logger != nil {
 		// 只打印 header 键名列表，避免泄露 Cookie/Authorization 等敏感信息到日志
 		headerKeys := make([]string, 0, len(headers))
@@ -855,5 +927,5 @@ func ProbeHLS(ctx context.Context, m3u8URL *url.URL, headers map[string]string, 
 	}
 
 	// 2. 解析并探测
-	return probeHLSStreamInfo(ctxTimeout, resp.Body, m3u8URL, headers, logger)
+	return probeHLSStreamInfo(ctxTimeout, resp.Body, m3u8URL, headers, logger, requireVideo)
 }

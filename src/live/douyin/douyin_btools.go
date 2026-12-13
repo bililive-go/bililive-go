@@ -85,8 +85,8 @@ type btoolsStream struct {
 	FPS        float64 `json:"fps"`
 }
 
-func NewBtoolsLive(live *Live) btoolsLive {
-	return btoolsLive{Live: live}
+func NewBtoolsLive(live *Live) *btoolsLive {
+	return &btoolsLive{Live: live}
 }
 
 type btoolsLive struct {
@@ -196,10 +196,8 @@ func (resp streamInfoResp) streamInfos() ([]*live.StreamUrlInfo, error) {
 			continue
 		}
 		seen[key+s.URL] = true
-		attrs := map[string]string{"画质": s.Quality, "format_name": s.Format}
-		if indices[key] > 0 {
-			attrs["index"] = strconv.Itoa(indices[key])
-		}
+		// 首条线路也要显式给出 0，房间偏好才能覆盖从平台继承的其他线路。
+		attrs := map[string]string{"画质": s.Quality, "format_name": s.Format, "index": strconv.Itoa(indices[key])}
 		indices[key]++
 		codec := strings.ToLower(s.Codec)
 		switch codec {

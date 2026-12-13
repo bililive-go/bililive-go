@@ -30,7 +30,7 @@ func (b *builder) Build(url *url.URL) (live.Live, error) {
 
 type Live struct {
 	internal.BaseLive
-	btoolsLive btoolsLive
+	btoolsLive *btoolsLive
 }
 
 func (l *Live) GetInfo() (info *live.Info, err error) {

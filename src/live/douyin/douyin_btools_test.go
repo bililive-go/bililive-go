@@ -73,6 +73,7 @@ func TestDouyinStreamVariants(t *testing.T) {
 	streams, err := (streamInfoResp{Streams: []btoolsStream{origin, origin, backup}}).streamInfos()
 	require.NoError(t, err)
 	require.Len(t, streams, 2)
+	assert.Equal(t, "0", streams[0].AttributesForStreamSelect["index"])
 	assert.Equal(t, "1", streams[1].AttributesForStreamSelect["index"])
 	origin.OnlyAudio = true
 	_, err = (streamInfoResp{Stream: origin.URL, Streams: []btoolsStream{origin}}).streamInfos()

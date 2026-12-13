@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	// maxProbeTags 探测阶段最多读取的 tag 数量
+	// maxProbeTags 普通元数据探测最多读取的 tag 数量
 	maxProbeTags = 30
 )
 
@@ -119,9 +119,17 @@ func (p *StreamProbe) Start(ctx context.Context) error {
 
 	// 2. 探测流头信息
 	p.probeStreamHeader()
-	if timer != nil && (!timer.Stop() || !p.flvProbed || p.ctx.Err() != nil) {
-		p.Stop()
-		return errors.New("未能在限定时间内获取 FLV 视频帧")
+	if timer != nil {
+		// 必须在通知调用方之前解除超时。若回调已启动，即使此刻 ctx.Err() 仍为空，
+		// 它也会取消这条上游连接，不能将它交给下载器。
+		timedOut := !timer.Stop()
+		if timedOut || !p.flvProbed || p.ctx.Err() != nil {
+			p.Stop()
+			return errors.New("未能在限定时间内获取 FLV 视频帧")
+		}
+	}
+	if info := p.GetHeaderInfo(); info != nil {
+		p.notifyProbed(info)
 	}
 
 	// 3. 启动本地代理
@@ -224,13 +232,11 @@ func (p *StreamProbe) probeStreamHeader() {
 		p.probedData = bufferedData
 		p.flvProbed = true
 		p.headerInfo.Store(info)
-		p.notifyProbed(info)
 	} else if p.isHLSStream() {
 		// HLS 流：探测第一个分段的信息
 		info := p.probeHLSStream()
 		if info != nil {
 			p.headerInfo.Store(info)
-			p.notifyProbed(info)
 		}
 		// HLS 不需要代理转发，但为了架构统一仍然提供代理
 		// 代理直接转发上游响应

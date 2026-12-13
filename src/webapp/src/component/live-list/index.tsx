@@ -190,7 +190,7 @@ const StreamListWithFilter: React.FC<StreamListWithFilterProps> = ({
                                 }
                                 return (
                                     <Tag key={key} color={color}>
-                                        {key === 'codec' || key === 'format_name' ? value.toUpperCase() : `${key}: ${value}`}
+                                        {key === 'codec' || key === 'format_name' ? value.toUpperCase() : `${attributeLabel(key)}: ${value}`}
                                     </Tag>
                                 );
                             })}

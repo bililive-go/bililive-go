@@ -1256,9 +1256,9 @@ func (r *recorder) recordSelectedStream(ctx, postProcessCtx context.Context, cfg
 		}
 	} else if requireVideo && isStreamHLS(streamInfo.Format, originalURL) {
 		probeCtx, cancel := context.WithTimeout(ctx, douyinVideoStartTimeout)
-		hlsInfo, probeErr := streamprobe.ProbeHLS(probeCtx, url, streamInfo.HeadersForDownloader, nil)
+		hlsInfo, probeErr := streamprobe.ProbeHLSVideo(probeCtx, url, streamInfo.HeadersForDownloader)
 		cancel()
-		if probeErr != nil || hlsInfo == nil || hlsInfo.VideoCodec == "" || hlsInfo.VideoCodec == "unknown" {
+		if probeErr != nil || hlsInfo == nil || !hlsInfo.HasVideoFrame {
 			r.getLogger().Warn("抖音真原画 HLS 连接失败或未检测到视频")
 			return true
 		}
@@ -1403,7 +1403,11 @@ func (r *recorder) recordSelectedStream(ctx, postProcessCtx context.Context, cfg
 	var outputFiles []string
 	if err == nil {
 		removeEmptyRecordingOutputs(fileName, downloaderType)
-		outputFiles = resolveRecordedOutputFiles(fileName, downloaderType, resolvedConfig.OnRecordFinished.FixFlvAtFirst, r.getLogger(), nil)
+		// 真原画下载器即使正常退出，也可能没写出任何数据，不能把同名历史文件算作本次产出。
+		if !requireVideo {
+			existingOutputs = nil
+		}
+		outputFiles = resolveRecordedOutputFiles(fileName, downloaderType, resolvedConfig.OnRecordFinished.FixFlvAtFirst, r.getLogger(), existingOutputs)
 	} else if r.isUserStopped() {
 		// LiveEnd/Close 会先关闭 r.stop 再调用 parser.Stop()：FFmpeg 若未能在 3 秒内
 		// 响应 stdin 的 "q" 退出请求（例如直播存在延迟缓冲、仍在阻塞读取网络数据），
@@ -1436,7 +1440,7 @@ func (r *recorder) recordSelectedStream(ctx, postProcessCtx context.Context, cfg
 			if elapsed := time.Since(parseStartedAt); elapsed < fastFailThreshold {
 				cleanupOrphanedDanmakuFiles(dmFile)
 			}
-			return requireVideo && !r.lastAttemptHeldStream
+			return requireVideo
 		}
 		r.getLogger().Warnf("录制结束时发生错误，但检测到 %d 个输出文件，继续后处理", len(outputFiles))
 	}
@@ -1444,7 +1448,7 @@ func (r *recorder) recordSelectedStream(ctx, postProcessCtx context.Context, cfg
 	// 无有效视频输出时直接跳过后处理，同时不再累积无关联视频的 .ass 弹幕文件
 	if len(outputFiles) == 0 {
 		r.getLogger().Warn("没有找到任何输出文件，跳过后处理")
-		return requireVideo && !r.lastAttemptHeldStream
+		return requireVideo
 	}
 
 	// 录制成功或主动停止挽救路径，均需累积非空弹幕文件（避免摘要与分段交接遗漏弹幕）

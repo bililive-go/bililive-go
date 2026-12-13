@@ -20,6 +20,8 @@ const (
 
 	// FLV header size
 	flvHeaderSize = 9
+	// 等待首帧时保留已读字节供代理原样转发，防止异常源在超时前耗尽内存。
+	maxVideoProbeBytes = 8 << 20
 
 	// Video CodecID (lower 4 bits of first video tag byte)
 	codecAVC  uint8 = 7  // H.264
@@ -111,7 +113,7 @@ func isVideoFrame(data []byte) bool {
 }
 
 // parseFLVStreamInfo 从 FLV 流的前几个 tag 中解析流信息
-// 最多读取 maxTags 个 tag，避免在遇到问题时无限读取
+// 普通元数据探测最多读取 maxTags 个 tag。首帧验证由调用方限时，并单独限制缓冲字节数。
 func parseFLVStreamInfo(r io.Reader, maxTags int, requireVideo bool) (*StreamHeaderInfo, []byte, error) {
 	info := &StreamHeaderInfo{}
 
@@ -128,11 +130,10 @@ func parseFLVStreamInfo(r io.Reader, maxTags int, requireVideo bool) (*StreamHea
 
 	// 读取 tag，直到获取到足够的信息或达到上限
 	gotVideo := false
-	gotFrame := false
 	gotAudio := false
 	gotScript := false
 
-	for i := 0; i < maxTags; i++ {
+	for i := 0; requireVideo || i < maxTags; i++ {
 		// 读取 tag header
 		tagHeader, tagHeaderData, err := readFlvTagHeader(r)
 		if err != nil {
@@ -140,6 +141,9 @@ func parseFLVStreamInfo(r io.Reader, maxTags int, requireVideo bool) (*StreamHea
 				break
 			}
 			return nil, nil, fmt.Errorf("读取 FLV tag header 失败: %w", err)
+		}
+		if requireVideo && len(buffered)+len(tagHeaderData)+int(tagHeader.DataSize) > maxVideoProbeBytes {
+			return nil, nil, errors.New("FLV 首帧探测超出缓冲上限")
 		}
 		buffered = append(buffered, tagHeaderData...)
 
@@ -161,7 +165,7 @@ func parseFLVStreamInfo(r io.Reader, maxTags int, requireVideo bool) (*StreamHea
 				gotScript = true
 			}
 		case flvTagVideo:
-			gotFrame = gotFrame || isVideoFrame(tagData)
+			info.HasVideoFrame = info.HasVideoFrame || isVideoFrame(tagData)
 			if !gotVideo {
 				parseVideoTag(tagData, info)
 				if info.ParsedFromSPS || info.Unsupported {
@@ -175,13 +179,17 @@ func parseFLVStreamInfo(r io.Reader, maxTags int, requireVideo bool) (*StreamHea
 			}
 		}
 
-		// 已获取所有需要的信息
-		if (gotVideo || info.Unsupported) && gotAudio && gotScript && (!requireVideo || gotFrame) {
+		// 首帧一到就转发，不能继续等待可能永远不会出现的脚本或音频标签。
+		if requireVideo {
+			if info.HasVideoFrame {
+				break
+			}
+		} else if gotVideo && gotAudio && gotScript {
 			break
 		}
 	}
 
-	if requireVideo && !gotFrame {
+	if requireVideo && !info.HasVideoFrame {
 		return nil, nil, errors.New("未探测到 FLV 视频帧")
 	}
 	return info, buffered, nil
