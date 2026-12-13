@@ -2,8 +2,10 @@ package huya
 
 import (
 	"encoding/hex"
+	"strings"
 	"testing"
 
+	"github.com/TarsCloud/TarsGo/tars/protocol/codec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,6 +56,14 @@ func TestHuyaPush(t *testing.T) {
 	require.Equal(t, 2, chats)
 	require.Equal(t, 2, gifts)
 
+	// 一条弹幕声明的字符串长度超出本条消息时，同批后续的礼物仍应正常转发。
+	broken := strings.Replace(batchFrame, "360568656c6c6f", "36ff68656c6c6f", 1)
+	kind, data, err := readCommand(decodeHex(t, broken))
+	require.NoError(t, err)
+	c.handlePush(kind, data)
+	require.Equal(t, 2, chats)
+	require.Equal(t, 3, gifts)
+
 	c.OnGift = nil
 	c.handleMessage(uriGift, decodeHex(t, giftBody))
 	c.handleMessage(6298, decodeHex(t, chatBody))
@@ -89,4 +99,70 @@ func FuzzHuyaFrame(f *testing.F) {
 			c.handlePush(kind, data)
 		}
 	})
+}
+
+func TestHuyaLongMessage(t *testing.T) {
+	// 超过 255 字节时使用四字节长度前缀，长度按字节而非字符计算。
+	text := strings.Repeat("弹", 90)
+	b := codec.NewBuffer()
+	b.WriteHead(codec.StructBegin, 0)
+	b.WriteHead(codec.StructEnd, 0)
+	b.WriteString(text, 3)
+	var got string
+	c := Client{OnDanmaku: func(_, content string, _ int) { got = content }}
+	c.handleMessage(uriDanmaku, b.ToBytes())
+	require.Equal(t, text, got)
+}
+
+func TestHuyaTruncatedStrings(t *testing.T) {
+	// 外层推送完整，只有消息内部的字符串长度与内容不符。
+	for _, tc := range []struct {
+		name string
+		uri  int64
+		body string
+	}{
+		{"短弹幕", uriDanmaku, "0a0b360568"},
+		{"缺少短字符串长度", uriDanmaku, "0a0b36"},
+		{"长弹幕", uriDanmaku, "0a0b370000010068"},
+		{"长度字段不完整", uriDanmaku, "0a0b37000001"},
+		{"长度溢出", uriDanmaku, "0a0b37ffffffff68"},
+		{"弹幕类型错误", uriDanmaku, "0a0b3001"},
+		{"短礼物名", uriGift, "20016600f6140668"},
+		{"长礼物名", uriGift, "20016600f7140000010068"},
+		{"弹幕昵称", uriDanmaku, "0a260568"},
+		{"送礼昵称", uriGift, "2001660568"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Client{
+				OnDanmaku: func(_, _ string, _ int) { t.Fatal("不应转发截断的弹幕") },
+				OnGift:    func(_, _ string, _ int) { t.Fatal("不应转发截断的礼物") },
+			}
+			c.handleMessage(tc.uri, decodeHex(t, tc.body))
+		})
+	}
+}
+
+func TestHuyaDanmakuColor(t *testing.T) {
+	for _, tc := range []struct {
+		name, formats string
+		want          int
+	}{
+		{"没有颜色", "", 0xffffff},
+		{"仅飘屏", "6a02001234560b", 0x123456},
+		{"飘屏优先于聊天栏", "5a02001234560b6a02006543210b", 0x654321},
+		{"飘屏黑色", "5a02001234560b6a0c0b", 0},
+		{"聊天栏零值不覆盖默认色", "5a0c0b6a00ff0b", 0xffffff},
+		{"聊天栏和飘屏都是零值", "5a0c0b6a0c0b", 0},
+		{"飘屏未指定颜色", "5a02001234560b6a10040b", 0x123456},
+		{"飘屏颜色不完整", "5a02001234560b6a0200", 0x123456},
+		{"飘屏结构缺少结束标记", "5a02001234560b6a0c", 0x123456},
+		{"颜色超出范围", "6a02010000000b", 0xffffff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := -1
+			c := Client{OnDanmaku: func(_, _ string, color int) { got = color }}
+			c.handleMessage(uriDanmaku, decodeHex(t, "0a0b360168"+tc.formats))
+			require.Equal(t, tc.want, got)
+		})
+	}
 }

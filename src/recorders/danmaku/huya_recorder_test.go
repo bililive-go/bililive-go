@@ -39,7 +39,8 @@ func TestHuyaRecording(t *testing.T) {
 		for _, s := range []string{
 			"00111d0000010c",
 			"00071d00002100051119652d000018000420033c4c56006603426f629012f61406e8998ee7b2ae",
-			"00071d00001d00051105782d0000140a0c1c2605416c6963650b1c2c360568656c6c6f",
+			// 飘屏颜色显式为黑色，验证广播和字幕都保留零值。
+			"00071d00002000051105782d0000170a0c1c2605416c6963650b1c2c360568656c6c6f6a0c0b",
 		} {
 			frame, _ := hex.DecodeString(s)
 			if err := conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
@@ -60,9 +61,11 @@ func TestHuyaRecording(t *testing.T) {
 		rec.client.ServerURL = "ws" + strings.TrimPrefix(server.URL, "http")
 		received := make(chan struct{})
 		var events []string
+		var color any
 		rec.SetBroadcastCallback(func(kind, name, text string, extra map[string]interface{}) {
 			events = append(events, kind+"/"+name+"/"+text)
 			if kind == "danmaku" {
+				color = extra["color"]
 				close(received)
 			}
 		})
@@ -83,6 +86,8 @@ func TestHuyaRecording(t *testing.T) {
 		require.Equal(t, len(events), rec.GetCount())
 		data, err := os.ReadFile(output)
 		require.NoError(t, err)
+		require.Equal(t, 0, color)
+		require.Contains(t, string(data), `{\c&H00000000&\3c&HFFFFFF&}`)
 		if enabled {
 			require.Equal(t, []string{"gift/Bob/虎粮", "danmaku/Alice/hello"}, events)
 			require.Contains(t, string(data), "Bob 赠送 虎粮 x3")

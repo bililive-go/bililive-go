@@ -97,6 +97,11 @@ func parseDanmaku(data []byte) (DanmakuMsg, bool) {
 		}
 	}
 
+	// B 站缺省颜色沿用白色，公共字幕和实时面板会把 0 当成黑色。
+	if msg.Color <= 0 {
+		msg.Color = 0xffffff
+	}
+
 	// dm_v2 解析后仍然没有内容，丢弃
 	if msg.Content == "" {
 		return DanmakuMsg{}, false
