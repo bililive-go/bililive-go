@@ -233,6 +233,14 @@
   white-space: nowrap;
 }
 
+/* 黑色弹幕在黑底列表中需要浅色衬底。 */
+.dm-content-black {
+  background: #e6e6e6;
+  border-radius: 3px;
+  padding: 0 4px;
+  line-height: 22px;
+}
+
 /* 礼物/SC/舰长消息文字颜色 */
 
 /* 价格徽章 */

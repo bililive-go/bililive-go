@@ -94,6 +94,7 @@ type DanmakuConfig struct {
 	RecordGift       *bool  `yaml:"record_gift,omitempty" json:"record_gift,omitempty"`               // 是否录制礼物（哔哩哔哩）
 	RecordDouyuGift  *bool  `yaml:"record_douyu_gift,omitempty" json:"record_douyu_gift,omitempty"`   // 是否录制礼物（斗鱼）
 	RecordDouyinGift *bool  `yaml:"record_douyin_gift,omitempty" json:"record_douyin_gift,omitempty"` // 是否录制礼物（抖音）
+	RecordHuyaGift   *bool  `yaml:"record_huya_gift,omitempty" json:"record_huya_gift,omitempty"`     // 是否录制礼物（虎牙）
 	RecordGuard      *bool  `yaml:"record_guard,omitempty" json:"record_guard,omitempty"`             // 是否录制上舰
 	RecordSuperChat  *bool  `yaml:"record_super_chat,omitempty" json:"record_super_chat,omitempty"`   // 是否录制SC
 	ShowUsername     *bool  `yaml:"show_username,omitempty" json:"show_username,omitempty"`           // 是否显示弹幕发送人（适用于全部消息类型）
@@ -115,6 +116,7 @@ var defaultDanmakuConfig = DanmakuConfig{
 	RecordGift:       BoolPtr(true),
 	RecordDouyuGift:  BoolPtr(true),
 	RecordDouyinGift: BoolPtr(true),
+	RecordHuyaGift:   BoolPtr(true),
 	RecordGuard:      BoolPtr(true),
 	RecordSuperChat:  BoolPtr(true),
 	ShowUsername:     BoolPtr(false),
@@ -218,6 +220,12 @@ func (d *DanmakuConfig) SetDefaultsWithPlatform(platformKey string) {
 	} else {
 		d.RecordDouyinGift = nil
 	}
+	// 虎牙礼物只在全局补默认值，平台、房间未指定时保留 nil 以继承上级配置。
+	if platformKey == "" && d.RecordHuyaGift == nil {
+		d.RecordHuyaGift = BoolPtr(true)
+	} else if platformKey != "" && platformKey != "huya" {
+		d.RecordHuyaGift = nil
+	}
 }
 
 // Validate 验证弹幕配置参数的有效性
@@ -297,6 +305,9 @@ func mergeDanmakuConfig(base, override *DanmakuConfig) DanmakuConfig {
 	if override.RecordDouyinGift != nil {
 		result.RecordDouyinGift = override.RecordDouyinGift
 	}
+	if override.RecordHuyaGift != nil {
+		result.RecordHuyaGift = override.RecordHuyaGift
+	}
 	if override.RecordGuard != nil {
 		result.RecordGuard = override.RecordGuard
 	}
@@ -328,6 +339,7 @@ func (d *DanmakuConfig) clonePointerFields() {
 	d.RecordGift = dupBoolPtr(d.RecordGift)
 	d.RecordDouyuGift = dupBoolPtr(d.RecordDouyuGift)
 	d.RecordDouyinGift = dupBoolPtr(d.RecordDouyinGift)
+	d.RecordHuyaGift = dupBoolPtr(d.RecordHuyaGift)
 	d.RecordGuard = dupBoolPtr(d.RecordGuard)
 	d.RecordSuperChat = dupBoolPtr(d.RecordSuperChat)
 	d.ShowUsername = dupBoolPtr(d.ShowUsername)
@@ -368,6 +380,9 @@ func StripIrrelevantDanmakuFields(d *DanmakuConfig, platformKey string) {
 	}
 	if platformKey != "douyu" {
 		d.RecordDouyuGift = nil
+	}
+	if platformKey != "huya" {
+		d.RecordHuyaGift = nil
 	}
 	if platformKey != "douyin" {
 		d.RecordDouyinGift = nil
@@ -586,7 +601,7 @@ type OverridableConfig struct {
 	OnRecordFinished     *OnRecordFinished     `yaml:"on_record_finished,omitempty" json:"on_record_finished,omitempty"`         // 录制完成后的动作
 	TimeoutInUs          *int                  `yaml:"timeout_in_us,omitempty" json:"timeout_in_us,omitempty"`                   // 超时设置(微秒)
 	StreamPreference     *StreamPreference     `yaml:"stream_preference,omitempty" json:"stream_preference,omitempty"`           // 流偏好配置
-	DanmakuEnable        *bool                 `yaml:"danmaku_enable,omitempty" json:"danmaku_enable,omitempty"`                 // 是否录制弹幕（支持哔哩哔哩、抖音、斗鱼）
+	DanmakuEnable        *bool                 `yaml:"danmaku_enable,omitempty" json:"danmaku_enable,omitempty"`                 // 是否录制弹幕（支持哔哩哔哩、抖音、斗鱼、虎牙）
 	Danmaku              *DanmakuConfig        `yaml:"danmaku,omitempty" json:"danmaku,omitempty"`                               // 弹幕录制参数
 }
 

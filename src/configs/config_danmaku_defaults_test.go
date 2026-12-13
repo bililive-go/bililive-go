@@ -38,6 +38,7 @@ func assertPackageDanmakuDefaultsIntact(t *testing.T, after string) {
 		{"record_gift", defaultDanmakuConfig.RecordGift},
 		{"record_douyu_gift", defaultDanmakuConfig.RecordDouyuGift},
 		{"record_douyin_gift", defaultDanmakuConfig.RecordDouyinGift},
+		{"record_huya_gift", defaultDanmakuConfig.RecordHuyaGift},
 		{"record_guard", defaultDanmakuConfig.RecordGuard},
 		{"record_super_chat", defaultDanmakuConfig.RecordSuperChat},
 	} {
@@ -78,6 +79,7 @@ func TestCustomDanmakuYamlDoesNotPollutePackageDefaults(t *testing.T) {
   record_gift: false
   record_douyu_gift: false
   record_douyin_gift: false
+  record_huya_gift: false
   record_guard: false
   record_super_chat: false
 `
@@ -160,5 +162,34 @@ func TestOpacity128MigratesOnlyOnce(t *testing.T) {
 	}
 	if got := derefInt(c2.PlatformConfigs["bilibili"].Danmaku.Opacity); got != 128 {
 		t.Fatalf("往返后平台级 opacity = %v, 期望保持 128", got)
+	}
+}
+
+func TestHuyaGiftInheritance(t *testing.T) {
+	cfg := NewConfig()
+	cfg.Danmaku.RecordHuyaGift = BoolPtr(false)
+	platform := PlatformConfig{OverridableConfig: OverridableConfig{Danmaku: &DanmakuConfig{FontSize: 42}}}
+	cfg.PlatformConfigs["huya"] = platform
+	if err := cfg.ValidatePlatformConfigs(); err != nil {
+		t.Fatal(err)
+	}
+	room := LiveRoom{Url: "https://www.huya.com/example", OverridableConfig: OverridableConfig{Danmaku: &DanmakuConfig{}}}
+	check := func(want bool) {
+		t.Helper()
+		got := cfg.ResolveConfigForRoom(&room, GetPlatformKeyFromUrl(room.Url)).Danmaku.RecordHuyaGift
+		if got == nil || *got != want {
+			t.Fatalf("虎牙礼物开关 = %v，期望 %v", derefBool(got), want)
+		}
+		*got = !want
+	}
+	check(false)
+	platform.Danmaku.RecordHuyaGift = BoolPtr(true)
+	check(true)
+	room.Danmaku.RecordHuyaGift = BoolPtr(false)
+	check(false)
+	check(false)
+	StripIrrelevantDanmakuFields(room.Danmaku, "douyu")
+	if room.Danmaku.RecordHuyaGift != nil {
+		t.Fatal("斗鱼房间不应保留虎牙礼物开关")
 	}
 }

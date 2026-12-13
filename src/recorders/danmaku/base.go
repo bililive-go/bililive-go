@@ -13,7 +13,7 @@ import (
 // 当设置时，每条弹幕/礼物/SC/舰长消息都会同时通过此回调广播
 type DanmakuBroadcastCallback func(msgType, username, content string, extra map[string]interface{})
 
-// baseRecorder 提供三个平台弹幕录制器的公共字段和方法。
+// baseRecorder 提供各平台弹幕录制器的公共字段和方法。
 type baseRecorder struct {
 	mu          sync.Mutex
 	running     bool

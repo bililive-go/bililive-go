@@ -418,7 +418,7 @@ func TestGetStreamInfosForLolHTTP(t *testing.T) {
 
 	buildHTML := func(streamListJSON string) string {
 		return fmt.Sprintf(
-			`<html><script>var hyPlayerConfig = {stream: {"vMultiStreamInfo":[{"sDisplayName":"蓝光"}],"data":[{"gameStreamInfoList":%s}]}}; </script></html>`,
+			`<html><script>var hyPlayerConfig = {stream: {"vMultiStreamInfo":[{"sDisplayName":"蓝光"}],"data":[{"gameLiveInfo":{"uid":"1234567890123","profileRoom":1234},"gameStreamInfoList":%s}]}}; </script></html>`,
 			streamListJSON,
 		)
 	}
@@ -444,6 +444,7 @@ func TestGetStreamInfosForLolHTTP(t *testing.T) {
 		require.Len(t, infos, 1)
 		assert.True(t, strings.HasPrefix(infos[0].Url.String(), "https://tx.flv.huya.com/src/lol_room.flv?"))
 		assert.Equal(t, uaForLol, infos[0].HeadersForDownloader["User-Agent"])
+		assert.Equal(t, "1234567890123", l.GetRoomID())
 	})
 
 	t.Run("响应中全部条目无效时返回错误", func(t *testing.T) {
@@ -467,4 +468,15 @@ func TestGetStreamInfosForLolHTTP(t *testing.T) {
 		assert.Nil(t, infos)
 		assert.Contains(t, err.Error(), "未找到有效的虎牙直播流地址")
 	})
+}
+
+func TestDanmakuPresenterUID(t *testing.T) {
+	l := &Live{}
+	streams := gjson.Parse(`[{},{"lPresenterUid":"9876543210"}]`).Array()
+	l.setPresenterUID(gjson.Parse(`{"uid":1234567890,"profileRoom":8888}`), streams)
+	assert.Equal(t, "1234567890", l.GetRoomID())
+	l.setPresenterUID(gjson.Result{}, streams)
+	assert.Equal(t, "9876543210", l.GetRoomID())
+	l.setPresenterUID(gjson.Parse(`{"profileRoom":8888}`), nil)
+	assert.Empty(t, l.GetRoomID(), "不能沿用旧主播 UID 或把房间号当成 UID")
 }
