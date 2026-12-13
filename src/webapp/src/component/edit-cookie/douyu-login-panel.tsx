@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Button, Spin, Input, Badge, Alert, Divider, notification } from 'antd';
+import QRCode from 'qrcode';
 import API from '../../utils/api';
 import './edit-cookie.css';
 
@@ -14,7 +15,20 @@ interface DouyuLoginPanelProps {
     api: API;
 }
 
-type QRStatus = 'loading' | 'active' | 'scanned' | 'expired' | 'success';
+const QR_REQUEST_TIMEOUT_MS = 20000;
+const QR_IMAGE_TIMEOUT_MS = 10000;
+
+interface QRImage {
+    src: string;
+    onLoad: () => void;
+    onError: () => void;
+}
+
+type QRState =
+    | { status: 'loading'; message: string }
+    | { status: 'rendering' | 'active' | 'scanned'; image: QRImage }
+    | { status: 'success'; user: DouyuIdentity }
+    | { status: 'error'; title: string; detail?: string };
 
 interface DouyuIdentity {
     uid: string;
@@ -78,39 +92,11 @@ const parseDouyuCookieExpiry = (cookieStr: string): number | null => {
 };
 
 const DouyuLoginPanel: React.FC<DouyuLoginPanelProps> = ({ initialCookie, onScanSuccess, api }) => {
-    const [qrCodeUrl, setQrCodeUrl] = useState('');
-    const [loginStatus, setLoginStatus] = useState<QRStatus>('loading');
-    const [loginMsg, setLoginMsg] = useState('正在获取二维码...');
-    const [loginUser, setLoginUser] = useState<DouyuIdentity | null>(null);
+    const [attempt, setAttempt] = useState(0);
+    const [qr, setQr] = useState<QRState>({ status: 'loading', message: '正在获取二维码...' });
     const [textView, setTextView] = useState(initialCookie);
     const [authStatus, setAuthStatus] = useState<DouyuAuthStatus | null>(null);
-
-    const pollTimerRef = useRef<any>(null);
     const isMounted = useRef(true);
-    // 连续轮询失败计数：后端持续异常（如网络中断）时避免每 2s 无限重试
-    const pollErrorCountRef = useRef(0);
-    // 上一次轮询是否仍未返回：上游超时 15s 而间隔只有 2s，不挡住会堆积并发请求
-    const pollInFlightRef = useRef(false);
-    // 二维码有效期截止时间戳：斗鱼侧 error 码长期不回 -1 时，前端也必须自行停止轮询
-    const qrDeadlineRef = useRef(0);
-    // 轮询会话代号：刷新二维码会开启新一轮轮询，而上一轮的请求可能仍在路上（上游超时可达 15s）。
-    // 不做隔离的话，迟到的旧响应会 stopPolling() 停掉刚起的新定时器，并把界面打成"已失效/连续失败"。
-    const pollSessionRef = useRef(0);
-
-    const stopPolling = useCallback(() => {
-        if (pollTimerRef.current) {
-            clearInterval(pollTimerRef.current);
-            pollTimerRef.current = null;
-        }
-        pollInFlightRef.current = false;
-    }, []);
-
-    // 二维码到期/连续失败后的统一收尾：停止轮询并提示刷新
-    const giveUpPolling = useCallback((msg: string) => {
-        stopPolling();
-        setLoginStatus('expired');
-        setLoginMsg(msg);
-    }, [stopPolling]);
 
     // 父组件在扫码成功后会重新拉取服务端 cookie 并更新 initialCookie，同步到本地显示
     useEffect(() => {
@@ -129,145 +115,162 @@ const DouyuLoginPanel: React.FC<DouyuLoginPanelProps> = ({ initialCookie, onScan
     }, [api]);
 
     useEffect(() => {
+        isMounted.current = true;
         fetchAuthStatus();
         // 低频刷新：续期由后台按需触发（约每 3 天一次；临时失败按 6 小时退避，判定凭证失效后 24 小时才再试），
         // 面板开着不动的话"已自动续期/已判定失效"永远看不到。60s 一次足够，且接口只读配置、无外部请求。
         const timer = setInterval(fetchAuthStatus, 60000);
-        return () => clearInterval(timer);
-    }, [fetchAuthStatus]);
-
-    const startPolling = useCallback((code: string) => {
-        stopPolling();
-        const session = ++pollSessionRef.current;
-        pollErrorCountRef.current = 0;
-        pollTimerRef.current = setInterval(() => {
-            if (pollInFlightRef.current) return; // 上一次还没回来就先跳过，避免请求堆积
-            if (qrDeadlineRef.current && Date.now() > qrDeadlineRef.current) {
-                giveUpPolling('二维码已超时失效，请点击下方按钮刷新');
-                return;
-            }
-            pollInFlightRef.current = true;
-            api.pollDouyuQRCode(code)
-                .then((res: any) => {
-                    // 迟到的旧会话响应一律丢弃：它既不能改状态，也不该重置新会话的在途标记
-                    if (!isMounted.current || session !== pollSessionRef.current) return;
-                    pollInFlightRef.current = false;
-                    // 后端统一响应格式为 {err_no, err_msg, data}
-                    if (res.err_no !== 0 || !res.data) {
-                        pollErrorCountRef.current += 1;
-                    } else {
-                        pollErrorCountRef.current = 0;
-                    }
-                    if (pollErrorCountRef.current >= 5) {
-                        giveUpPolling('登录状态查询连续失败，请刷新二维码重试');
-                        return;
-                    }
-                    if (res.err_no !== 0 || !res.data) return;
-                    const data = res.data;
-                    switch (data.state) {
-                        case 'waiting':
-                            setLoginStatus('active');
-                            setLoginMsg('请用斗鱼 App 扫码');
-                            break;
-                        case 'scanned':
-                            setLoginStatus('scanned');
-                            setLoginMsg('已扫码，请在手机上确认登录');
-                            break;
-                        case 'success':
-                            stopPolling();
-                            setLoginStatus('success');
-                            setLoginMsg('登录成功，Cookie 已自动保存并生效');
-                            setLoginUser({ uid: data.uid, nickname: data.nickname });
-                            // 后端不回传 cookie 原文，重新拉取服务端最新值刷新 TextArea，
-                            // 避免用户基于过期的旧文本编辑并保存、覆盖掉新登录态
-                            onScanSuccess?.();
-                            fetchAuthStatus();
-                            notification.success({
-                                message: '斗鱼登录成功',
-                                description: '登录 Cookie 已保存，新的录制将携带登录态（可消除约 5 分钟的匿名断流）',
-                            });
-                            break;
-                        case 'expired':
-                            stopPolling();
-                            setLoginStatus('expired');
-                            setLoginMsg('二维码已失效，请点击下方按钮刷新');
-                            break;
-                        case 'rejected':
-                            stopPolling();
-                            setLoginStatus('expired');
-                            setLoginMsg('登录被取消或拒绝，请刷新二维码重试');
-                            break;
-                        case 'save_failed':
-                            // 手机端已确认、一次性登录票据已消耗：反复重扫没用，必须先让配置文件可写
-                            stopPolling();
-                            setLoginStatus('expired');
-                            setLoginMsg('登录已在手机上确认成功，但写入配置文件失败，请检查磁盘空间与配置文件是否可写后重新扫码' + (data.msg ? `（${data.msg}）` : ''));
-                            break;
-                        default:
-                            // 未识别的状态（后端/上游接口变更）必须可见，否则用户只看到"请扫码"却永远扫不上
-                            giveUpPolling('登录状态无法识别' + (data.msg ? `：${data.msg}` : '') + '，请刷新二维码重试');
-                            break;
-                    }
-                })
-                .catch(() => {
-                    if (!isMounted.current || session !== pollSessionRef.current) return;
-                    pollInFlightRef.current = false;
-                    // 后端把上游失败统一回成 HTTP 5xx，此时 Promise 直接 reject，
-                    // 上面的 err_no 计数走不到；不在此处计数的话熔断逻辑就是死代码，会每 2s 无限重试。
-                    pollErrorCountRef.current += 1;
-                    if (pollErrorCountRef.current >= 5) {
-                        giveUpPolling('登录状态查询连续失败，请检查网络后刷新二维码重试');
-                    }
-                });
-        }, 2000);
-    }, [api, stopPolling, giveUpPolling, onScanSuccess, fetchAuthStatus]);
-
-    const getDouyuQRCode = useCallback(() => {
-        // 先断掉旧会话：正在路上的上一轮轮询响应不能再回来改状态
-        stopPolling();
-        pollSessionRef.current += 1;
-        // 清掉旧二维码图：加载中仍挂着上一张时，用户扫到的是已经作废的码
-        setQrCodeUrl('');
-        setLoginStatus('loading');
-        setLoginMsg('正在获取二维码...');
-        setLoginUser(null);
-        qrDeadlineRef.current = 0;
-        api.getDouyuQRCode()
-            .then((res: any) => {
-                if (!isMounted.current) return;
-                if (res.err_no === 0 && res.data) {
-                    setQrCodeUrl(res.data.qr_url);
-                    setLoginStatus('active');
-                    setLoginMsg('请用斗鱼 App 扫码');
-                    // 二维码有有效期（斗鱼回 300 秒）：上游状态异常时前端也要自行到期停止轮询
-                    const expire = Number(res.data.expire) || 0;
-                    qrDeadlineRef.current = expire > 0 ? Date.now() + expire * 1000 : 0;
-                    startPolling(res.data.code);
-                } else {
-                    setLoginStatus('expired');
-                    setLoginMsg('获取二维码失败: ' + (res.err_msg || '未知错误'));
-                }
-            })
-            .catch(err => {
-                if (!isMounted.current) return;
-                setLoginStatus('expired');
-                setLoginMsg('获取二维码失败，请检查网络');
-                console.error(err);
-            });
-    }, [api, startPolling, stopPolling]);
-
-    useEffect(() => {
-        isMounted.current = true;
-        getDouyuQRCode();
         return () => {
             isMounted.current = false;
-            stopPolling();
+            clearInterval(timer);
         };
-    }, [getDouyuQRCode, stopPolling]);
+    }, [fetchAuthStatus]);
+
+    // 每次刷新独立管理取码、制图和轮询，旧会话的图片事件和请求不能再改变新码的状态。
+    useEffect(() => {
+        let closed = false;
+        let inFlight = false;
+        let awaitingFinalResult = false;
+        let timeoutTimer: number;
+        let expiryTimer: number;
+        let pollTimer: number | undefined;
+
+        const close = () => {
+            closed = true;
+            window.clearTimeout(timeoutTimer);
+            window.clearTimeout(expiryTimer);
+            window.clearInterval(pollTimer);
+        };
+        const fail = (title: string, detail?: string) => {
+            if (closed) return;
+            close();
+            setQr({ status: 'error', title, detail });
+        };
+        const expired = () => {
+            if (!inFlight) return fail('二维码已过期');
+            // 最后一次查询可能已在后端换取并保存 Cookie。到期后收起旧码，等这次查询给出结果。
+            awaitingFinalResult = true;
+            window.clearInterval(pollTimer);
+            setQr({ status: 'loading', message: '正在确认登录结果...' });
+            timeoutTimer = window.setTimeout(() => {
+                // 允许手动重试，但在刷新前仍接收后端的最终结果。
+                setQr({ status: 'error', title: '登录状态查询超时', detail: '如已在手机上确认，请稍候' });
+            }, QR_REQUEST_TIMEOUT_MS);
+        };
+        const imageFailed = () => fail('二维码加载失败，请重试');
+
+        const startPolling = (code: string, image: QRImage, deadline: number) => {
+            let errors = 0;
+            const poll = async () => {
+                // 上游超时可达 15 秒，避免查询堆积。
+                if (closed || inFlight) return;
+                if (Date.now() >= deadline) return expired();
+                inFlight = true;
+                const result: any = await api.pollDouyuQRCode(code).catch(() => null);
+                inFlight = false;
+                const data = result?.err_no === 0 ? result.data : null;
+                // 后端已保存 Cookie，即使用户刚刷新了二维码，也应同步服务端的最新值。
+                if (data?.state === 'success' && isMounted.current) {
+                    onScanSuccess?.();
+                    fetchAuthStatus();
+                }
+                if (closed) return;
+                if ((awaitingFinalResult || Date.now() >= deadline) && data?.state !== 'success' && data?.state !== 'save_failed') {
+                    return expired();
+                }
+                if (!data) {
+                    if (++errors >= 5) fail('登录状态查询失败', '连续查询失败，请检查网络后重试');
+                    return;
+                }
+                errors = 0;
+                switch (data.state) {
+                    case 'waiting':
+                        setQr(prev => prev.status === 'active' ? prev : { status: 'active', image });
+                        break;
+                    case 'scanned':
+                        setQr(prev => prev.status === 'scanned' ? prev : { status: 'scanned', image });
+                        break;
+                    case 'success':
+                        close();
+                        setQr({ status: 'success', user: { uid: data.uid, nickname: data.nickname } });
+                        notification.success({
+                            message: '斗鱼登录成功',
+                            description: '登录 Cookie 已保存，新的录制将携带登录态（可消除约 5 分钟的匿名断流）',
+                        });
+                        break;
+                    case 'expired':
+                        expired();
+                        break;
+                    case 'rejected':
+                        fail('登录被取消或拒绝');
+                        break;
+                    case 'save_failed':
+                        // 一次性登录票据已消耗，必须先让配置文件可写。
+                        fail('登录 Cookie 保存失败', '登录已在手机上确认成功，但写入配置文件失败，请检查磁盘空间与配置文件是否可写后重新扫码' + (data.msg ? `（${data.msg}）` : ''));
+                        break;
+                    default:
+                        fail('登录状态无法识别', data.msg);
+                }
+            };
+            pollTimer = window.setInterval(poll, 2000);
+        };
+
+        const load = async () => {
+            setQr({ status: 'loading', message: '正在获取二维码...' });
+            timeoutTimer = window.setTimeout(() => fail('获取二维码失败', '请求超时，请检查网络后重试'), QR_REQUEST_TIMEOUT_MS);
+            let res: any;
+            try {
+                res = await api.getDouyuQRCode();
+            } catch (err) {
+                // 请求封装将后端的 err_msg 放进 Error，浏览器断网时 fetch 则抛出 TypeError。
+                const detail = err instanceof Error && !(err instanceof TypeError) ? err.message : '';
+                fail('获取二维码失败', detail || '请检查网络后重试');
+                return;
+            }
+            if (closed) return;
+            window.clearTimeout(timeoutTimer);
+            const { qr_url, code, expire } = res?.data || {};
+            if (res?.err_no !== 0 || typeof qr_url !== 'string' || !qr_url || typeof code !== 'string' || !code) {
+                fail('获取二维码失败', res?.err_msg || '接口未返回有效的二维码信息');
+                return;
+            }
+
+            // 有效期从取码成功开始计算，制图和浏览器解码也占用这段时间。
+            const deadline = expire > 0 ? Date.now() + expire * 1000 : Infinity;
+            if (expire > 0) expiryTimer = window.setTimeout(expired, expire * 1000);
+            setQr({ status: 'loading', message: '正在加载二维码...' });
+            timeoutTimer = window.setTimeout(imageFailed, QR_IMAGE_TIMEOUT_MS);
+            let src: string;
+            try {
+                src = await QRCode.toDataURL(qr_url, { margin: 4 });
+            } catch {
+                imageFailed();
+                return;
+            }
+            if (closed) return;
+
+            const image: QRImage = {
+                src,
+                onError: imageFailed,
+                onLoad: () => {
+                    if (closed || pollTimer !== undefined) return;
+                    if (Date.now() >= deadline) return expired();
+                    window.clearTimeout(timeoutTimer);
+                    setQr({ status: 'active', image });
+                    startPolling(code, image, deadline);
+                },
+            };
+            setQr({ status: 'rendering', image });
+        };
+        load();
+        return close;
+    }, [api, attempt, fetchAuthStatus, onScanSuccess]);
 
     // 验证卡片展示的身份：优先扫码结果，其次从当前 Cookie 文本实时解析
+    const canScan = qr.status === 'active';
+    const scanSucceeded = qr.status === 'success';
+    const loginUser = scanSucceeded ? qr.user : null;
     const displayUser = loginUser || parseDouyuIdentity(textView);
-    const scanSucceeded = loginStatus === 'success';
 
     // 后台续期状态：needRescan 表示 safeAuth 换票已判定凭证失效，必须由用户重新扫码
     const needRescan = !!authStatus?.need_rescan;
@@ -293,7 +296,7 @@ const DouyuLoginPanel: React.FC<DouyuLoginPanelProps> = ({ initialCookie, onScan
             // authStatus 尚未返回时同样不能断言"续期未成功"，口径与 ltp0Missing 保持一致。
             expiryInfo = authStatus === null || (hasLtp0 && !needRescan)
                 ? { text: `本地 Cookie 文本的签名已于 ${until} 到期，登录态以后端自动续期状态为准`, color: '#8c8c8c' }
-                : { text: `Cookie 已于 ${until} 过期，自动续期未成功，请重新扫码登录`, color: '#ff4d4f' };
+                : { text: `Cookie 已于 ${until} 过期，自动续期未成功，需重新登录`, color: '#ff4d4f' };
         } else if (remainDays <= 2) {
             expiryInfo = { text: `Cookie 将于 ${until} 过期（剩余不足 2 天），系统会自动续期`, color: '#fa8c16' };
         } else {
@@ -309,12 +312,12 @@ const DouyuLoginPanel: React.FC<DouyuLoginPanelProps> = ({ initialCookie, onScan
     const statusLine = scanSucceeded
         ? { text: '状态：扫码登录成功，Cookie 已自动保存并应用到运行中的房间', color: '#52c41a' }
         : needRescan
-            ? { text: '状态：长期凭证已失效，自动续期未成功，请重新扫码', color: '#ff4d4f' }
+            ? { text: '状态：长期凭证已失效，自动续期未成功，需重新登录', color: '#ff4d4f' }
             : authStatus === null
                 ? { text: '状态：正在读取登录状态...', color: '#8c8c8c' }
                 : authStatus.logged_in
                     ? { text: '状态：检测到有效登录 Cookie，录制将自动携带登录态', color: '#52c41a' }
-                    : { text: '状态：当前没有可用的登录 Cookie，斗鱼房间为匿名录制（约 5 分钟被切断一次），请扫码登录', color: '#ff4d4f' };
+                    : { text: '状态：当前没有可用的登录 Cookie，斗鱼房间为匿名录制（约 5 分钟被切断一次）', color: '#ff4d4f' };
 
     return (
         <div className="bili-login-container">
@@ -323,64 +326,46 @@ const DouyuLoginPanel: React.FC<DouyuLoginPanelProps> = ({ initialCookie, onScan
                     type="error"
                     showIcon
                     style={{ marginBottom: 12 }}
-                    message={<span style={{ fontWeight: 700, fontSize: '15px' }}>斗鱼自动续期失败，请重新扫码登录</span>}
-                    description="长期凭证（LTP0）已失效，后台无法再自动续期；当前 Cookie 到期后斗鱼房间会退回匿名录制、约 5 分钟被切断一次。请用斗鱼 App 扫描左侧二维码，扫码成功后本提示自动撤销（若这一次斗鱼未下发新的长期凭证，自动续期需再扫一次码才会恢复）。"
+                    message={<span style={{ fontWeight: 700, fontSize: '15px' }}>斗鱼自动续期失败，需重新登录</span>}
+                    description="长期凭证（LTP0）已失效，后台无法再自动续期；当前 Cookie 到期后斗鱼房间会退回匿名录制、约 5 分钟被切断一次。扫码成功后本提示自动撤销（若这一次斗鱼未下发新的长期凭证，自动续期需再扫一次码才会恢复）。"
                 />
             )}
             <div className="bili-login-layout">
-                {/* QR Section */}
+                {/* 斗鱼扫码登录 */}
                 <div className="bili-qr-section">
                     <div className="section-label" style={{ borderLeft: 'none', paddingLeft: 0, justifyContent: 'center' }}>
                         斗鱼 App 扫码登录
                     </div>
                     <div className="qr-frame">
-                        {loginStatus === 'loading' ? (
-                            <div className="qr-overlay"><Spin tip="获取中..." /></div>
-                        ) : (
-                            <>
-                                {/* 没有二维码 URL 时不渲染 img：src 里的 data= 为空会画出一张无意义图，
-                                    用户对着它扫码只会失败 */}
-                                {qrCodeUrl && (
-                                    <img
-                                        className="qr-image"
-                                        src={`https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(qrCodeUrl)}`}
-                                        alt="QR Code"
-                                    />
-                                )}
-                                {(loginStatus === 'scanned' || loginStatus === 'success' || loginStatus === 'expired') && (
-                                    <div className="qr-overlay">
-                                        <div className="qr-status-icon">
-                                            {loginStatus === 'scanned' && '📱'}
-                                            {loginStatus === 'success' && '✅'}
-                                            {loginStatus === 'expired' && '⌛'}
-                                        </div>
-                                        <div className="qr-status-text">
-                                            {loginStatus === 'scanned' && '已扫描，待确认'}
-                                            {loginStatus === 'success' && '登录成功'}
-                                            {loginStatus === 'expired' && '二维码已失效'}
-                                        </div>
-                                        {loginStatus === 'expired' && (
-                                            <div style={{ color: '#8c8c8c', fontSize: '12px', marginTop: 4 }}>
-                                                点击下方按钮获取新二维码
-                                            </div>
-                                        )}
-                                    </div>
-                                )}
-                            </>
+                        {'image' in qr && (
+                            <img className="qr-image" alt="斗鱼登录二维码" {...qr.image} />
+                        )}
+                        {(qr.status === 'loading' || qr.status === 'rendering') && (
+                            <div className="qr-overlay"><Spin /></div>
+                        )}
+                        {(qr.status === 'scanned' || qr.status === 'success') && (
+                            <div className="qr-overlay">
+                                <div className="qr-status-icon">{scanSucceeded ? '✅' : '📱'}</div>
+                                <div className="qr-status-text">{scanSucceeded ? '登录成功' : '已扫描，待确认'}</div>
+                            </div>
+                        )}
+                        {qr.status === 'error' && (
+                            <div className="qr-overlay qr-error" role="alert">
+                                <div className="qr-status-text">{qr.title}</div>
+                                <Button type="primary" onClick={() => setAttempt(n => n + 1)}>
+                                    刷新二维码
+                                </Button>
+                            </div>
                         )}
                     </div>
-                    <div className="login-msg-text">{loginMsg}</div>
-                    {loginStatus === 'expired' && (
-                        <Button
-                            className="verify-btn"
-                            size="small"
-                            type="primary"
-                            style={{ marginTop: 10 }}
-                            onClick={getDouyuQRCode}
-                        >
-                            刷新二维码
-                        </Button>
-                    )}
+                    <div className="login-msg-text" aria-live="polite" style={{ overflowWrap: 'anywhere' }}>
+                        {qr.status === 'loading' && qr.message}
+                        {qr.status === 'rendering' && '正在加载二维码...'}
+                        {qr.status === 'active' && '请用斗鱼 App 扫码'}
+                        {qr.status === 'scanned' && '已扫码，请在手机上确认登录'}
+                        {qr.status === 'success' && '登录成功，Cookie 已自动保存并生效'}
+                        {qr.status === 'error' && qr.detail}
+                    </div>
                 </div>
 
                 {/* Cookie 状态展示（只读） */}
@@ -390,13 +375,13 @@ const DouyuLoginPanel: React.FC<DouyuLoginPanelProps> = ({ initialCookie, onScan
                     </div>
                     <TextArea
                         className="cookie-textarea"
-                        placeholder="尚无 Cookie，请在左侧扫码登录"
+                        placeholder="尚无 Cookie"
                         value={textView}
                         autoSize={{ minRows: 6, maxRows: 6 }}
                         readOnly
                     />
                     <div className="manual-tip">
-                        斗鱼登录 Cookie 只能通过扫码获取，且会随长期凭证自动续期，无需也不能手动编辑。若下方提示已过期且持续无法自动续期，请重新扫码。
+                        斗鱼登录 Cookie 只能通过扫码获取，且会随长期凭证自动续期，无需也不能手动编辑。若下方提示已过期且持续无法自动续期，需重新登录。
                     </div>
 
                     {displayUser ? (
@@ -419,13 +404,14 @@ const DouyuLoginPanel: React.FC<DouyuLoginPanelProps> = ({ initialCookie, onScan
                             {hasLtp0 && nextRenewAt > 0 && (
                                 <div style={{ fontSize: '13px', color: needRescan ? '#ff4d4f' : '#8c8c8c', marginTop: '4px' }}>
                                     {needRescan
-                                        ? `将在 ${formatStamp(nextRenewAt)} 自动重试续期，若持续失败请重新扫码`
+                                        ? `将在 ${formatStamp(nextRenewAt)} 自动重试续期，若持续失败需重新登录`
                                         : `下次自动续期：${formatStamp(nextRenewAt)}（系统自动完成，无需操作）`}
                                 </div>
                             )}
                             {ltp0Missing && (
                                 <div style={{ fontSize: '13px', color: '#fa8c16', marginTop: '4px' }}>
-                                    尚未记录长期凭证（LTP0），Cookie 过期后无法自动续期，建议重新扫码一次以启用自动续期
+                                    尚未记录长期凭证（LTP0），Cookie 过期后无法自动续期
+                                    {canScan && '，建议重新扫码一次以启用自动续期'}
                                 </div>
                             )}
                         </div>
@@ -433,8 +419,8 @@ const DouyuLoginPanel: React.FC<DouyuLoginPanelProps> = ({ initialCookie, onScan
                         <div className="verification-card pending">
                             <span>
                                 {textView
-                                    ? '当前 Cookie 未包含登录字段（acf_uid），请重新扫码登录'
-                                    : '请在左侧扫码登录'}
+                                    ? '当前 Cookie 未包含登录字段（acf_uid）'
+                                    : canScan ? '请在左侧扫码登录' : '当前没有可用的登录 Cookie'}
                             </span>
                         </div>
                     )}
@@ -452,7 +438,7 @@ const DouyuLoginPanel: React.FC<DouyuLoginPanelProps> = ({ initialCookie, onScan
                     <div style={{ fontSize: '14px' }}>
                         匿名（无 Cookie）录制会被斗鱼 CDN 约 5 分钟切断一次流并不断重开分段，需要保持登录态。斗鱼登录 Cookie 只能通过扫码获取，其使用方式如下：
                         <ul className="instruction-list">
-                            <li>用手机 <b>斗鱼 App</b> 扫描左侧二维码并确认登录，Cookie 会由后端自动保存并立即生效。</li>
+                            <li>二维码显示后，用手机 <b>斗鱼 App</b> 扫码并确认登录，Cookie 会由后端自动保存并立即生效。</li>
                             <li>主站登录 Cookie（<b>acf_*</b>）约 6 天有效；扫码时后端同时记录了长期凭证 <b>LTP0</b>，之后系统会在到期前<b>自动按需换票续期</b>（约每 3 天一次），无需你再次操作。</li>
                             <li>只有当长期凭证也失效（页面顶部出现红色"自动续期失败"提示）时，才需要重新扫码一次。</li>
                             <li>因 Cookie 会持续轮换、且长期凭证仅能由扫码引导，<b>不再支持手动粘贴 Cookie</b>（手填的 Cookie 约 6 天后过期且无法自动续期）。</li>
