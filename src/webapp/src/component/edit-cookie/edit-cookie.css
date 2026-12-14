@@ -88,6 +88,16 @@
   margin-bottom: 8px;
 }
 
+.qr-error {
+  background: #fff2f0;
+  border: 1px solid #ffccc7;
+}
+
+.qr-error .qr-status-text {
+  color: #a8071a;
+  margin-bottom: 16px;
+}
+
 .login-msg-text {
   font-size: 14px;
   color: #595959;
