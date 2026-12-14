@@ -22,11 +22,12 @@ import { subscribeSSE, unsubscribeSSE } from '../../utils/sse';
 import './config-info.css';
 import './config-gui.css';
 import {
-  OutputTemplatePreview, getFFmpegInheritance, getFFmpegDisplayValue,
+  OutputTemplatePreview, getFFmpegInheritance, getFFmpegDisplayValue, type StreamPreference,
 } from './shared-fields';
 import CloudUploadSettings from './CloudUploadSettings';
 import VideoSplitFields from './VideoSplitFields';
 import { videoSplitFormValues, videoSplitUpdates } from './video-split';
+import { streamPreferenceFormValues, streamPreferenceUpdates, trackConfigChanges } from './stream-preference';
 
 const api = new API();
 const { TextArea } = Input;
@@ -170,10 +171,7 @@ interface EffectiveConfig {
     url: string;
   };
   // 流偏好配置（新版）
-  stream_preference?: {
-    quality?: string;
-    attributes?: Record<string, string>;
-  };
+  stream_preference?: StreamPreference;
 }
 
 interface PlatformStat {
@@ -188,6 +186,7 @@ interface PlatformStat {
   interval?: number;
   effective_interval?: number;
   actual_access_interval?: number;
+  stream_preference?: StreamPreference | null;
   warning_message?: string;
   out_put_path?: string;
   ffmpeg_path?: string;
@@ -391,23 +390,19 @@ const GlobalSettings: React.FC<{
   loading: boolean;
 }> = ({ config, onUpdate, loading }) => {
   const [form] = Form.useForm();
+  const dirtyFieldsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (config) {
+      dirtyFieldsRef.current.clear();
       // 转换单位：纳秒 -> 秒
-      // 转换 attributes: map -> array
       const displayConfig = {
         ...config,
         video_split_strategies: config.video_split_strategies ? {
           ...config.video_split_strategies,
           max_duration: config.video_split_strategies.max_duration / 1000000000
         } : undefined,
-        stream_preference: config.stream_preference ? {
-          ...config.stream_preference,
-          attributes: config.stream_preference.attributes
-            ? Object.entries(config.stream_preference.attributes).map(([key, value]) => ({ key, value }))
-            : []
-        } : { attributes: [] }
+        stream_preference: streamPreferenceFormValues(config.stream_preference)
       };
       form.setFieldsValue(displayConfig);
     }
@@ -417,26 +412,16 @@ const GlobalSettings: React.FC<{
     try {
       const values = await form.validateFields();
       // 转换单位：秒 -> 纳秒
-      // 转换 attributes: array -> map
-      const attributesArray = values.stream_preference?.attributes || [];
-      const attributesMap: Record<string, string> = {};
-      for (const item of attributesArray) {
-        if (item.key && item.value !== undefined) {
-          attributesMap[item.key] = item.value;
-        }
-      }
       const updates = {
         ...values,
         video_split_strategies: values.video_split_strategies ? {
           ...values.video_split_strategies,
           max_duration: (values.video_split_strategies.max_duration || 0) * 1000000000
         } : undefined,
-        stream_preference: values.stream_preference ? {
-          quality: values.stream_preference.quality || undefined,
-          attributes: Object.keys(attributesMap).length > 0 ? attributesMap : undefined
-        } : undefined
+        stream_preference: streamPreferenceUpdates(values.stream_preference, dirtyFieldsRef.current)
       };
       await onUpdate(updates);
+      dirtyFieldsRef.current.clear();
       message.success('设置已保存');
     } catch (error: any) {
       console.error('保存全局设置失败:', error);
@@ -455,7 +440,12 @@ const GlobalSettings: React.FC<{
 
   return (
     <div className="config-content">
-      <Form form={form} layout="vertical">
+      <Form
+        form={form}
+        layout="vertical"
+        disabled={loading}
+        onValuesChange={changes => trackConfigChanges(dirtyFieldsRef.current, changes)}
+      >
         {/* RPC 设置 */}
         <Card title="RPC 服务设置" size="small" style={{ marginBottom: 16 }} id="global-rpc">
           <ConfigField label="启用 RPC" description="启用后可通过 Web 界面管理录播机">
@@ -1148,6 +1138,7 @@ const PlatformSettings: React.FC<{
       console.error(`保存平台设置 (${platformKey}) 失败:`, error);
       const errorMsg = error?.err_msg || error?.message || '未知错误';
       message.error('保存失败: ' + errorMsg);
+      throw error;
     }
   };
 
@@ -1345,12 +1336,7 @@ const PlatformConfigForm: React.FC<{
       out_put_tmpl: (platform as any).out_put_tmpl,
       feature: (platform as any).feature,
       ...videoSplitFormValues((platform as any).video_split_strategies, globalConfig?.video_split_strategies),
-      stream_preference: (platform as any).stream_preference ? {
-        ...(platform as any).stream_preference,
-        attributes: (platform as any).stream_preference.attributes
-          ? Object.entries((platform as any).stream_preference.attributes).map(([key, value]) => ({ key, value }))
-          : []
-      } : { attributes: [] }
+      stream_preference: streamPreferenceFormValues(platform.stream_preference)
     };
 
     const targetKey = platform.platform_key;
@@ -1396,20 +1382,9 @@ const PlatformConfigForm: React.FC<{
   const handleSubmit = async () => {
     try {
       const values = await form.validateFields();
-      // 转换 attributes: array -> map
-      const attributesArray = values.stream_preference?.attributes || [];
-      const attributesMap: Record<string, string> = {};
-      for (const item of attributesArray) {
-        if (item.key && item.value !== undefined) {
-          attributesMap[item.key] = item.value;
-        }
-      }
       const updatedValues = {
         ...videoSplitUpdates(values),
-        stream_preference: values.stream_preference ? {
-          quality: values.stream_preference.quality || undefined,
-          attributes: Object.keys(attributesMap).length > 0 ? attributesMap : undefined
-        } : undefined
+        stream_preference: streamPreferenceUpdates(values.stream_preference, dirtyFieldsRef.current)
       };
       await onSave(updatedValues);
       dirtyFieldsRef.current.clear();
@@ -1431,11 +1406,8 @@ const PlatformConfigForm: React.FC<{
       <Form
         form={form}
         layout="vertical"
-        onValuesChange={(changedValues) => {
-          Object.keys(changedValues).forEach((field) => {
-            dirtyFieldsRef.current.add(field);
-          });
-        }}
+        disabled={loading}
+        onValuesChange={changes => trackConfigChanges(dirtyFieldsRef.current, changes)}
       >
         <VideoSplitFields form={form} source="全局" inherited={globalConfig?.video_split_strategies} />
         <ConfigField
@@ -1604,7 +1576,7 @@ const PlatformConfigForm: React.FC<{
           inheritance={{
             source: 'global',
             linkTo: '/configInfo?tab=global',
-            isOverridden: !!(platform as any).stream_preference?.quality,
+            isOverridden: !!platform.stream_preference?.quality,
             inheritedValue: globalConfig?.stream_preference?.quality || '(自动选择)'
           }}
         >
@@ -1619,7 +1591,7 @@ const PlatformConfigForm: React.FC<{
 
         <ConfigField
           label="流属性偏好"
-          description="键值对形式的流属性筛选条件，留空则继承全局设置"
+          description="删除属性行可继承全局设置，保留属性名并留空属性值可移除上级的同名属性"
         >
           <Form.List name={['stream_preference', 'attributes']}>
             {(fields, { add, remove }) => (
@@ -1638,7 +1610,6 @@ const PlatformConfigForm: React.FC<{
                     <Form.Item
                       {...restField}
                       name={[name, 'value']}
-                      rules={[{ required: true, message: '请输入属性值' }]}
                       noStyle
                     >
                       <Input placeholder="属性值" style={{ width: 150 }} />
@@ -1742,6 +1713,8 @@ export const RoomConfigForm: React.FC<{
   platformId?: string; // New prop for explicit platform ID
 }> = ({ room, globalConfig, onSave, loading, onRefresh, platformId }) => {
   const [form] = Form.useForm();
+  // 首页的房间详情也复用此表单，保存和回填期间暂停编辑，避免丢失后续修改。
+  const [submitting, setSubmitting] = useState(false);
   const platformKey = platformId || room.address || '';
   const platformConfig = (globalConfig?.platform_configs as any)?.[platformKey];
   const lastTargetKeyRef = useRef<string | null>(null);
@@ -1765,12 +1738,7 @@ export const RoomConfigForm: React.FC<{
       out_put_tmpl: room.out_put_tmpl,
       feature: room.feature,
       ...videoSplitFormValues(room.video_split_strategies, platformConfig?.video_split_strategies ?? globalConfig?.video_split_strategies),
-      stream_preference: room.stream_preference ? {
-        ...room.stream_preference,
-        attributes: room.stream_preference.attributes
-          ? Object.entries(room.stream_preference.attributes).map(([key, value]) => ({ key, value }))
-          : []
-      } : { attributes: [] }
+      stream_preference: streamPreferenceFormValues(room.stream_preference)
     };
 
     const targetKey = room.live_id || room.url || '';
@@ -1812,21 +1780,11 @@ export const RoomConfigForm: React.FC<{
   const handleSubmit = async () => {
     try {
       const values = await form.validateFields();
-      // 转换 attributes: array -> map
-      const attributesArray = values.stream_preference?.attributes || [];
-      const attributesMap: Record<string, string> = {};
-      for (const item of attributesArray) {
-        if (item.key && item.value !== undefined) {
-          attributesMap[item.key] = item.value;
-        }
-      }
       const updatedValues = {
         ...videoSplitUpdates(values),
-        stream_preference: values.stream_preference ? {
-          quality: values.stream_preference.quality || undefined,
-          attributes: Object.keys(attributesMap).length > 0 ? attributesMap : undefined
-        } : undefined
+        stream_preference: streamPreferenceUpdates(values.stream_preference, dirtyFieldsRef.current)
       };
+      setSubmitting(true);
       await onSave(updatedValues);
       dirtyFieldsRef.current.clear();
       message.success('直播间配置已更新');
@@ -1839,6 +1797,8 @@ export const RoomConfigForm: React.FC<{
         const errorMsg = error?.err_msg || error?.message || '未知错误';
         message.error('保存失败: ' + errorMsg);
       }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -1846,11 +1806,8 @@ export const RoomConfigForm: React.FC<{
     <Form
       form={form}
       layout="vertical"
-      onValuesChange={(changedValues) => {
-        Object.keys(changedValues).forEach((field) => {
-          dirtyFieldsRef.current.add(field);
-        });
-      }}
+      disabled={loading || submitting}
+      onValuesChange={changes => trackConfigChanges(dirtyFieldsRef.current, changes)}
     >
       <VideoSplitFields form={form} source={platformConfig?.video_split_strategies != null ? "平台" : "全局"}
         inherited={platformConfig?.video_split_strategies ?? globalConfig?.video_split_strategies} />
@@ -2060,7 +2017,7 @@ export const RoomConfigForm: React.FC<{
 
       <ConfigField
         label="流属性偏好"
-        description="键值对形式的流属性筛选条件，留空则继承平台/全局设置"
+        description="删除属性行可继承平台/全局设置，保留属性名并留空属性值可移除上级的同名属性"
       >
         <Form.List name={['stream_preference', 'attributes']}>
           {(fields, { add, remove }) => (
@@ -2079,7 +2036,6 @@ export const RoomConfigForm: React.FC<{
                   <Form.Item
                     {...restField}
                     name={[name, 'value']}
-                    rules={[{ required: true, message: '请输入属性值' }]}
                     noStyle
                   >
                     <Input placeholder="属性值" style={{ width: 150 }} />
@@ -2111,7 +2067,7 @@ export const RoomConfigForm: React.FC<{
           // @ts-ignore
           icon={<SaveOutlined />}
           onClick={handleSubmit}
-          loading={loading}
+          loading={loading || submitting}
         >
           保存直播间配置
         </Button>

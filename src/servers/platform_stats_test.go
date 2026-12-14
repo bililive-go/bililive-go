@@ -438,3 +438,41 @@ func TestGetPlatformStatsRoomInfoAndFallbackLiveID(t *testing.T) {
 	assert.Equal(t, "兜底ID标题", roomByURL[urlFallbackID].RoomName)
 	assert.True(t, roomByURL[urlFallbackID].Status)
 }
+
+func TestGetPlatformStatsStreamPreferenceOverrides(t *testing.T) {
+	previous := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previous) })
+
+	globalQuality, platformQuality := "1080p", "origin"
+	platformPref := &configs.StreamPreference{Quality: &platformQuality}
+	roomPref := &configs.StreamPreference{Attributes: &map[string]string{"格式": "flv"}}
+	cfg := configs.NewConfig()
+	cfg.StreamPreference.Quality = &globalQuality
+	cfg.PlatformConfigs = map[string]configs.PlatformConfig{
+		"bilibili": {OverridableConfig: configs.OverridableConfig{StreamPreference: platformPref}},
+	}
+	cfg.LiveRooms = []configs.LiveRoom{
+		{Url: "https://live.bilibili.com/1", OverridableConfig: configs.OverridableConfig{StreamPreference: roomPref}},
+		{Url: "https://live.bilibili.com/2"},
+	}
+	configs.SetCurrentConfig(cfg)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/config/platforms", nil).WithContext(ctxWithInstance(&instance.Instance{}))
+	rec := httptest.NewRecorder()
+	getPlatformStats(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Platforms []struct {
+			StreamPreference *configs.StreamPreference `json:"stream_preference"`
+			Rooms            []configs.LiveRoom        `json:"rooms"`
+		} `json:"platforms"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Len(t, resp.Platforms, 1)
+	platform := resp.Platforms[0]
+	require.Equal(t, platformPref, platform.StreamPreference)
+	require.Len(t, platform.Rooms, 2)
+	require.Equal(t, roomPref, platform.Rooms[0].StreamPreference, "不能把继承的清晰度回填为房间覆盖")
+	require.Nil(t, platform.Rooms[1].StreamPreference)
+}

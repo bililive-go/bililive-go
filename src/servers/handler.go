@@ -1681,6 +1681,7 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 			"nick_name":              room.NickName,
 			"live_id":                string(liveId),
 			"video_split_strategies": room.VideoSplitStrategies,
+			"stream_preference":      room.StreamPreference,
 			"room_config": map[string]interface{}{
 				"danmaku_enable": room.DanmakuEnable,
 				"danmaku":        room.Danmaku,
@@ -1758,6 +1759,7 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 			"out_put_path":            platformConfig.OutPutPath,
 			"ffmpeg_path":             platformConfig.FfmpegPath,
 			"video_split_strategies":  platformConfig.VideoSplitStrategies,
+			"stream_preference":       platformConfig.StreamPreference,
 		})
 		processedPlatforms[platformKey] = true
 	}
@@ -1806,6 +1808,7 @@ func getPlatformStats(writer http.ResponseWriter, r *http.Request) {
 			"out_put_path":            platformConfig.OutPutPath,
 			"ffmpeg_path":             platformConfig.FfmpegPath,
 			"video_split_strategies":  platformConfig.VideoSplitStrategies,
+			"stream_preference":       platformConfig.StreamPreference,
 		})
 		processedPlatforms[platformKey] = true
 	}
