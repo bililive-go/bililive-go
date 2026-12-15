@@ -40,7 +40,9 @@ biliLive-tools 的 `/bgo/live-info` 调用全局 `APILoadBalancer`。旧实现�
 
 ## 发布与验证范围
 
-[4.1.0-bgo.2](https://github.com/kira1928/biliLive-tools/releases/tag/4.1.0-bgo.2) 已包含上述熔断修复。当前默认工具为 [4.1.0-bgo.4](https://github.com/kira1928/biliLive-tools/releases/tag/4.1.0-bgo.4)，配套 Node.js v22.23.4。已安装的已知旧版会自动升级，显式固定的版本和自定义工具保持不变。
+[4.1.0-bgo.2](https://github.com/kira1928/biliLive-tools/releases/tag/4.1.0-bgo.2) 已包含上述熔断修复。当前默认工具为 [4.1.0-bgo.5](https://github.com/kira1928/biliLive-tools/releases/tag/4.1.0-bgo.5)，配套 Node.js v22.23.4。已安装的已知旧版会自动升级，显式固定的版本和自定义工具保持不变。
+
+[问题 #1276](https://github.com/bililive-go/bililive-go/issues/1276) 涉及部分不支持硬件除法指令的 ARMv7 设备。4.1.0-bgo.1 至 4.1.0-bgo.4 在启动时加载绘图库，可能因非法指令（SIGILL）反复退出，导致抖音直播间一直显示“初始化中”。4.1.0-bgo.5 改为仅在绘制高能进度条时加载 Canvas，Linux ARMv7 包同时使用兼容版绘图库。此前为绕过此问题手动锁定旧版的用户，升级 BGO 后可在工具管理中取消 biliLive-tools 和 Node.js 的版本锁定，重启后生效。
 
 回归测试使用可控的并发请求、虚拟时间及本地 HTTP 服务，不依赖真实抖音房间。覆盖迟到失败、迟到成功、探测并发、重置隔离、取消、正常下播、端点去重和错误脱敏。
 
