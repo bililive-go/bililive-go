@@ -60,14 +60,21 @@ func TestConfigVerifyOpenListURL(t *testing.T) {
 	assert.NoError(t, cfg.Verify())
 	assert.Equal(t, "https://openlist.example.com", cfg.OpenList.URL)
 
-	cfg.OpenList.URL = "ftp://openlist.example.com"
-	assert.Error(t, cfg.Verify())
+	for _, address := range []string{
+		"ftp://openlist.example.com", "http://:5244", "https://openlist.example.com?token=secret",
+		"https://admin:secret@openlist.example.com", "https://openlist.example.com?",
+		"https://openlist.example.com#", "https://openlist.example.com/#part",
+	} {
+		cfg.OpenList.URL = address
+		assert.ErrorContains(t, cfg.Verify(), "OpenList URL", address)
+	}
 
-	cfg.OpenList.URL = "https://openlist.example.com?token=secret"
-	assert.Error(t, cfg.Verify())
-
-	cfg.OpenList.URL = "https://admin:secret@openlist.example.com"
-	assert.Error(t, cfg.Verify())
+	cfg.OpenList.URL = "  HTTPS://nas.example.com/openlist%2Ffiles%3F%23///  "
+	assert.NoError(t, cfg.Verify())
+	assert.Equal(t, "https://nas.example.com/openlist%2Ffiles%3F%23", cfg.OpenList.URL)
+	cfg.OpenList.URL = "  \t "
+	assert.NoError(t, cfg.Verify())
+	assert.Empty(t, cfg.OpenList.URL)
 
 	loadedConfig, err := NewConfigWithBytes([]byte("openlist:\n  url: https://openlist.example.com/\n"))
 	assert.NoError(t, err)

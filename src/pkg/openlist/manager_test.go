@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/bililive-go/bililive-go/src/configs"
+	"github.com/kira1928/remotetools/pkg/webui"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -21,6 +23,9 @@ func TestNewRemoteManager(t *testing.T) {
 	assert.Equal(t, "https://openlist.example.com", mgr.GetAPIEndpoint())
 	assert.Equal(t, 0, mgr.GetPort())
 	assert.Empty(t, mgr.GetDataPath())
+	assert.Equal(t, "/tools/tool/openlist/", mgr.GetWebUIPath())
+	withPath := NewRemoteManager("https://nas.example.com/openlist/")
+	assert.Equal(t, "https://nas.example.com/openlist/", withPath.GetWebUIPath())
 }
 
 func TestNewManagerUsesLocalEndpoint(t *testing.T) {
@@ -89,7 +94,7 @@ func TestSaveInitialCredentials(t *testing.T) {
 
 			mgr := NewManager(filepath.Join(cfg.AppDataPath, "openlist"), cfg.OpenList.Port)
 			mgr.apiEndpoint = server.URL
-			mgr.saveInitialCredentials(logFile)
+			mgr.saveInitialCredentials(context.Background(), logFile)
 
 			current := configs.GetCurrentConfig()
 			assert.Equal(t, tc.want, current.OpenList)
@@ -112,11 +117,97 @@ func TestIsHealthyChecksService(t *testing.T) {
 			defer server.Close()
 
 			mgr := NewRemoteManager(server.URL)
-			mgr.running = true
+			require.NoError(t, mgr.Start(t.Context()))
+			defer mgr.Stop()
 
 			assert.Equal(t, statusCode == http.StatusOK, mgr.IsHealthy(context.Background()))
 		})
 	}
+}
+
+func TestOpenListCancelReadinessRequest(t *testing.T) {
+	requested := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	mgr := NewRemoteManager(server.URL)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- mgr.waitForReady(ctx, 30*time.Second) }()
+	select {
+	case <-requested:
+	case <-time.After(2 * time.Second):
+		t.Fatal("未收到就绪探测")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("取消后仍在等待就绪探测")
+	}
+}
+
+func TestOpenListSwitchAndShutdown(t *testing.T) {
+	previous := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previous) })
+	ctx, cancel := context.WithCancel(t.Context())
+	updates := make(chan struct{}, 1)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		Run(ctx, updates)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-stopped:
+			assert.Nil(t, GetGlobalManager())
+			assert.Nil(t, webui.GetToolProxy("openlist"))
+		case <-time.After(time.Second):
+			t.Error("OpenList 未及时退出")
+		}
+	}()
+
+	// 外部实例在启用时无需等待网络请求。
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("启用外部实例时发生了同步探活")
+	}))
+	defer server.Close()
+	switchTo := func(address string) {
+		cfg := configs.NewConfig()
+		cfg.OnRecordFinished.CloudUpload.Enable = true
+		cfg.OpenList.URL = address
+		configs.SetCurrentConfig(cfg)
+		updates <- struct{}{}
+		require.Eventually(t, func() bool {
+			return GetGlobalManager().MatchesConfig(cfg)
+		}, 2*time.Second, 5*time.Millisecond)
+	}
+	switchTo(server.URL)
+	first := GetGlobalManager()
+	assert.NotNil(t, webui.GetToolProxy("openlist"))
+	switchTo(server.URL + "/openlist")
+	assert.False(t, first.IsRunning())
+	assert.Nil(t, webui.GetToolProxy("openlist"))
+
+	// 连续更新时不等待每个实例启动，让最后一次配置决定最终状态。
+	for i := 0; i < 10; i++ {
+		cfg := configs.NewConfig()
+		cfg.OnRecordFinished.CloudUpload.Enable = i%2 == 0
+		cfg.OpenList.URL = server.URL
+		configs.SetCurrentConfig(cfg)
+		select {
+		case updates <- struct{}{}:
+		default:
+		}
+	}
+	require.Eventually(t, func() bool { return GetGlobalManager() == nil }, 2*time.Second, 5*time.Millisecond)
+	switchTo(server.URL)
+	assert.NotNil(t, webui.GetToolProxy("openlist"))
 }
 
 func TestIsHealthyReturnsFalseWhenNotRunning(t *testing.T) {

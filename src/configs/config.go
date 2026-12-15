@@ -536,12 +536,36 @@ type OpenListConfig struct {
 	Token    string `yaml:"token,omitempty" json:"token"` // OpenList API Token（优先于用户名密码）
 }
 
+const DefaultOpenListPort = 5244
+
 var defaultOpenListConfig = OpenListConfig{
 	URL:      "",
-	Port:     5244,
+	Port:     DefaultOpenListPort,
 	DataPath: "", // 默认使用 AppDataPath/openlist
 	Username: "",
 	Password: "",
+}
+
+// OpenListTarget 仅包含决定实例身份的配置，外部服务忽略内置实例的端口和目录。
+type OpenListTarget struct {
+	URL      string
+	Port     int
+	DataPath string
+}
+
+func (c *Config) OpenListTarget() OpenListTarget {
+	if c.OpenList.URL != "" {
+		return OpenListTarget{URL: strings.TrimRight(c.OpenList.URL, "/")}
+	}
+	port := c.OpenList.Port
+	if port == 0 {
+		port = DefaultOpenListPort
+	}
+	dataPath := c.OpenList.DataPath
+	if dataPath == "" {
+		dataPath = filepath.Join(c.AppDataPath, "openlist")
+	}
+	return OpenListTarget{Port: port, DataPath: dataPath}
 }
 
 // UpdateConfig 自动更新配置
@@ -1416,7 +1440,7 @@ func (c *Config) Verify() error {
 	}
 
 	// 验证 OpenList 配置
-	if err := c.OpenList.normalizeURL(); err != nil {
+	if err := c.OpenList.NormalizeURL(); err != nil {
 		return err
 	}
 	if c.OnRecordFinished.CloudUpload.Enable {
@@ -1484,7 +1508,7 @@ func NewConfigWithBytes(b []byte) (*Config, error) {
 
 	config.RefreshLiveRoomIndexCache()
 	newConfigPostProcess(&config)
-	if err := config.OpenList.normalizeURL(); err != nil {
+	if err := config.OpenList.NormalizeURL(); err != nil {
 		return nil, err
 	}
 	// 在配置加载时同步平台访问频率限制器
@@ -1492,15 +1516,18 @@ func NewConfigWithBytes(b []byte) (*Config, error) {
 	return &config, nil
 }
 
-func (c *OpenListConfig) normalizeURL() error {
+// NormalizeURL 规范化 OpenList 服务地址，空地址表示使用内置实例。
+func (c *OpenListConfig) NormalizeURL() error {
+	c.URL = strings.TrimSpace(c.URL)
 	if c.URL == "" {
 		return nil
 	}
 	parsedURL, err := url.Parse(c.URL)
-	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" || parsedURL.User != nil || parsedURL.RawQuery != "" || parsedURL.Fragment != "" {
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") ||
+		parsedURL.Hostname() == "" || parsedURL.User != nil || strings.ContainsAny(c.URL, "?#") {
 		return fmt.Errorf("OpenList URL 必须是有效的 HTTP 或 HTTPS 地址，且不能包含用户信息、查询参数或片段")
 	}
-	c.URL = strings.TrimRight(c.URL, "/")
+	c.URL = strings.TrimRight(parsedURL.String(), "/")
 	return nil
 }
 

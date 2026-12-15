@@ -322,6 +322,24 @@ const FileProcessingPreview: React.FC<{ config: any }> = ({ config }) => {
   );
 };
 
+// 浏览器会自动补全部分缺少主机或协议分隔符的地址，先检查原始输入再解析。
+function parseOpenListURL(value: string): URL | null {
+  const address = value.trim();
+  if (!/^https?:\/\/[^/\\\s@?#]+(?:\/[^\\?#]*)?$/i.test(address)) {
+    return null;
+  }
+  try {
+    const url = new URL(address);
+    return url.hostname && !url.username && !url.password ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeOpenListURL(value: string): string {
+  return value.trim().replace(/^https?:/i, scheme => scheme.toLowerCase()).replace(/\/+$/, '');
+}
+
 interface CloudUploadSettingsProps {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   config: any;
@@ -340,8 +358,24 @@ const CloudUploadSettings: React.FC<CloudUploadSettingsProps> = ({ config, form 
   const watchedOrf = Form.useWatch('on_record_finished', form);
   const watchedCloudUpload = Form.useWatch(['on_record_finished', 'cloud_upload'], form);
   const watchedOpenListURL = Form.useWatch(['openlist', 'url'], form);
-  const openListURL = watchedOpenListURL ?? config.openlist?.url ?? '';
-  const openListAdminURL = openListURL || `http://${window.location.hostname}:${config.openlist?.port || 5244}`;
+  const savedURL = normalizeOpenListURL(config.openlist?.url ?? '');
+  const openListURL = (watchedOpenListURL ?? config.openlist?.url ?? '').trim();
+  const externalURL = parseOpenListURL(openListURL);
+  const openListAdminURL = openListURL
+    ? externalURL && `${normalizeOpenListURL(externalURL.href)}/`
+    : `http://${window.location.hostname}:${config.openlist?.port || 5244}/`;
+  const sameTarget = normalizeOpenListURL(openListURL) === savedURL;
+
+  const handleOpenListURLChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    if (!form || !config.openlist?.password) return;
+    const matchesSaved = normalizeOpenListURL(event.target.value) === savedURL;
+    const password = form.getFieldValue(['openlist', 'password']);
+    if (sameTarget && !matchesSaved && password === config.openlist.password) {
+      form.setFieldValue(['openlist', 'password'], '');
+    } else if (!sameTarget && matchesSaved && !password) {
+      form.setFieldValue(['openlist', 'password'], config.openlist.password);
+    }
+  };
 
   // 将表单实时值合并到 config 副本中，供 FileProcessingPreview 使用
   // Form.useWatch 返回 undefined 时表示字段未被编辑，此时保留 config 中的原始值
@@ -386,32 +420,20 @@ const CloudUploadSettings: React.FC<CloudUploadSettingsProps> = ({ config, form 
         message="云盘自动上传"
         description={
           <>
-            录制结束后自动把视频传到网盘。需要先在{' '}
-            <a
-              href={openListAdminURL}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              OpenList 管理页面
-            </a>{' '}
-            添加网盘。当前使用{openListURL ? '已有的外部 OpenList' : '程序内置 OpenList'}。{' '}
-            {config.openlist?.username && config.openlist?.password && (
+            {openListAdminURL ? (
               <>
-                <span style={{ color: '#999', fontSize: 12 }}>
-                  (登录凭据: {config.openlist.username} / {config.openlist.password})
-                </span>{' '}
+                请在{' '}
+                <a href={openListAdminURL} target="_blank" rel="noopener noreferrer">
+                  {externalURL ? '外部 OpenList' : '内置 OpenList'} 管理页面
+                </a>{' '}
+                添加网盘。
+                {sameTarget && (!externalURL || externalURL.pathname === '/') && (
+                  <a href="/tools/tool/openlist/" target="_blank" rel="noopener noreferrer">
+                    通过代理访问
+                  </a>
+                )}
               </>
-            )}
-            <span style={{ color: '#999', fontSize: 12 }}>
-              (如无法访问，尝试{' '}
-              <a
-                href="/remotetools/tool/openlist/"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                通过代理访问
-              </a>)
-            </span>
+            ) : '请先填写有效的 OpenList 服务地址，或留空使用内置实例。'}
           </>
         }
         type="info"
@@ -427,9 +449,19 @@ const CloudUploadSettings: React.FC<CloudUploadSettingsProps> = ({ config, form 
           <Switch />
         </Form.Item>
       </ConfigField>
-      <ConfigField label="OpenList 服务地址" description="留空时由程序启动内置 OpenList；填写后连接已有服务，例如 https://openlist.example.com">
-        <Form.Item name={['openlist', 'url']} noStyle>
-          <Input placeholder="留空使用内置 OpenList" style={{ width: 420 }} allowClear />
+      <ConfigField label="OpenList 服务地址" description="留空时启动内置 OpenList。外部服务地址示例 https://nas.example.com/openlist">
+        <Form.Item
+          name={['openlist', 'url']}
+          style={{ marginBottom: 0 }}
+          rules={[{
+            validator: async (_, value: string) => {
+              if (value?.trim() && !parseOpenListURL(value)) {
+                throw new Error('请输入含主机名的 HTTP 或 HTTPS 地址，请去掉账号、密码、查询参数和片段');
+              }
+            },
+          }]}
+        >
+          <Input placeholder="留空使用内置 OpenList" onChange={handleOpenListURLChange} style={{ width: 420 }} allowClear />
         </Form.Item>
       </ConfigField>
       <ConfigField label="上传时机" description="选择上传哪种文件：原始录制文件 or 处理后的最终文件">
@@ -486,20 +518,20 @@ const CloudUploadSettings: React.FC<CloudUploadSettingsProps> = ({ config, form 
         <Alert
           message="关于账号密码"
           description={openListURL
-            ? <>请填写已有 OpenList 的管理员凭据或 Token。Token 失效时，程序可使用账号密码自动重新登录。</>
-            : <>首次启动程序时会自动生成密码并填入下方，无需手动操作。如果在 OpenList 网页改了密码，程序会自动重新登录。</>}
+            ? <>请填写外部 OpenList 的管理员账号和密码。使用 Token 登录时，请在「YAML 模式」的 <code>openlist</code> 下设置 <code>token</code>。切换服务地址后需重新填写凭据。</>
+            : <>内置实例首次启动后会自动填入账号和密码。在 OpenList 修改密码后，请同步更新下方密码。</>}
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
         />
-        <ConfigField label="管理员用户名" description="首次启动自动填入，一般不需要改">
+        <ConfigField label="管理员用户名">
           <Form.Item name={['openlist', 'username']} noStyle>
-            <Input placeholder="admin" style={{ width: 200 }} />
+            <Input placeholder={openListURL ? '外部 OpenList 用户名' : 'admin'} style={{ width: 200 }} />
           </Form.Item>
         </ConfigField>
-        <ConfigField label="管理员密码" description="首次启动自动填入，一般不需要改">
+        <ConfigField label="管理员密码">
           <Form.Item name={['openlist', 'password']} noStyle>
-            <Input.Password placeholder="首次启动后自动填充" style={{ width: 200 }} />
+            <Input.Password placeholder={openListURL ? '外部 OpenList 密码' : '首次启动后自动填充'} style={{ width: 200 }} />
           </Form.Item>
         </ConfigField>
       </Card>

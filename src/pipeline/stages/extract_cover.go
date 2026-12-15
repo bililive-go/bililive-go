@@ -138,18 +138,12 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 		return input, nil
 	}
 
-	// 获取 OpenList 管理器
+	// 切换实例时配置和管理器可能短暂不同步，登录前先核对目标。
 	mgr := openlist.GetGlobalManager()
-	if mgr == nil {
+	config := configs.GetCurrentConfig()
+	if !mgr.MatchesConfig(config) {
 		s.logs = "OpenList 管理器未初始化\n"
 		return input, fmt.Errorf("OpenList 管理器未初始化")
-	}
-
-	// 获取配置并创建客户端
-	config := configs.GetCurrentConfig()
-	if config == nil {
-		s.logs = "配置未初始化\n"
-		return input, fmt.Errorf("配置未初始化")
 	}
 
 	client, err := mgr.GetClient(ctx.Ctx, config.OpenList.Token, config.OpenList.Username, config.OpenList.Password)
@@ -160,13 +154,10 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 
 	// 如果 token 变化了（通过用户名密码登录获取了新 token），自动写回配置
 	if newToken := client.GetCurrentToken(); newToken != "" && newToken != config.OpenList.Token {
-		_, err := configs.UpdateWithRetry(func(c *configs.Config) error {
-			c.OpenList.Token = newToken
-			return nil
-		}, 3, 10*time.Millisecond)
+		saved, err := mgr.SaveToken(config.OpenList, newToken)
 		if err != nil {
 			ctx.Logger.Warnf("保存 OpenList token 到配置文件失败: %v", err)
-		} else {
+		} else if saved {
 			ctx.Logger.Info("OpenList token 已自动更新到配置文件")
 		}
 	}

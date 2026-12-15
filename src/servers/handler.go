@@ -1386,10 +1386,16 @@ func applyRawConfigDoc(latest, snapshot, doc *configs.Config, authSectionEdited,
 		merged.Cookies = mergeCookies(snapshot.Cookies, doc.Cookies, latest.Cookies)
 	}
 
-	// OpenList 令牌由出封面阶段在每次轮换后自动回写，文档里带的还是打开页面那一刻的旧值：
-	// 用户没改过这一项就取最新值，否则一次保存把新令牌倒回去，下次上传得重新登录。
+	// 只有目标实例相同时才能继承上传期间刷新的令牌。切换实例时保留用户新填的凭据。
+	target := doc.OpenListTarget()
 	if doc.OpenList.Token == snapshot.OpenList.Token {
-		merged.OpenList.Token = latest.OpenList.Token
+		merged.OpenList.Token = ""
+		if target == snapshot.OpenListTarget() && target == latest.OpenListTarget() {
+			merged.OpenList.Token = latest.OpenList.Token
+		}
+	}
+	if target != snapshot.OpenListTarget() && doc.OpenList.Password == snapshot.OpenList.Password {
+		merged.OpenList.Password = ""
 	}
 
 	// 继承原配置的文件路径
@@ -1990,6 +1996,8 @@ func updateConfig(writer http.ResponseWriter, r *http.Request) {
 
 // applyConfigUpdates 将更新应用到配置
 func applyConfigUpdates(c *configs.Config, updates map[string]interface{}) error {
+	previousTarget := c.OpenListTarget()
+
 	// 处理 RPC 配置
 	if rpc, ok := updates["rpc"].(map[string]interface{}); ok {
 		if enable, ok := rpc["enable"].(bool); ok {
@@ -2383,25 +2391,31 @@ func applyConfigUpdates(c *configs.Config, updates map[string]interface{}) error
 	}
 
 	// 处理 OpenList 配置
-	if openlistCfg, ok := updates["openlist"].(map[string]interface{}); ok {
-		if endpoint, ok := openlistCfg["url"].(string); ok {
-			c.OpenList.URL = endpoint
+	openlistCfg, _ := updates["openlist"].(map[string]interface{})
+	if endpoint, ok := openlistCfg["url"].(string); ok {
+		c.OpenList.URL = endpoint
+		if err := c.OpenList.NormalizeURL(); err != nil {
+			return fmt.Errorf("%w: %v", errInvalidConfigParam, err)
 		}
-		if port, ok := openlistCfg["port"].(float64); ok {
-			c.OpenList.Port = int(port)
-		}
-		if dataPath, ok := openlistCfg["data_path"].(string); ok {
-			c.OpenList.DataPath = dataPath
-		}
-		if username, ok := openlistCfg["username"].(string); ok {
-			c.OpenList.Username = username
-		}
-		if password, ok := openlistCfg["password"].(string); ok {
-			c.OpenList.Password = password
-		}
-		if token, ok := openlistCfg["token"].(string); ok {
-			c.OpenList.Token = token
-		}
+	}
+	if port, ok := openlistCfg["port"].(float64); ok {
+		c.OpenList.Port = int(port)
+	}
+	if dataPath, ok := openlistCfg["data_path"].(string); ok {
+		c.OpenList.DataPath = dataPath
+	}
+	if c.OpenListTarget() != previousTarget {
+		c.OpenList.Token = ""
+		c.OpenList.Password = ""
+	}
+	if username, ok := openlistCfg["username"].(string); ok {
+		c.OpenList.Username = username
+	}
+	if password, ok := openlistCfg["password"].(string); ok {
+		c.OpenList.Password = password
+	}
+	if token, ok := openlistCfg["token"].(string); ok {
+		c.OpenList.Token = token
 	}
 
 	return nil

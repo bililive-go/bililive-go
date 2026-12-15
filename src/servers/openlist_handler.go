@@ -38,14 +38,13 @@ func getOpenListStatus(writer http.ResponseWriter, r *http.Request) {
 
 	response := OpenListStatusResponse{
 		CloudUploadEnabled: config.OnRecordFinished.CloudUpload.Enable,
-		WebUIPath:          "/remotetools/tool/openlist/",
 		Storages:           []openlist.StorageInfo{},
 		Errors:             []string{},
 	}
 
 	// 检查 OpenList 管理器是否存在
 	mgr := openlist.GetGlobalManager()
-	if mgr == nil {
+	if !mgr.MatchesConfig(config) {
 		if config.OnRecordFinished.CloudUpload.Enable {
 			response.Errors = append(response.Errors, "OpenList 管理器未初始化")
 		}
@@ -55,10 +54,9 @@ func getOpenListStatus(writer http.ResponseWriter, r *http.Request) {
 	}
 
 	// 外部管理器即使已启用，也要探测服务状态，避免把暂时不可用的服务报告为运行中。
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-	response.OpenListRunning = mgr.IsHealthy(ctx)
-	cancel()
+	response.OpenListRunning = mgr.IsHealthy(r.Context())
 	response.Endpoint = mgr.GetAPIEndpoint()
+	response.WebUIPath = mgr.GetWebUIPath()
 	if mgr.IsExternal() {
 		response.Mode = "external"
 	} else {
@@ -73,7 +71,7 @@ func getOpenListStatus(writer http.ResponseWriter, r *http.Request) {
 	}
 
 	// 使用凭据创建客户端
-	ctx, cancel = context.WithTimeout(r.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
 	client, err := mgr.GetClient(ctx, config.OpenList.Token, config.OpenList.Username, config.OpenList.Password)
@@ -111,14 +109,14 @@ func checkOpenListStorageHealth(writer http.ResponseWriter, r *http.Request) {
 	}
 
 	mgr := openlist.GetGlobalManager()
-	if mgr == nil || !mgr.IsRunning() {
+	config := configs.GetCurrentConfig()
+	if !mgr.MatchesConfig(config) || !mgr.IsRunning() {
 		response.Message = "OpenList 服务未运行"
 		writer.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(writer).Encode(response)
 		return
 	}
 
-	config := configs.GetCurrentConfig()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
