@@ -695,3 +695,68 @@ func TestRoomConfigRespectsPlatformAudioMode(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamPreferencePatchAndInheritance(t *testing.T) {
+	for _, endpoint := range []string{"全局", "平台", "房间ID", "房间URL"} {
+		t.Run(endpoint, func(t *testing.T) {
+			cfg, inst, active, _ := newRoomConfigTestLive(t, false, false)
+			cfg.OutPutPath = t.TempDir()
+			quality, parentQuality := "origin", "1080p"
+			attrs := &map[string]string{"格式": "flv"}
+			pref := configs.StreamPreference{Quality: &quality, Attributes: attrs}
+			parent := configs.StreamPreference{Quality: &parentQuality, Attributes: &map[string]string{"格式": "hls"}}
+			switch endpoint {
+			case "全局":
+				parent = configs.StreamPreference{}
+			case "平台":
+				cfg.StreamPreference = parent
+			default:
+				cfg.PlatformConfigs["bilibili"] = configs.PlatformConfig{
+					OverridableConfig: configs.OverridableConfig{StreamPreference: &parent},
+				}
+			}
+
+			// 依次设置、保持不变、分别清空、重新设置并全部清空。
+			const both = `{"stream_preference":{"quality":"origin","attributes":{"格式":"flv"}}}`
+			for _, step := range []struct {
+				body string
+				want configs.StreamPreference
+			}{
+				{both, pref},
+				{`{"stream_preference":{}}`, pref},
+				{`{"stream_preference":{"quality":""}}`, configs.StreamPreference{Quality: parent.Quality, Attributes: attrs}},
+				{both, pref},
+				{`{"stream_preference":{"attributes":{}}}`, configs.StreamPreference{Quality: &quality, Attributes: parent.Attributes}},
+				{both, pref},
+				{`{"stream_preference":{"quality":"","attributes":{}}}`, parent},
+			} {
+				var rec *httptest.ResponseRecorder
+				switch endpoint {
+				case "全局":
+					rec = httptest.NewRecorder()
+					updateConfig(rec, httptest.NewRequest(http.MethodPatch, "/api/config", strings.NewReader(step.body)))
+				case "平台":
+					rec = httptest.NewRecorder()
+					req := httptest.NewRequest(http.MethodPatch, "/api/config/platforms/bilibili", strings.NewReader(step.body))
+					updatePlatformConfig(rec, mux.SetURLVars(req, map[string]string{"platform": "bilibili"}))
+				default:
+					rec = patchRoomConfig(t, inst, active, endpoint == "房间ID", step.body)
+				}
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+				data, err := os.ReadFile(cfg.File)
+				require.NoError(t, err)
+				var disk configs.Config
+				require.NoError(t, yaml.Unmarshal(data, &disk))
+				for _, current := range []*configs.Config{configs.GetCurrentConfig(), &disk} {
+					got := current.GetEffectiveConfigForRoom(active.GetRawUrl()).StreamPreference
+					require.Equal(t, step.want, got, step.body)
+				}
+			}
+			if endpoint == "平台" {
+				require.Nil(t, configs.GetCurrentConfig().PlatformConfigs["bilibili"].StreamPreference)
+			}
+			require.Nil(t, configs.GetCurrentConfig().LiveRooms[0].StreamPreference)
+		})
+	}
+}
