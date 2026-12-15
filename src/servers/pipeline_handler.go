@@ -166,7 +166,7 @@ func makePipelineCancelTaskHandler(pm *pipeline.Manager) http.HandlerFunc {
 }
 
 // makePipelineRetryTaskHandler 重试任务
-// 支持可选的 JSON body: {"stage_name": "cloud_upload"}
+// 可指定重试阶段，或显式要求跳过失败的 FLV 修复。
 // 无 body 或 stage_name 为空时全量重试
 func makePipelineRetryTaskHandler(pm *pipeline.Manager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -179,7 +179,8 @@ func makePipelineRetryTaskHandler(pm *pipeline.Manager) http.HandlerFunc {
 
 		// 解析可选的 JSON body
 		var reqBody struct {
-			StageName string `json:"stage_name"`
+			StageName  string `json:"stage_name"`
+			SkipFixFLV bool   `json:"skip_fix_flv"`
 		}
 		if r.Body != nil {
 			if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil && err != io.EOF {
@@ -188,7 +189,16 @@ func makePipelineRetryTaskHandler(pm *pipeline.Manager) http.HandlerFunc {
 			}
 		}
 
-		if reqBody.StageName != "" {
+		if reqBody.SkipFixFLV {
+			if reqBody.StageName != "" {
+				http.Error(w, "不能同时指定重试阶段和跳过修复", http.StatusBadRequest)
+				return
+			}
+			if err := pm.SkipFailedFLVRepair(id); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		} else if reqBody.StageName != "" {
 			// 从指定阶段重试
 			if err := pm.RetryTaskFromStage(id, reqBody.StageName); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)

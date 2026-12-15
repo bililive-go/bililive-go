@@ -395,11 +395,8 @@ func (e *Executor) executeStage(
 		return nil, nil, "", fmt.Errorf("failed to create stage %s: %w", stageCfg.Name, err)
 	}
 
-	// 执行阶段
+	// 失败或取消时也要保留诊断信息，尤其是修复工具退出前的内存采样。
 	output, err = stage.Execute(ctx, input)
-	if err != nil {
-		return nil, nil, "", err
-	}
 
 	// 如果阶段实现了 CommandRecorder 接口，获取命令记录
 	if cr, ok := stage.(CommandRecorder); ok {
@@ -407,7 +404,7 @@ func (e *Executor) executeStage(
 		logs = cr.GetLogs()
 	}
 
-	return output, commands, logs, nil
+	return output, commands, logs, err
 }
 
 // executeParallel 并行执行多个阶段

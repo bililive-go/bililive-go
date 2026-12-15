@@ -29,7 +29,7 @@ type Store interface {
 	ListTasks(ctx context.Context, filter TaskFilter) ([]*PipelineTask, error)
 	// GetPendingTasks 获取待执行的任务
 	GetPendingTasks(ctx context.Context, limit int) ([]*PipelineTask, error)
-	// ResetRunningTasks 重置所有运行中的任务为待执行
+	// ResetRunningTasks 恢复启动前中断的任务
 	ResetRunningTasks(ctx context.Context) error
 	// DeleteTasksByStatus 删除指定状态的所有任务
 	DeleteTasksByStatus(ctx context.Context, status PipelineStatus) (int, error)
@@ -297,16 +297,9 @@ func (s *SQLiteStore) GetPendingTasks(ctx context.Context, limit int) ([]*Pipeli
 	return tasks, rows.Err()
 }
 
-// ResetRunningTasks 重置所有运行中的任务为待执行
+// ResetRunningTasks 恢复启动前中断的任务
 func (s *SQLiteStore) ResetRunningTasks(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE pipeline_tasks SET status = ?, started_at = NULL
-		WHERE status = ?
-	`, PipelineStatusPending, PipelineStatusRunning)
-	return err
+	return resetRunningTasks(ctx, s)
 }
 
 // DeleteTasksByStatus 删除指定状态的所有任务
@@ -548,16 +541,7 @@ func (s *MemoryStore) GetPendingTasks(ctx context.Context, limit int) ([]*Pipeli
 }
 
 func (s *MemoryStore) ResetRunningTasks(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for _, task := range s.tasks {
-		if task.Status == PipelineStatusRunning {
-			task.Status = PipelineStatusPending
-			task.StartedAt = nil
-		}
-	}
-	return nil
+	return resetRunningTasks(ctx, s)
 }
 
 func (s *MemoryStore) DeleteTasksByStatus(ctx context.Context, status PipelineStatus) (int, error) {

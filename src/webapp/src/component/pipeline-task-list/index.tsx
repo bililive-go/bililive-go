@@ -230,26 +230,36 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
     }
   };
 
-  handleRetry = async (taskId: number, stageName?: string) => {
+  handleRetry = async (taskId: number, body?: { stage_name: string } | { skip_fix_flv: true }) => {
     try {
-      const body: any = {};
-      if (stageName) {
-        body.stage_name = stageName;
-      }
       const res = await fetch(`/api/pipeline/tasks/${taskId}/retry`, {
         method: 'POST',
-        headers: stageName ? { 'Content-Type': 'application/json' } : undefined,
-        body: stageName ? JSON.stringify(body) : undefined,
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: JSON.stringify(body),
       });
       if (res.ok) {
-        message.success(stageName ? `从 ${this.getStageLabel(stageName)} 阶段重试` : '任务已重新排队');
+        if (body && 'skip_fix_flv' in body) {
+          message.success('已跳过 FLV 修复，继续处理');
+        } else {
+          message.success(body ? `从 ${this.getStageLabel(body.stage_name)} 阶段重试` : '任务已重新排队');
+        }
         this.loadData();
       } else {
-        message.error('重试失败');
+        message.error(await res.text() || '重试失败');
       }
     } catch (error) {
       message.error('重试失败');
     }
+  };
+
+  handleSkipRepair = (task: PipelineTask) => {
+    Modal.confirm({
+      title: `跳过任务 #${task.id} 的 FLV 修复？`,
+      content: '将直接使用原文件继续后续处理。若此任务配置了转换或上传后删除原片，处理成功后仍会删除原片。',
+      okText: '跳过修复并继续',
+      cancelText: '取消',
+      onOk: () => this.handleRetry(task.id, { skip_fix_flv: true }),
+    });
   };
 
   handleDelete = async (taskId: number) => {
@@ -398,6 +408,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
       }
       switch (result.status) {
         case 'completed':
+        case 'skipped':
           return 'finish';
         case 'running':
           return 'process';
@@ -474,6 +485,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
                 {result.status === 'failed' && (
                   <Text type="danger">失败</Text>
                 )}
+                {result.status === 'skipped' && <Text type="secondary">已跳过</Text>}
                 {canRetryStage && (result.status === 'completed' || result.status === 'failed') && (
                   <Button
                     type="link"
@@ -481,7 +493,7 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
                     icon={<PlayCircleOutlined />}
                     onClick={(e) => {
                       e.stopPropagation();
-                      this.handleRetry(task.id, result.stage_name);
+                      this.handleRetry(task.id, { stage_name: result.stage_name });
                     }}
                   >
                     从此阶段重试
@@ -607,6 +619,11 @@ class PipelineTaskList extends Component<object, PipelineTaskListState> {
                 重新执行
               </Button>
             )}
+            {task.status === 'failed' && task.can_retry && task.current_stage + 1 < task.total_stages &&
+              task.stage_results?.[task.current_stage]?.stage_name === 'fix_flv' &&
+              task.stage_results[task.current_stage].status === 'failed' && (
+                <Button onClick={() => this.handleSkipRepair(task)}>跳过修复并继续</Button>
+              )}
             {task.status !== 'running' && (
               <Button danger icon={<DeleteOutlined />} onClick={() => this.handleDelete(task.id)}>
                 删除任务
