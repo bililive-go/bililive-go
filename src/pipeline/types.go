@@ -10,6 +10,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/pkg/events"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
+	"github.com/bililive-go/bililive-go/src/tools"
 	"github.com/bililive-go/bililive-go/src/types"
 )
 
@@ -90,6 +91,9 @@ type PipelineContext struct {
 	Logger     *livelogger.LiveLogger // 日志记录器
 	WorkDir    string                 // 工作目录
 	TempDir    string                 // 临时文件目录
+
+	// FLVRepairBatch 在修复结果持久化后提交多段输出。
+	FLVRepairBatch *tools.FLVRepairBatch
 
 	// FFmpegPath 是 ffmpeg 可执行文件的路径
 	FFmpegPath string

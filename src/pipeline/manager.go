@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/pkg/events"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
+	"github.com/bililive-go/bililive-go/src/tools"
 	"github.com/bililive-go/bililive-go/src/types"
 	"github.com/sirupsen/logrus"
 )
@@ -87,7 +89,7 @@ func (m *Manager) RegisterStage(name string, factory StageFactory) {
 
 // Start 启动管理器（实现 Module 接口）
 func (m *Manager) Start(ctx context.Context) error {
-	// 重置所有运行中的任务（处理程序非正常退出的情况）
+	// 恢复中断的任务，修复 FLV 时异常中断的任务需用户确认后再执行。
 	if err := m.store.ResetRunningTasks(m.ctx); err != nil {
 		logrus.WithError(err).Warn("failed to reset running pipeline tasks")
 	}
@@ -180,7 +182,13 @@ func (m *Manager) startTask(task *PipelineTask) {
 	// 更新任务状态为运行中
 	task.MarkStarted()
 	if err := m.store.UpdateTask(m.ctx, task); err != nil {
-		logrus.WithError(err).Error("failed to update pipeline task status")
+		// 状态仍为待执行时不能启动修复，否则重启后无法识别中断的任务。
+		cancel()
+		m.mu.Lock()
+		delete(m.runningTasks, task.ID)
+		m.mu.Unlock()
+		logrus.WithError(err).WithField("task_id", task.ID).Error("无法保存任务运行状态，暂不执行")
+		return
 	}
 
 	// 广播任务状态变化
@@ -212,6 +220,7 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 		Ctx:        ctx,
 		RecordInfo: task.RecordInfo,
 		Logger: livelogger.New(livelogger.DefaultBufferSize, logrus.Fields{
+			"task_id":  task.ID,
 			"platform": task.RecordInfo.Platform,
 			"host":     task.RecordInfo.HostName,
 			"room":     task.RecordInfo.RoomName,
@@ -229,6 +238,16 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 		copy(preservedResults, task.StageResults[:startStage])
 	}
 
+	// 正常关闭时根上下文会先取消，仍需在关闭数据库前写入修复进度。
+	saveRepair := func() error {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return m.store.UpdateTask(saveCtx, task)
+	}
+	var persistErr error
+	execCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	pipelineCtx.Ctx = execCtx
 	results, err := m.executor.Execute(
 		pipelineCtx,
 		task.PipelineConfig,
@@ -238,7 +257,17 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 			// 更新任务进度
 			task.CurrentStage = stageIndex
 			task.UpdateProgress()
-			if err := m.store.UpdateTask(ctx, task); err != nil {
+			if stageName == StageNameFixFlv {
+				if status != StageStatusRunning {
+					// 成功时由下面的回调同时写入状态和文件，失败时由任务收尾写入。
+					return
+				}
+				pipelineCtx.FLVRepairBatch = tools.NewFLVRepairBatch(task.ID, task.CreatedAt)
+				if persistErr = saveRepair(); persistErr != nil {
+					stop()
+					return
+				}
+			} else if err := m.store.UpdateTask(ctx, task); err != nil {
 				logrus.WithError(err).Warn("failed to update pipeline task progress")
 			}
 			m.broadcastTaskUpdate(task)
@@ -251,12 +280,27 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 				task.StageResults = append(task.StageResults, StageResult{})
 			}
 			task.StageResults[stageIndex] = result
-			if err := m.store.UpdateTask(ctx, task); err != nil {
+			if batch := pipelineCtx.FLVRepairBatch; batch != nil {
+				pipelineCtx.FLVRepairBatch = nil
+				persistErr = saveRepair()
+				batch.Finish(persistErr == nil)
+				if persistErr != nil {
+					task.CurrentFiles = result.InputFiles
+					stop()
+				}
+			} else if err := m.store.UpdateTask(ctx, task); err != nil {
 				logrus.WithError(err).Warn("failed to persist stage result")
 			}
 		},
 	)
 
+	if persistErr != nil {
+		err = fmt.Errorf("保存 FLV 修复进度失败: %w", persistErr)
+		if len(results) > 0 {
+			last := &results[len(results)-1]
+			last.Status, last.ErrorMessage, last.OutputFiles = StageStatusFailed, err.Error(), nil
+		}
+	}
 	// 合并：保留之前的结果 + 新执行的结果
 	if preservedResults != nil {
 		task.StageResults = append(preservedResults, results...)
@@ -265,7 +309,18 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 	}
 
 	if err != nil {
-		if ctx.Err() == context.Canceled {
+		if m.ctx.Err() != nil && errors.Is(err, context.Canceled) && containsFLVRepair(task.currentStageConfig()) {
+			// 仅正常关闭时恢复为待执行。异常退出遗留的 running 仍需人工处理。
+			if i := task.CurrentStage; i < len(task.StageResults) {
+				if task.StageResults[i].Status == StageStatusCompleted {
+					task.CurrentStage++
+				} else {
+					task.StageResults = task.StageResults[:i]
+				}
+			}
+			task.UpdateProgress()
+			task.Status, task.StartedAt = PipelineStatusPending, nil
+		} else if ctx.Err() == context.Canceled {
 			task.MarkCancelled()
 			logrus.WithField("task_id", task.ID).Info("pipeline task cancelled")
 		} else {
@@ -285,9 +340,15 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 	// 保存最后阶段输出的快照（清理前），用于回调提取上传文件详情
 	task.LastStageFiles = pipelineCtx.LastStageFiles
 
-	// 更新任务状态
-	if err := m.store.UpdateTask(m.ctx, task); err != nil {
-		logrus.WithError(err).Error("failed to update pipeline task status after execution")
+	// 关闭时仍需保存修复任务的最终状态，避免把正常退出误判为崩溃。
+	var saveErr error
+	if task.Status == PipelineStatusPending || containsFLVRepair(task.currentStageConfig()) {
+		saveErr = saveRepair()
+	} else {
+		saveErr = m.store.UpdateTask(m.ctx, task)
+	}
+	if saveErr != nil {
+		logrus.WithError(saveErr).Error("failed to update pipeline task status after execution")
 	}
 
 	// 广播任务状态变化
@@ -522,7 +583,7 @@ func (m *Manager) RetryTaskFromStage(taskID int64, stageName string) error {
 			if i >= len(task.StageResults) {
 				return fmt.Errorf("stage %d has not been executed, cannot retry from stage %s", i, stageName)
 			}
-			if task.StageResults[i].Status != StageStatusCompleted {
+			if task.StageResults[i].Status != StageStatusCompleted && task.StageResults[i].Status != StageStatusSkipped {
 				return fmt.Errorf("stage %d (%s) is not completed (status: %s), cannot retry from stage %s",
 					i, task.StageResults[i].StageName, task.StageResults[i].Status, stageName)
 			}
