@@ -26,6 +26,7 @@ import (
 	"github.com/bililive-go/bililive-go/src/live"
 	livemock "github.com/bililive-go/bililive-go/src/live/mock"
 	"github.com/bililive-go/bililive-go/src/pkg/livelogger"
+	"github.com/bililive-go/bililive-go/src/pkg/openlist"
 	"github.com/bililive-go/bililive-go/src/pkg/simplecache"
 	"github.com/bililive-go/bililive-go/src/recorders"
 	"github.com/bililive-go/bililive-go/src/types"
@@ -632,6 +633,96 @@ func TestFfmpegReconnectConfigUpdates(t *testing.T) {
 	require.NoError(t, applyOverridableConfigUpdates(&room.OverridableConfig, feature(map[string]interface{}{"ffmpeg_reconnect": true})))
 	require.NotNil(t, room.Feature)
 	require.True(t, cfg.ResolveConfigForRoom(&room, "bilibili").Feature.FfmpegReconnect, "房间级覆盖应生效")
+}
+
+func TestOpenListHandlersSkipMismatchedManager(t *testing.T) {
+	previous, previousManager := configs.GetCurrentConfig(), openlist.GetGlobalManager()
+	t.Cleanup(func() {
+		configs.SetCurrentConfig(previous)
+		openlist.SetGlobalManager(previousManager)
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("切换地址后仍请求旧实例")
+	}))
+	defer server.Close()
+	mgr := openlist.NewRemoteManager(server.URL)
+	require.NoError(t, mgr.Start(t.Context()))
+	defer mgr.Stop()
+	openlist.SetGlobalManager(mgr)
+	cfg := configs.NewConfig()
+	cfg.OnRecordFinished.CloudUpload.Enable = true
+	cfg.OpenList.URL = "https://second.example.com"
+	cfg.OpenList.Token = "new"
+	configs.SetCurrentConfig(cfg)
+
+	status := httptest.NewRecorder()
+	getOpenListStatus(status, httptest.NewRequest(http.MethodGet, "/api/openlist/status", nil))
+	assert.Contains(t, status.Body.String(), `"openlist_running":false`)
+	health := httptest.NewRecorder()
+	checkOpenListStorageHealth(health, httptest.NewRequest(http.MethodGet, "/api/openlist/check-storage?name=test", nil))
+	assert.Contains(t, health.Body.String(), `"healthy":false`)
+}
+
+func TestOpenListConfigUpdates(t *testing.T) {
+	const first = "https://first.example.com"
+	const second = "https://second.example.com"
+	for _, tc := range []struct {
+		name    string
+		url     string
+		patch   map[string]any
+		wantURL string
+		token   string
+	}{
+		{"内置切换到外部", "", map[string]any{"url": first}, first, ""},
+		{"外部切换到内置", first, map[string]any{"url": "  "}, "", ""},
+		{"切换外部地址", first, map[string]any{"url": second}, second, ""},
+		{"同时设置新令牌", first, map[string]any{"url": second, "token": "new"}, second, "new"},
+		{"仅调整格式", first, map[string]any{"url": "  HTTPS://first.example.com/// "}, first, "old"},
+		{"外部忽略内置端口", first, map[string]any{"port": float64(1234)}, first, "old"},
+		{"内置默认端口", "", map[string]any{"port": float64(0)}, "", "old"},
+		{"更换内置数据目录", "", map[string]any{"data_path": "other"}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := configs.NewConfig()
+			cfg.OpenList.URL = tc.url
+			cfg.OpenList.Token = "old"
+			require.NoError(t, applyConfigUpdates(cfg, map[string]any{"openlist": tc.patch}))
+			assert.Equal(t, tc.wantURL, cfg.OpenList.URL)
+			assert.Equal(t, tc.token, cfg.OpenList.Token)
+		})
+	}
+	err := applyConfigUpdates(configs.NewConfig(), map[string]any{"openlist": map[string]any{"url": "http://:5244"}})
+	assert.ErrorIs(t, err, errInvalidConfigParam)
+}
+
+func TestOpenListRawConfigToken(t *testing.T) {
+	const first = "https://first.example.com"
+	const second = "https://second.example.com"
+	for _, tc := range []struct {
+		name, latestURL, docURL, docToken, want string
+	}{
+		{"沿用同一实例刷新的令牌", first, first, "old", "refreshed"},
+		{"并发切换后禁止继承其他实例令牌", second, first, "old", ""},
+		{"文档切换地址", first, second, "old", ""},
+		{"文档切换到内置", first, "", "old", ""},
+		{"文档指定新令牌", first, second, "new", "new"},
+		{"文档主动清空令牌", first, first, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := configs.NewConfig()
+			snapshot.OpenList.URL = first
+			snapshot.OpenList.Token = "old"
+			latest := configs.CloneConfigShallow(snapshot)
+			latest.OpenList.URL = tc.latestURL
+			latest.OpenList.Token = "refreshed"
+			doc := configs.CloneConfigShallow(snapshot)
+			doc.OpenList.URL = tc.docURL
+			doc.OpenList.Token = tc.docToken
+			applyRawConfigDoc(latest, snapshot, doc, false, false, false)
+			assert.Equal(t, tc.want, latest.OpenList.Token)
+			assert.Equal(t, tc.docToken, doc.OpenList.Token)
+		})
+	}
 }
 
 func TestGotifyConfigUpdatesValidation(t *testing.T) {
