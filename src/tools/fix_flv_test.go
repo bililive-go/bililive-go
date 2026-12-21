@@ -17,15 +17,20 @@ import (
 
 func repairTestFile(t *testing.T, video ...[]byte) (string, []byte) {
 	t.Helper()
-	data := []byte{'F', 'L', 'V', 1, 1, 0, 0, 0, 9, 0, 0, 0, 0}
-	for _, body := range video {
-		data = append(data, 9, 0, 0, byte(len(body)), 0, 0, 0, 0, 0, 0, 0)
-		data = append(data, body...)
-		data = binary.BigEndian.AppendUint32(data, uint32(11+len(body)))
-	}
+	data := repairTestData(video...)
 	path := filepath.Join(t.TempDir(), "原片.FLV")
 	require.NoError(t, os.WriteFile(path, data, 0644))
 	return path, data
+}
+
+func repairTestData(video ...[]byte) []byte {
+	data := []byte{'F', 'L', 'V', 1, 1, 0, 0, 0, 9, 0, 0, 0, 0}
+	for _, body := range video {
+		data = append(data, 9, byte(len(body)>>16), byte(len(body)>>8), byte(len(body)), 0, 0, 0, 0, 0, 0, 0)
+		data = append(data, body...)
+		data = binary.BigEndian.AppendUint32(data, uint32(11+len(body)))
+	}
+	return data
 }
 
 func TestRepairFLVEnhanced(t *testing.T) {
@@ -94,6 +99,53 @@ func TestPublishPartsPreservesOriginal(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{base + "001.FLV", base + "002.FLV"}, output)
 	require.NoFileExists(t, path)
+}
+
+func TestPublishPartsAVCFiller(t *testing.T) {
+	config := []byte{0x17, 0, 0, 0, 0, 1, 0x64, 0, 31, 0xff, 0xe1, 0, 2, 0x67, 1, 1, 0, 2, 0x68, 1}
+	key := []byte{0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x65, 1}
+	frame := []byte{0x27, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 2}
+	padded := append(bytes.Clone(key), 0, 0, 0, 102, 0x0c)
+	padded = append(padded, bytes.Repeat([]byte{0xff}, 100)...)
+	padded = append(padded, 0x80)
+	changed := bytes.Clone(frame)
+	changed[len(changed)-1]++
+	end := []byte{0x17, 2, 0, 0, 0}
+	source := [][]byte{config, padded, frame}
+	for _, tc := range []struct {
+		name   string
+		input  [][]byte
+		output [][]byte
+		ok     bool
+	}{
+		{"只移除填充", source, [][]byte{config, key, frame}, true},
+		{"少一帧", source, [][]byte{config, key}, false},
+		{"同样帧数但内容改变", source, [][]byte{config, key, changed}, false},
+		{"扣除填充仍不足九成", append(source, end), [][]byte{config, key, frame}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, original := repairTestFile(t, tc.input...)
+			output := repairTestData(tc.output...)
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			require.Less(t, len(output)*10, len(original)*9)
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "out.fix_p001.flv"), output, 0644))
+			files, err := (*FLVRepairBatch)(nil).publishParts(t.Context(), path, info, dir, 1)
+			want := original
+			if tc.ok {
+				require.NoError(t, err)
+				require.Equal(t, []string{path}, files)
+				want = output
+			} else {
+				require.ErrorContains(t, err, "90%")
+				require.Empty(t, files)
+			}
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
 }
 
 func TestRecorderFixProcess(t *testing.T) {

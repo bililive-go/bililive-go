@@ -303,7 +303,21 @@ func (b *FLVRepairBatch) publishParts(ctx context.Context, path string, original
 		total += info.Size()
 	}
 	if total < original.Size()-original.Size()/10 {
-		return nil, fmt.Errorf("修复后总大小 %d 不足原文件 %d 的 90%%", total, original.Size())
+		// CBR 编码的填充 NAL 可能占原片数成。只有音视频内容核对一致时，
+		// 才从原片大小中扣除录播姬实际移除的填充，仍对剩余部分执行 90% 检查。
+		removed, err := streamprobe.VerifyAVCFillerRemoval(ctx, path, parts)
+		if err != nil {
+			return nil, fmt.Errorf("修复后总大小 %d 不足原文件 %d 的 90%%，%w", total, original.Size(), err)
+		}
+		expected := original.Size() - removed
+		if total < expected-expected/10 {
+			return nil, fmt.Errorf("修复后总大小 %d 不足原文件扣除 %d 字节填充后的 90%%", total, removed)
+		}
+		for i, part := range parts {
+			if err := checkOriginal(ctx, part, infos[i]); err != nil {
+				return nil, fmt.Errorf("核对修复分段 %d 时文件发生变化: %w", i+1, err)
+			}
+		}
 	}
 	if err := checkOriginal(ctx, path, original); err != nil {
 		return nil, err
