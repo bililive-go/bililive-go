@@ -325,6 +325,11 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 			logrus.WithField("task_id", task.ID).Info("pipeline task cancelled")
 		} else {
 			task.MarkFailed(err)
+			if len(results) > 0 {
+				if lastOutput := results[len(results)-1].OutputFiles; len(lastOutput) > 0 {
+					task.CurrentFiles = lastOutput
+				}
+			}
 			logrus.WithError(err).WithField("task_id", task.ID).Error("pipeline task failed")
 		}
 	} else {
@@ -593,8 +598,29 @@ func (m *Manager) RetryTaskFromStage(taskID int64, stageName string) error {
 	// 获取目标阶段的输入文件
 	var inputFiles []FileInfo
 	if targetStageIndex < len(task.StageResults) {
-		// 从已有的 StageResult 中取输入文件
-		inputFiles = task.StageResults[targetStageIndex].InputFiles
+		prevResult := task.StageResults[targetStageIndex]
+		if prevResult.Status == StageStatusFailed && len(prevResult.OutputFiles) > 0 {
+			// 阶段部分失败时，优先保留该阶段已产出的有效目标文件，避免重试覆盖已完成或用户修改过的产物
+			producedBySource := make(map[string]FileInfo)
+			for _, out := range prevResult.OutputFiles {
+				if out.SourcePath == "" {
+					continue
+				}
+				if info, err := os.Stat(out.Path); err == nil && !info.IsDir() && info.Size() > 0 {
+					producedBySource[out.SourcePath] = out
+				}
+			}
+			for _, in := range prevResult.InputFiles {
+				if produced, ok := producedBySource[in.Path]; ok {
+					inputFiles = append(inputFiles, produced)
+					continue
+				}
+				inputFiles = append(inputFiles, in)
+			}
+		} else {
+			// 从已有的 StageResult 中取输入文件
+			inputFiles = prevResult.InputFiles
+		}
 	} else if targetStageIndex > 0 && targetStageIndex-1 < len(task.StageResults) {
 		// 使用上一阶段的输出文件
 		inputFiles = task.StageResults[targetStageIndex-1].OutputFiles

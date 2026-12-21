@@ -11,23 +11,9 @@ import (
 	"github.com/bililive-go/bililive-go/src/pipeline"
 )
 
-func TestConvertMp4Stage_ContinuesAfterSingleSegmentFailure(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell stub script test is unix-only")
-	}
-
-	tmpDir := t.TempDir()
-	badFLV := filepath.Join(tmpDir, "sample001.flv")
-	goodFLV := filepath.Join(tmpDir, "sample002.flv")
-	if err := os.WriteFile(badFLV, []byte("bad"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(goodFLV, []byte("good"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Fake ffmpeg binary: fails on sample001.flv, creates valid output on sample002.flv.
-	fakeFFmpeg := filepath.Join(tmpDir, "fake-ffmpeg.sh")
+func writeFakeFFmpeg(t *testing.T, dir string) string {
+	t.Helper()
+	fakeFFmpeg := filepath.Join(dir, "fake-ffmpeg.sh")
 	script := `#!/bin/sh
 input=""
 prev=""
@@ -39,6 +25,8 @@ for arg in "$@"; do
   prev="$arg"
   last="$arg"
 done
+# probeInput calls end with -i <input>; keep probes read-only.
+[ "$last" = "$input" ] && exit 1
 case "$input" in
   *sample001.flv)
     echo "dimensions not set" >&2
@@ -54,6 +42,25 @@ exit 0
 	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	return fakeFFmpeg
+}
+
+func TestConvertMp4Stage_ContinuesAfterSingleSegmentFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub script test is unix-only")
+	}
+
+	tmpDir := t.TempDir()
+	badFLV := filepath.Join(tmpDir, "sample001.flv")
+	goodFLV := filepath.Join(tmpDir, "sample002.flv")
+	if err := os.WriteFile(badFLV, []byte("bad"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(goodFLV, []byte("good"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeFFmpeg := writeFakeFFmpeg(t, tmpDir)
 
 	stage := &ConvertMp4Stage{
 		deleteSource: true,
@@ -80,16 +87,89 @@ exit 0
 		t.Fatalf("expected healthy sibling %s to be converted, stat error: %v", goodMP4, statErr)
 	}
 
-	if _, statErr := os.Stat(badFLV); statErr != nil {
-		t.Fatalf("expected failed source %s to remain on disk, stat error: %v", badFLV, statErr)
+	// Both source FLVs must remain intact byte-for-byte.
+	if b, readErr := os.ReadFile(badFLV); readErr != nil || string(b) != "bad" {
+		t.Fatalf("expected %s to keep original bytes, got %q (err=%v)", badFLV, string(b), readErr)
 	}
+	if b, readErr := os.ReadFile(goodFLV); readErr != nil || string(b) != "good" {
+		t.Fatalf("expected %s to keep original bytes, got %q (err=%v)", goodFLV, string(b), readErr)
+	}
+
 	var sawGoodMP4 bool
 	for _, f := range out {
-		if f.Path == goodMP4 {
+		if f.Path == goodMP4 && f.SourcePath == goodFLV {
 			sawGoodMP4 = true
 		}
 	}
 	if !sawGoodMP4 {
-		t.Fatalf("expected converted sibling %s in stage output", goodMP4)
+		t.Fatalf("expected converted sibling %s with SourcePath %s in stage output", goodMP4, goodFLV)
+	}
+}
+
+func TestExecutor_RecordsPartialConvertMp4OutputOnFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub script test is unix-only")
+	}
+
+	tmpDir := t.TempDir()
+	badFLV := filepath.Join(tmpDir, "sample001.flv")
+	goodFLV := filepath.Join(tmpDir, "sample002.flv")
+	if err := os.WriteFile(badFLV, []byte("bad"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(goodFLV, []byte("good"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeFFmpeg := writeFakeFFmpeg(t, tmpDir)
+	exec := pipeline.NewExecutor(nil)
+	RegisterBuiltinStages(exec)
+	enabled := true
+	cfg := &pipeline.PipelineConfig{
+		Stages: []pipeline.StageConfig{
+			{
+				Name:    pipeline.StageNameConvertMp4,
+				Enabled: &enabled,
+				Options: map[string]any{"delete_source": true},
+			},
+		},
+	}
+	ctx := &pipeline.PipelineContext{
+		Ctx:        context.Background(),
+		FFmpegPath: fakeFFmpeg,
+	}
+	input := []pipeline.FileInfo{
+		{Path: badFLV, Type: pipeline.FileTypeVideo},
+		{Path: goodFLV, Type: pipeline.FileTypeVideo},
+	}
+
+	results, err := exec.Execute(ctx, cfg, input, 0, nil, nil)
+	if err == nil {
+		t.Fatalf("expected executor error on partial convert_mp4 failure, got nil")
+	}
+	if len(results) != 1 {
+		t.Fatalf("expected 1 stage result, got %d", len(results))
+	}
+	if results[0].Status != pipeline.StageStatusFailed {
+		t.Fatalf("expected stage status failed, got %s", results[0].Status)
+	}
+
+	goodMP4 := filepath.Join(tmpDir, "sample002.mp4")
+	var sawGoodMP4 bool
+	for _, f := range results[0].OutputFiles {
+		if f.Path == goodMP4 && f.SourcePath == goodFLV {
+			sawGoodMP4 = true
+		}
+	}
+	if !sawGoodMP4 {
+		t.Fatalf("expected failed stage OutputFiles to include %s with SourcePath %s, got %+v", goodMP4, goodFLV, results[0].OutputFiles)
+	}
+
+	// Both source FLVs must remain on disk (deleteMarkedFiles must not run on failure).
+	if b, readErr := os.ReadFile(badFLV); readErr != nil || string(b) != "bad" {
+		t.Fatalf("expected %s to remain intact on disk, got %q (err=%v)", badFLV, string(b), readErr)
+	}
+	if b, readErr := os.ReadFile(goodFLV); readErr != nil || string(b) != "good" {
+		t.Fatalf("expected %s to remain intact on disk, got %q (err=%v)", goodFLV, string(b), readErr)
 	}
 }
