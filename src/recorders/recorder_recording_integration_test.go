@@ -177,12 +177,15 @@ func TestTryRecordNativeHTTPOutput(t *testing.T) {
 func TestTryRecordFFmpegMediaOutput(t *testing.T) {
 	for _, name := range []string{"recording.flv", "recording", "recording.01"} {
 		t.Run(name, func(t *testing.T) {
-			testFFmpegMediaOutput(t, name)
+			testFFmpegMediaOutput(t, name, false)
 		})
 	}
+	t.Run("探测后在分辨率变化处分段", func(t *testing.T) {
+		testFFmpegMediaOutput(t, "recording.flv", true)
+	})
 }
 
-func testFFmpegMediaOutput(t *testing.T, fileName string) {
+func testFFmpegMediaOutput(t *testing.T, fileName string, segment bool) {
 	isolateRecordingTestProxyEnv(t)
 	ffmpegPath, ffprobePath := requireMediaTools(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -201,9 +204,40 @@ func testFFmpegMediaOutput(t *testing.T, fileName string) {
 		"testsrc2=size=160x120:rate=10", "-t", "2", "-c:v", "libx264",
 		"-pix_fmt", "yuv420p", "-f", "flv", source)
 
+	path := "/stream.flv"
+	if segment {
+		// 无后缀的源仅通过 Format 标明 FLV。把新分辨率的标签接在两秒的原始视频后，
+		// 若只启用探测代理却未启用分段代理，FFmpeg 就会读到第二种编码配置。
+		path = "/live"
+		next := filepath.Join(sourceDir, "next.flv")
+		runTool(ffmpegPath, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+			"testsrc2=size=120x160:rate=10", "-t", "2", "-c:v", "libx264",
+			"-pix_fmt", "yuv420p", "-f", "flv", next)
+		firstData, err := os.ReadFile(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextData, err := os.ReadFile(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 去掉第二个文件的 FLV 文件头、PreviousTagSize0 和 onMetaData。
+		const headerSize = 13
+		if len(nextData) < headerSize+15 || nextData[headerSize] != 18 {
+			t.Fatal("测试素材缺少脚本标签")
+		}
+		offset := headerSize + 15 + int(binary.BigEndian.Uint32(nextData[headerSize:])&0xffffff)
+		if offset >= len(nextData) {
+			t.Fatal("测试素材缺少视频标签")
+		}
+		if err := os.WriteFile(source, append(firstData, nextData[offset:]...), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path != "/stream.flv" || req.Header.Get("X-Recording-Test") != "media-local" {
+		if req.URL.Path != path || req.Header.Get("X-Recording-Test") != "media-local" {
 			http.Error(w, "请求路径或请求头错误", http.StatusBadRequest)
 			return
 		}
@@ -211,7 +245,7 @@ func testFFmpegMediaOutput(t *testing.T, fileName string) {
 		http.ServeFile(w, req, source)
 	}))
 	defer server.Close()
-	streamURL, err := url.Parse(server.URL + "/stream.flv")
+	streamURL, err := url.Parse(server.URL + path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +256,7 @@ func testFFmpegMediaOutput(t *testing.T, fileName string) {
 	cfg.OutputTmpl = fileName
 	cfg.FfmpegPath = ffmpegPath
 	cfg.Feature.DownloaderType = configs.DownloaderFFmpeg
-	cfg.Feature.EnableFlvProxySegment = false
+	cfg.Feature.EnableFlvProxySegment = segment
 	cfg.OnRecordFinished.FixFlvAtFirst = false
 	cfg.OnRecordFinished.ConvertToMp4 = false
 
@@ -273,6 +307,9 @@ func testFFmpegMediaOutput(t *testing.T, fileName string) {
 	if requests.Load() == 0 {
 		t.Fatal("真实录制没有请求本地媒体")
 	}
+	if got := strings.Contains(logger.GetLogs(), "FLV 代理已启动"); got != segment {
+		t.Fatalf("FLV 分段代理启动状态应为 %t，实际为 %t: %s", segment, got, logger.GetLogs())
+	}
 	if strings.Contains(logger.GetLogs(), "failed to parse live stream") {
 		t.Fatalf("真实 FFmpeg 录制失败: %s", logger.GetLogs())
 	}
@@ -286,6 +323,14 @@ func testFFmpegMediaOutput(t *testing.T, fileName string) {
 	seconds, err := strconv.ParseFloat(strings.TrimSpace(string(probe)), 64)
 	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 1.8 || seconds > 3 {
 		t.Fatalf("录制时长不符合两秒源: %q, %v", probe, err)
+	}
+	if segment {
+		// 第二段素材的时间戳从零开始，只看时长可能漏掉混入旧段的视频帧。
+		frames := runTool(ffprobePath, "-v", "error", "-select_streams", "v:0", "-count_frames",
+			"-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", output)
+		if strings.TrimSpace(string(frames)) != "20" {
+			t.Fatalf("首段应只包含原分辨率的 20 帧，实际为 %q", frames)
+		}
 	}
 	runTool(ffmpegPath, "-nostdin", "-v", "error", "-xerror", "-i", output,
 		"-map", "0:v:0", "-abort_on", "empty_output", "-f", "null", "-")
@@ -350,8 +395,11 @@ func TestTryRecordFFmpegReconnectKeepsSingleFile(t *testing.T) {
 		name        string
 		path, query string
 		contentType string
+		segment     bool
 	}{
 		{name: "路径带.flv", path: "/stream.flv", contentType: "video/x-flv"},
+		{name: "分段代理不应切开重连后相同的配置", path: "/stream.flv", contentType: "video/x-flv", segment: true},
+		{name: "开启分段且仅查询参数标明flv", path: "/live/stream", query: "format=flv", contentType: "application/octet-stream", segment: true},
 		// 路径和 Content-Type 都看不出是 FLV，只有查询参数标明：同样必须由探测代理重连，
 		// 不能落到 FFmpeg 自身的 -reconnect 上（FFmpeg 8.x 会在重连后报错退出）。
 		{name: "仅查询参数标明flv", path: "/live/stream", query: "format=flv", contentType: "application/octet-stream"},
@@ -402,7 +450,7 @@ func TestTryRecordFFmpegReconnectKeepsSingleFile(t *testing.T) {
 			cfg.OutputTmpl = "recording.flv"
 			cfg.FfmpegPath = ffmpegPath
 			cfg.Feature.DownloaderType = configs.DownloaderFFmpeg
-			cfg.Feature.EnableFlvProxySegment = false
+			cfg.Feature.EnableFlvProxySegment = tt.segment
 			cfg.Feature.FfmpegReconnect = true
 			cfg.OnRecordFinished.FixFlvAtFirst = false
 			cfg.OnRecordFinished.ConvertToMp4 = false
@@ -448,6 +496,9 @@ func TestTryRecordFFmpegReconnectKeepsSingleFile(t *testing.T) {
 				t.Fatalf("未使用真实 FFmpeg parser: %T", r.parser)
 			}
 			logs := logger.GetLogs()
+			if got := strings.Contains(logs, "FLV 代理已启动"); got != tt.segment {
+				t.Fatalf("FLV 分段代理启动状态应为 %t，实际为 %t: %s", tt.segment, got, logs)
+			}
 			if got := requests.Load(); got != 2 {
 				t.Fatalf("直播源应被连接 2 次（首次 + 一次重连），实际 %d 次\n%s", got, logs)
 			}

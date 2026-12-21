@@ -203,7 +203,7 @@ func (p *Parser) ParseLiveStream(ctx context.Context, streamUrlInfo *live.Stream
 
 	// 判断是否使用 FLV 代理
 	inputURL := url.String()
-	useProxy := p.useFlvProxy && p.isFlvStream(url)
+	useProxy := p.useFlvProxy
 
 	if useProxy {
 		// 启动 FLV 代理
@@ -411,18 +411,6 @@ func buildExtraHeaders(headers map[string]string) string {
 		parts = append(parts, k+": "+headers[k])
 	}
 	return strings.Join(parts, "\r\n")
-}
-
-// isFlvStream 判断 URL 是否指向 FLV 流
-func (p *Parser) isFlvStream(u *url.URL) bool {
-	path := strings.ToLower(u.Path)
-	// 检查路径后缀
-	if strings.HasSuffix(path, ".flv") {
-		return true
-	}
-	// 检查查询参数中是否有 format=flv
-	query := strings.ToLower(u.RawQuery)
-	return strings.Contains(query, "format=flv")
 }
 
 // stopFlvProxy 停止 FLV 代理

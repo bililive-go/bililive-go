@@ -85,6 +85,19 @@ func isStreamFLV(format string, u *url.URL) bool {
 	return streamprobe.IsStreamFLV(u)
 }
 
+// shouldSegmentFLV 在 StreamProbe 替换 URL 前，根据原始直播源决定是否启用 FFmpeg 分段。
+// 无显式格式时兼容仅通过查询参数 format=flv 标识的流，不能因此把 HLS 播放列表交给 FLV 代理。
+func shouldSegmentFLV(feature configs.Feature, format string, u *url.URL) bool {
+	if !feature.EnableFlvProxySegment || feature.GetEffectiveDownloaderType() != configs.DownloaderFFmpeg ||
+		u == nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	if strings.TrimSpace(format) != "" {
+		return isStreamFLV(format, u)
+	}
+	return !streamprobe.IsStreamHLS(u) && streamprobe.LooksLikeFLV(u, "")
+}
+
 // isStreamHLS 统一判断流是否为 HLS：优先信任显式 Format 字段，缺失时再按 URL 推断。
 func isStreamHLS(format string, u *url.URL) bool {
 	f := strings.ToLower(strings.TrimSpace(format))
@@ -194,31 +207,45 @@ func acquireCustomCmdPath(path string) func() {
 	}
 }
 
-// resolveAvailableOutputFileName 检查目标输出路径是否正被异步 custom_commandline 占用。
-// 若未被占用则原样返回；若正被后台后处理占用，则为新一轮录制分配带数字后缀的独占路径，
-// 防止新 parser 覆盖旧文件或旧命令执行 DeleteFlvAfterConvert 时误删新录制文件。
-func resolveAvailableOutputFileName(fileName string) string {
-	customCmdInFlightMu.Lock()
-	defer customCmdInFlightMu.Unlock()
-
-	key := normalizePostProcessPath(fileName)
-	if customCmdInFlightPaths[key] == 0 {
-		return fileName
-	}
-
+// resolveAvailableOutputFileName 避开异步 custom_commandline 仍在处理的路径。
+// 启用 FLV 分段时还要保护之前的文件，避免固定模板让下一轮 FFmpeg 用 -y 覆盖上一段。
+func resolveAvailableOutputFileName(fileName string, preserveSegments bool) string {
 	ext := filepath.Ext(fileName)
 	base := strings.TrimSuffix(fileName, ext)
-	for i := 1; ; i++ {
-		candidate := fmt.Sprintf("%s_%d%s", base, i, ext)
-		candKey := normalizePostProcessPath(candidate)
-		if customCmdInFlightPaths[candKey] > 0 {
+	for i := 0; ; i++ {
+		candidate := fileName
+		if i > 0 {
+			candidate = fmt.Sprintf("%s_%d%s", base, i, ext)
+		}
+		key := normalizePostProcessPath(candidate)
+		customCmdInFlightMu.Lock()
+		busy := customCmdInFlightPaths[key] > 0
+		customCmdInFlightMu.Unlock()
+		if busy {
 			continue
+		}
+		if i == 0 && !preserveSegments {
+			return candidate
 		}
 		if _, err := os.Stat(candidate); err == nil {
 			continue
 		}
+		if preserveSegments && hasSegmentOutput(candidate) {
+			continue
+		}
 		return candidate
 	}
+}
+
+// 转封装或烧录后源文件可能已删除，仍需避开同名成品和字幕。
+func hasSegmentOutput(fileName string) bool {
+	base := utils.RecordingBase(fileName)
+	for _, ext := range []string{".mp4", ".mkv", ".ass"} {
+		if _, err := os.Stat(base + ext); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneLiveInfoForPostProcess(info *live.Info) *live.Info {
@@ -1070,13 +1097,13 @@ func (r *recorder) recordSelectedStream(ctx, postProcessCtx context.Context, cfg
 		fileName = replaceFileExt(fileName, ".aac")
 	}
 
-	// 若同一输出路径正被旧轮次的异步 custom_commandline 处理，自动分配独占路径避免读写/删除冲突。
-	fileName = resolveAvailableOutputFileName(fileName)
+	segmentFLV := shouldSegmentFLV(resolvedConfig.Feature, streamInfo.Format, url)
+	fileName = resolveAvailableOutputFileName(fileName, segmentFLV)
 
 	// 使用层级配置的下载器类型，并基于实际生效的解析器和后处理配置校验输出路径兼容性
 	downloaderType := resolvedConfig.Feature.GetEffectiveDownloaderType()
 	originalURL := url
-	isFLV := isStreamFLV(streamInfo.Format, originalURL)
+	isFLV := segmentFLV || isStreamFLV(streamInfo.Format, originalURL)
 	effectiveParserName := resolveParserName(downloaderType, isFLV, nil)
 	pathsToValidate := candidateOutputFilePathsForValidation(
 		fileName,
@@ -1112,8 +1139,7 @@ func (r *recorder) recordSelectedStream(ctx, postProcessCtx context.Context, cfg
 		"audio_only":    strconv.FormatBool(info.AudioOnly),
 	}
 
-	// 如果启用了 FLV 代理分段且使用 FFmpeg 下载器，传递配置
-	if resolvedConfig.Feature.EnableFlvProxySegment && downloaderType == configs.DownloaderFFmpeg {
+	if segmentFLV {
 		parserCfg["use_flv_proxy"] = "true"
 	}
 
@@ -1223,6 +1249,10 @@ func (r *recorder) recordSelectedStream(ctx, postProcessCtx context.Context, cfg
 		} else {
 			// 代理启动成功，用代理 URL 替换原始 URL
 			defer probe.Stop()
+			if probe.GetHeaderInfo() == nil {
+				// 头部探测失败时 StreamProbe 透传原始数据，不能强制按 FLV 标签解析。
+				delete(parserCfg, "use_flv_proxy")
+			}
 			streamInfo = &live.StreamUrlInfo{
 				Url:                  probe.LocalURL(),
 				HeadersForDownloader: nil, // 本地代理不需要 headers
