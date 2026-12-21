@@ -3,8 +3,10 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -68,7 +70,6 @@ func (e *Executor) Execute(
 
 	files := initialFiles
 	results := make([]StageResult, 0, len(config.Stages))
-	ctx.UploadedPaths = make(map[string]bool)
 	stageIndex := 0
 
 	for i, stageCfg := range config.Stages {
@@ -144,6 +145,7 @@ func (e *Executor) Execute(
 			return results, fmt.Errorf("stage %s failed: %w", stageCfg.Name, err)
 		}
 
+		inheritUploadState(files, output)
 		result.Status = StageStatusCompleted
 		result.OutputFiles = output
 		now := getTimeNow()
@@ -169,53 +171,7 @@ func (e *Executor) Execute(
 		}).Debug("stage completed")
 	}
 
-	// 去重：多个阶段可能添加同名文件（如 cloud_upload 上传 .ass 后，burn 又添加 Deletable 副本）
-	// 保留第一个出现的（保留最早阶段的 Metadata，如 uploaded 标记）
-	seen := map[string]int{}
-	var deduped []FileInfo
-	for _, f := range files {
-		if idx, exists := seen[f.Path]; exists {
-			// 合并 Deletable 标记到已有条目
-			if f.Deletable && !deduped[idx].Deletable {
-				deduped[idx].Deletable = true
-			}
-			continue
-		}
-		seen[f.Path] = len(deduped)
-		deduped = append(deduped, f)
-	}
-	files = deduped
-
-	// 重新标记被后续阶段替换的已上传文件
-	// immediate 模式下 cloud_upload 最先执行，后续阶段（fix_flv）
-	// 创建新 FileInfo 替换原始文件，丢失 Metadata["uploaded"]。
-	// 通过 UploadedPaths 按基名+扩展名匹配，为同类型的替换文件恢复上传标记。
-	// 不匹配不同扩展名的派生文件（如 .flv 上传后生成的 .mp4/.mkv 不应标记为 uploaded）。
-	if len(ctx.UploadedPaths) > 0 {
-		for uploadedPath := range ctx.UploadedPaths {
-			uploadedBase := strings.TrimSuffix(filepath.Base(uploadedPath), filepath.Ext(uploadedPath))
-			uploadedExt := strings.ToLower(filepath.Ext(uploadedPath))
-			for i, f := range files {
-				if f.Metadata != nil {
-					if u, ok := f.Metadata["uploaded"].(bool); ok && u {
-						continue // 已有标记，跳过
-					}
-				}
-				ext := strings.ToLower(filepath.Ext(f.Path))
-				if ext != uploadedExt {
-					continue // 不同扩展名，不是直接替换
-				}
-				fileBase := strings.TrimSuffix(filepath.Base(f.Path), ext)
-				if fileBase == uploadedBase {
-					if files[i].Metadata == nil {
-						files[i].Metadata = map[string]any{}
-					}
-					files[i].Metadata["uploaded"] = true
-					e.logger.Infof("恢复上传标记: %s (匹配 %s)", f.Path, filepath.Base(uploadedPath))
-				}
-			}
-		}
-	}
+	files = deduplicateFiles(files)
 
 	// 全部成功：执行延迟删除，并让最终结果反映磁盘上的文件
 	// 如果上下文已取消，跳过删除以保留所有文件，返回取消错误让任务标记为 Cancelled
@@ -226,21 +182,8 @@ func (e *Executor) Execute(
 		}
 		return results, ctx.Ctx.Err()
 	}
-	// 保存最后阶段输出的快照（用于回调提取上传文件详情），再执行清理
-	// 必须深拷贝 Metadata，因为 deleteMarkedFiles 会清除 Metadata["uploaded"]，
-	// FileInfo.Metadata 是 map（引用类型），浅拷贝会共享同一 map
-	snapshot := make([]FileInfo, len(files))
-	for i, f := range files {
-		cp := f
-		if f.Metadata != nil {
-			cp.Metadata = make(map[string]any, len(f.Metadata))
-			for k, v := range f.Metadata {
-				cp.Metadata[k] = v
-			}
-		}
-		snapshot[i] = cp
-	}
-	ctx.LastStageFiles = snapshot
+	// 让摘要保留清理前的完整上传信息，与最终文件列表独立。
+	ctx.LastStageFiles = cloneFiles(files)
 	keptFiles := e.deleteMarkedFiles(files)
 	if len(results) > 0 {
 		results[len(results)-1].OutputFiles = keptFiles
@@ -249,35 +192,17 @@ func (e *Executor) Execute(
 	return results, nil
 }
 
-// deleteMarkedFiles 删除标记为 Deletable 或 Metadata["uploaded"] 的文件，返回保留的文件列表
+// deleteMarkedFiles 仅删除明确标记为待清理的文件，返回保留的文件列表。
 func (e *Executor) deleteMarkedFiles(files []FileInfo) []FileInfo {
 	var kept []FileInfo
-	deleteAll := false   // 标记是否为 deleteAll 模式
-	deleteAfter := false // 标记是否为 deleteAfter 模式（仅删除已上传文件）
-
-	// 获取输出路径用于计算相对路径（清理 DB 上传标记）
+	var uploadCleanup []FileInfo
 	cfg := configs.GetCurrentConfig()
 
 	for _, f := range files {
-		// 检查删除模式（CloudUploadStage 标记）
-		if f.Metadata != nil {
-			if da, ok := f.Metadata["delete_all"].(bool); ok && da {
-				deleteAll = true
+		if f.shouldDelete() {
+			if f.Metadata["delete_all"] == true || f.Metadata[MetadataDeleteAfterUpload] == true {
+				uploadCleanup = append(uploadCleanup, f)
 			}
-			if uploaded, ok := f.Metadata["uploaded"].(bool); ok && uploaded {
-				deleteAfter = true
-			}
-		}
-
-		// 判断是否应删除：Deletable 标记 或 CloudUploadStage 标记的已上传文件
-		shouldDelete := f.Deletable
-		if !shouldDelete && f.Metadata != nil {
-			if uploaded, ok := f.Metadata["uploaded"].(bool); ok && uploaded {
-				shouldDelete = true
-			}
-		}
-
-		if shouldDelete {
 			if err := os.Remove(f.Path); err != nil {
 				if !os.IsNotExist(err) {
 					e.logger.Warnf("pipeline cleanup: 删除文件失败 %s: %v", f.Path, err)
@@ -301,10 +226,9 @@ func (e *Executor) deleteMarkedFiles(files []FileInfo) []FileInfo {
 		}
 	}
 
-	// 清理无关联视频文件的孤立 .ass 文件
-	// deleteAll 模式下删除所有文件（含 .ass），deleteAfter 模式下删除已上传视频后也应清理残留 .ass
-	if deleteAll || deleteAfter {
-		kept = e.cleanupOrphanedAssFiles(files, kept)
+	// 仅检查上传清理涉及的字幕，避免波及同一任务中要求保留的文件。
+	if len(uploadCleanup) > 0 {
+		kept = e.cleanupOrphanedAssFiles(uploadCleanup, kept)
 	}
 
 	return kept
@@ -396,7 +320,7 @@ func (e *Executor) executeStage(
 	}
 
 	// 失败或取消时也要保留诊断信息，尤其是修复工具退出前的内存采样。
-	output, err = stage.Execute(ctx, input)
+	output, err = stage.Execute(ctx, cloneFiles(input))
 
 	// 如果阶段实现了 CommandRecorder 接口，获取命令记录
 	if cr, ok := stage.(CommandRecorder); ok {
@@ -492,15 +416,64 @@ type CommandRecorder interface {
 	GetLogs() string
 }
 
-// deduplicateFiles 去重文件列表
+// 阶段可能原地修改文件和 Metadata，不能污染重试用的输入或其他并行分支。
+func cloneFiles(files []FileInfo) []FileInfo {
+	cloned := slices.Clone(files)
+	for i := range cloned {
+		cloned[i].Metadata = maps.Clone(files[i].Metadata)
+	}
+	return cloned
+}
+
+// 在每个阶段落库前传递上传状态，使连续修复和中途重试都能沿用上一阶段的结果。
+func inheritUploadState(input, output []FileInfo) {
+	old := make(map[string]FileInfo, len(input))
+	for _, f := range input {
+		old[f.Path] = f
+	}
+	kept := make(map[string]bool, len(output))
+	for _, f := range output {
+		kept[f.Path] = true
+	}
+	for i, f := range output {
+		if src, ok := old[f.Path]; ok {
+			// 已存在的文件只继承自己的标记，包括重试时过滤已清理的原片后留下的副本。
+			output[i].mergeUploadState(src)
+			continue
+		}
+		// 只接受原文件不再输出、有明确来源的同名替换，排除分段和转码产物。
+		if f.SourcePath != "" && !kept[f.SourcePath] && filepath.Base(f.Path) == filepath.Base(f.SourcePath) {
+			output[i].mergeUploadState(old[f.SourcePath])
+		}
+	}
+}
+
+func (f *FileInfo) mergeUploadState(src FileInfo) {
+	for _, key := range []string{"uploaded", MetadataDeleteAfterUpload, "delete_all"} {
+		if src.Metadata[key] == true && f.Metadata[key] != true {
+			if f.Metadata == nil {
+				f.Metadata = make(map[string]any)
+			}
+			f.Metadata[key] = true
+			if key == "delete_all" {
+				f.Deletable = f.Deletable || src.Deletable
+			}
+		}
+	}
+}
+
+// 并行分支和后续阶段可能返回同一路径的不同副本，清理与上传状态不能依赖完成顺序。
 func deduplicateFiles(files []FileInfo) []FileInfo {
-	seen := make(map[string]bool)
+	seen := make(map[string]int)
 	result := make([]FileInfo, 0, len(files))
 	for _, f := range files {
-		if !seen[f.Path] {
-			seen[f.Path] = true
-			result = append(result, f)
+		if i, ok := seen[f.Path]; ok {
+			result[i].Deletable = result[i].Deletable || f.Deletable
+			result[i].mergeUploadState(f)
+			continue
 		}
+		seen[f.Path] = len(result)
+		result = append(result, f)
 	}
 	return result
 }

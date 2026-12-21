@@ -5,12 +5,73 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	bilisentry "github.com/bililive-go/bililive-go/src/pkg/sentry"
 	"github.com/bililive-go/bililive-go/src/tools"
 	"github.com/sirupsen/logrus"
 )
+
+// 旧任务只保存了 uploaded，文件被修复阶段替换后甚至没有该标记。
+// 按任务保存的配置和已完成的阶段重放上传状态，不使用当前全局配置。
+func (task *PipelineTask) resumeFiles(files []FileInfo, startStage int) []FileInfo {
+	if startStage <= 0 || task.PipelineConfig == nil || len(task.StageResults) < startStage {
+		return files
+	}
+	var previous []FileInfo
+	index := 0
+	for _, stage := range task.PipelineConfig.Stages {
+		if index == startStage {
+			break
+		}
+		if !stage.IsEnabled() {
+			continue
+		}
+		result := task.StageResults[index]
+		index++
+		if result.Status != StageStatusCompleted || result.StageName != stage.Name {
+			continue
+		}
+		output := cloneFiles(result.OutputFiles)
+		restoreLegacyUploadCleanup(stage, result.Commands, output)
+		inheritUploadState(previous, output)
+		previous = output
+	}
+	files = cloneFiles(files)
+	inheritUploadState(previous, files)
+	return files
+}
+
+// 旧版并行组汇总所有分支的命令。只有明确启用删除、文件符合筛选条件，
+// 且能确认该分支向对应存储上传了这个文件时，才补上删除标记。
+func restoreLegacyUploadCleanup(stage StageConfig, commands []string, files []FileInfo) {
+	if !stage.IsEnabled() || len(commands) == 0 {
+		return
+	}
+	if stage.IsParallel() {
+		for _, branch := range stage.Parallel {
+			restoreLegacyUploadCleanup(branch, commands, files)
+		}
+		return
+	}
+	storage := stage.GetStringOption(OptionStorage, "")
+	if stage.Name != StageNameCloudUpload || storage == "" ||
+		!stage.GetBoolOption(OptionDeleteAfter, false) || stage.GetBoolOption(OptionDeleteAllAfter, false) ||
+		stage.GetStringOption(OptionUploadTiming, "") == "immediate" {
+		return
+	}
+	for _, f := range files {
+		if _, marked := f.Metadata[MetadataDeleteAfterUpload]; marked || f.Metadata["uploaded"] != true || !stage.IncludesUploadFile(f) {
+			continue
+		}
+		prefix := "upload " + f.Path + " to " + storage + "/"
+		if slices.ContainsFunc(commands, func(cmd string) bool { return strings.HasPrefix(cmd, prefix) }) {
+			f.Metadata[MetadataDeleteAfterUpload] = true
+		}
+	}
+}
 
 // CurrentStage 是已启用阶段中的下标，不能直接索引原始配置。
 func (task *PipelineTask) currentStageConfig() *StageConfig {

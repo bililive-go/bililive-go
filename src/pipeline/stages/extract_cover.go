@@ -101,11 +101,10 @@ type CloudUploadStage struct {
 	config          pipeline.StageConfig
 	storageName     string
 	pathTemplate    string
-	deleteAfter     bool     // 仅删除已上传的文件
-	deleteAllAfter  bool     // 删除全部文件（含中间产物）
-	uploadTiming    string   // immediate 或 after_process
-	fileTypes       []string // 过滤的文件类型，空表示所有
-	uploadSubtitles bool     // 是否上传关联的 .ass 弹幕字幕文件
+	deleteAfter     bool   // 仅删除已上传的文件
+	deleteAllAfter  bool   // 删除全部文件（含中间产物）
+	uploadTiming    string // immediate 或 after_process
+	uploadSubtitles bool   // 是否上传关联的 .ass 弹幕字幕文件
 	commands        []string
 	logs            string
 }
@@ -119,7 +118,6 @@ func NewCloudUploadStage(config pipeline.StageConfig) (pipeline.Stage, error) {
 		deleteAfter:     config.GetBoolOption(pipeline.OptionDeleteAfter, false),
 		deleteAllAfter:  config.GetBoolOption(pipeline.OptionDeleteAllAfter, false),
 		uploadTiming:    config.GetStringOption(pipeline.OptionUploadTiming, ""),
-		fileTypes:       config.GetStringSliceOption(pipeline.OptionFileTypes),
 		uploadSubtitles: config.GetBoolOption(pipeline.OptionUploadSubtitles, false),
 	}, nil
 }
@@ -180,7 +178,7 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 	// 上传所有非 Deletable 的视频文件和封面文件
 	// Deletable 检查已能正确区分中间产物（如 ConvertMp4 标记的原始 FLV）
 	// 与最终视频（如录播姬生成的多分段 _PART 文件），无需额外限制
-	uploadedIndices := map[int]bool{} // 记录实际上传的文件在 output 中的索引
+	var uploadedIndices []int // 记录实际上传的文件在 output 中的索引
 
 	// 上传弹幕字幕：扫描 input 中的视频文件，从磁盘发现关联的 .ass 文件并加入 input
 	if s.uploadSubtitles {
@@ -229,21 +227,9 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 	}
 
 	for _, file := range input {
-		// 跳过标记为待删除的中间文件（由其他阶段产出，不应上传）
-		// 例外：uploadSubtitles 时放行 Deletable 的 .ass（如 burn_delete_ass 标记的字幕）
-		if file.Deletable {
-			if !s.uploadSubtitles || strings.ToLower(filepath.Ext(file.Path)) != ".ass" {
-				output = append(output, file)
-				continue
-			}
-		}
-
-		// 文件类型过滤（uploadSubtitles 时放行 .ass 字幕文件）
-		if len(s.fileTypes) > 0 && !s.matchFileType(file.Type) {
-			if !s.uploadSubtitles || strings.ToLower(filepath.Ext(file.Path)) != ".ass" {
-				output = append(output, file)
-				continue
-			}
+		if !s.config.IncludesUploadFile(file) {
+			output = append(output, file)
+			continue
 		}
 
 		// 检查文件是否存在
@@ -321,16 +307,12 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 
 		s.logs += fmt.Sprintf("上传成功: %s -> %s/%s\n", fileName, s.storageName, targetPath)
 		ctx.Logger.Infof("文件上传成功: %s -> %s/%s", fileName, s.storageName, targetPath)
-		// 标记已上传（立即设置，不依赖后续删除逻辑块，确保 immediate 模式下也有标记）
+		// 上传状态始终用于摘要，包括先上传再处理和本地保留的情况。
 		if file.Metadata == nil {
 			file.Metadata = map[string]any{}
 		}
 		file.Metadata["uploaded"] = true
-		// 记录上传路径，用于后续阶段替换文件后重新标记
-		if ctx.UploadedPaths != nil {
-			ctx.UploadedPaths[file.Path] = true
-		}
-		uploadedIndices[len(output)] = true // 记录上传成功的文件索引
+		uploadedIndices = append(uploadedIndices, len(output))
 		output = append(output, file)
 
 		// 持久化上传标记（统一用正斜杠存储，与 URL 路径一致）
@@ -345,23 +327,8 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 		}
 	}
 
-	// 为已上传的 Deletable 文件标记 Metadata["uploaded"]（如 burn_delete_ass 标记的 .ass）
-	// 这些文件在上传循环中被放行（uploadSubtitles），但 Deletable 跳过逻辑未标记 uploaded
-	for i, f := range output {
-		if uploadedIndices[i] && f.Deletable {
-			if f.Metadata == nil {
-				f.Metadata = map[string]any{}
-			}
-			f.Metadata["uploaded"] = true
-			output[i] = f
-		}
-	}
-
-	// 全部上传成功后，根据配置标记文件为可删除（由 Executor 在管道全部成功后统一删除）
-	// 任意一个上传失败，则不标记任何文件，确保本地文件全部保留
-	// 注意：不使用 Deletable 标记，避免后续阶段（如 CustomCommand）误跳过最终成品
-	// 改用 Metadata["uploaded"] 标记，由 Executor 在清理时读取
-	if !uploadFailed && s.uploadTiming != "immediate" {
+	// 上传状态用于摘要。只有全部成功且选择处理完再上传，才允许在管道结束时清理。
+	if !uploadFailed && len(uploadedIndices) > 0 && s.uploadTiming != "immediate" {
 		if s.deleteAllAfter {
 			// 删除全部模式：查找视频文件关联的 .ass 字幕文件并加入 output
 			// （BurnSubtitlesStage 仅在 burn_delete_ass=true 时才将 .ass 加入 output，
@@ -410,57 +377,17 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 					output[i].Metadata = map[string]any{}
 				}
 				output[i].Metadata["delete_all"] = true
-				// 为实际上传的文件标记 uploaded（供回调提取上传文件详情）
-				if uploadedIndices[i] {
-					output[i].Metadata["uploaded"] = true
-				}
 			}
 			s.logs += fmt.Sprintf("全部上传成功，已标记 %d 个文件待删除（含中间产物）\n", len(output))
 			ctx.Logger.Infof("全部上传成功，已标记 %d 个文件待删除（含中间产物）", len(output))
 		} else if s.deleteAfter {
-			// 仅删除已上传的文件：用 Metadata["uploaded"] 标记，不设 Deletable
-			count := 0
-			for i := range output {
-				if uploadedIndices[i] {
-					if output[i].Metadata == nil {
-						output[i].Metadata = map[string]any{}
-					}
-					output[i].Metadata["uploaded"] = true
-					count++
-				}
+			// 后续自定义命令仍需处理成品，不能设 Deletable。
+			// 未上传的关联字幕由执行器在视频实际删除后检查，仍有同名视频时保留。
+			for _, i := range uploadedIndices {
+				output[i].Metadata[pipeline.MetadataDeleteAfterUpload] = true
 			}
-			// 已上传的视频文件会被删除，其关联的 .ass 字幕文件也应标记为可删除
-			// 避免摘要将已删除的字幕文件误显为本地保留文件
-			// 注意：这些 .ass 未被上传到云存储，不标记 uploaded，仅标记 Deletable
-			for i, f := range output {
-				if !uploadedIndices[i] {
-					continue // 仅处理已上传成功的视频文件
-				}
-				base, ok := utils.RecordingVideoBase(f.Path)
-				if !ok || f.Type != pipeline.FileTypeVideo {
-					continue
-				}
-				assPath := base + ".ass"
-				if _, err := os.Stat(assPath); err == nil {
-					alreadyInOutput := false
-					for _, of := range output {
-						if of.Path == assPath {
-							alreadyInOutput = true
-							break
-						}
-					}
-					if !alreadyInOutput {
-						output = append(output, pipeline.FileInfo{
-							Path:      assPath,
-							Type:      pipeline.FileTypeOther,
-							Deletable: true, // 标记为可删除，由 executor 统一清理
-						})
-						ctx.Logger.Infof("delete_uploaded 模式：关联字幕文件 %s", assPath)
-					}
-				}
-			}
-			s.logs += fmt.Sprintf("全部上传成功，已标记 %d 个已上传文件待删除\n", count)
-			ctx.Logger.Infof("全部上传成功，已标记 %d 个已上传文件待删除", count)
+			s.logs += fmt.Sprintf("全部上传成功，已标记 %d 个已上传文件待删除\n", len(uploadedIndices))
+			ctx.Logger.Infof("全部上传成功，已标记 %d 个已上传文件待删除", len(uploadedIndices))
 		}
 	}
 
@@ -471,16 +398,6 @@ func (s *CloudUploadStage) Execute(ctx *pipeline.PipelineContext, input []pipeli
 	}
 
 	return output, nil
-}
-
-// matchFileType 检查文件类型是否匹配
-func (s *CloudUploadStage) matchFileType(fileType pipeline.FileType) bool {
-	for _, ft := range s.fileTypes {
-		if strings.EqualFold(ft, string(fileType)) {
-			return true
-		}
-	}
-	return false
 }
 
 // renderTargetPath 渲染目标路径

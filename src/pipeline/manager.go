@@ -251,7 +251,7 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 	results, err := m.executor.Execute(
 		pipelineCtx,
 		task.PipelineConfig,
-		task.CurrentFiles,
+		task.resumeFiles(task.CurrentFiles, startStage),
 		startStage,
 		func(stageIndex int, stageName string, status StageStatus) {
 			// 更新任务进度
@@ -607,17 +607,9 @@ func (m *Manager) RetryTaskFromStage(taskID int64, stageName string) error {
 	// deleteMarkedFiles 仅在管道全部成功后执行，失败/取消时文件仍在磁盘但带有标记
 	// 因此需要结合磁盘实际存在性判断：标记但仍在 → 保留（管道未清理），标记且已删 → 跳过
 	var activeFiles []FileInfo
-	for _, f := range inputFiles {
-		isDeletable := f.Deletable
-		isUploaded := false
-		if f.Metadata != nil {
-			if uploaded, ok := f.Metadata["uploaded"].(bool); ok && uploaded {
-				isUploaded = true
-			}
-		}
-
+	for _, f := range task.resumeFiles(inputFiles, targetStageIndex) {
 		if _, err := os.Stat(f.Path); os.IsNotExist(err) {
-			if isDeletable || isUploaded {
+			if f.shouldDelete() {
 				continue // 已被 deleteMarkedFiles 正常清理，跳过
 			}
 			return fmt.Errorf("input file not found, cannot retry: %s", f.Path)
