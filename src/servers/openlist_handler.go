@@ -13,6 +13,8 @@ import (
 // OpenListStatusResponse OpenList 状态响应
 type OpenListStatusResponse struct {
 	OpenListRunning    bool                   `json:"openlist_running"`
+	Mode               string                 `json:"mode"`
+	Endpoint           string                 `json:"endpoint,omitempty"`
 	WebUIPath          string                 `json:"web_ui_path"`
 	Storages           []openlist.StorageInfo `json:"storages"`
 	Errors             []string               `json:"errors"`
@@ -36,14 +38,13 @@ func getOpenListStatus(writer http.ResponseWriter, r *http.Request) {
 
 	response := OpenListStatusResponse{
 		CloudUploadEnabled: config.OnRecordFinished.CloudUpload.Enable,
-		WebUIPath:          "/remotetools/tool/openlist/",
 		Storages:           []openlist.StorageInfo{},
 		Errors:             []string{},
 	}
 
 	// 检查 OpenList 管理器是否存在
 	mgr := openlist.GetGlobalManager()
-	if mgr == nil {
+	if !mgr.MatchesConfig(config) {
 		if config.OnRecordFinished.CloudUpload.Enable {
 			response.Errors = append(response.Errors, "OpenList 管理器未初始化")
 		}
@@ -52,8 +53,15 @@ func getOpenListStatus(writer http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 检查 OpenList 是否运行
-	response.OpenListRunning = mgr.IsRunning()
+	// 外部管理器即使已启用，也要探测服务状态，避免把暂时不可用的服务报告为运行中。
+	response.OpenListRunning = mgr.IsHealthy(r.Context())
+	response.Endpoint = mgr.GetAPIEndpoint()
+	response.WebUIPath = mgr.GetWebUIPath()
+	if mgr.IsExternal() {
+		response.Mode = "external"
+	} else {
+		response.Mode = "local"
+	}
 
 	if !response.OpenListRunning {
 		response.Errors = append(response.Errors, "OpenList 服务未运行")
@@ -101,14 +109,14 @@ func checkOpenListStorageHealth(writer http.ResponseWriter, r *http.Request) {
 	}
 
 	mgr := openlist.GetGlobalManager()
-	if mgr == nil || !mgr.IsRunning() {
+	config := configs.GetCurrentConfig()
+	if !mgr.MatchesConfig(config) || !mgr.IsRunning() {
 		response.Message = "OpenList 服务未运行"
 		writer.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(writer).Encode(response)
 		return
 	}
 
-	config := configs.GetCurrentConfig()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 

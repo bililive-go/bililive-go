@@ -73,6 +73,10 @@ func DecorateConfigNode(node *yaml.Node) {
 		}
 	}
 
+	if openList := findNode(root, "openlist"); openList != nil {
+		setFieldHeadComment(openList, "url", "# 已有 OpenList 服务地址；留空时由程序自动启动内置实例")
+	}
+
 	// 特殊处理 live_rooms
 	// 注释需要出现在 live_rooms 列表的第一个元素上方
 	liveRoomsNode := findNode(root, "live_rooms")
