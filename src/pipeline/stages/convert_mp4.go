@@ -72,6 +72,7 @@ func (s *ConvertMp4Stage) Execute(ctx *pipeline.PipelineContext, input []pipelin
 	}
 
 	var output []pipeline.FileInfo
+	var failedErrs []error
 
 	for _, file := range input {
 		// 只处理视频文件
@@ -182,8 +183,16 @@ func (s *ConvertMp4Stage) Execute(ctx *pipeline.PipelineContext, input []pipelin
 		if err := cmd.Wait(); err != nil {
 			os.Remove(tempFile)
 			s.logs += fmt.Sprintf("ffmpeg 转换失败: %s - %s\n", file.Path, err.Error())
-			s.logs += fmt.Sprintf("ffmpeg stderr: %s\n", diagnostics)
-			return nil, fmt.Errorf("ffmpeg conversion failed for %s: %w", file.Path, err)
+			if diagnostics != "" {
+				s.logs += fmt.Sprintf("ffmpeg stderr: %s\n", diagnostics)
+			}
+			if ctx.Ctx.Err() != nil {
+				return nil, fmt.Errorf("ffmpeg conversion failed for %s: %w", file.Path, err)
+			}
+			// 单个分段的媒体错误不应阻断后续独立分段的转换；保留失败源文件并记录错误继续处理。
+			s.logger.WithError(err).Warnf("MP4 转换失败，保留源文件并继续处理其余分段: %s", file.Path)
+			failedErrs = append(failedErrs, fmt.Errorf("ffmpeg conversion failed for %s: %w", file.Path, err))
+			continue
 		}
 
 		// FFmpeg 可能跳过坏包或调整时间戳后正常退出，保留诊断以便排查录制损坏。
@@ -234,6 +243,10 @@ func (s *ConvertMp4Stage) Execute(ctx *pipeline.PipelineContext, input []pipelin
 
 		s.logs += fmt.Sprintf("转换完成: %s -> %s\n", filepath.Base(file.Path), filepath.Base(outputPath))
 		s.logger.Infof("MP4 转换完成: %s", outputPath)
+	}
+
+	if len(failedErrs) > 0 {
+		return output, errors.Join(failedErrs...)
 	}
 
 	return output, nil
