@@ -10,12 +10,13 @@ import API from '../../utils/api';
 import { subscribeSSE, unsubscribeSSE, SSEMessage } from '../../utils/sse';
 import { isListSSEEnabled, setListSSEEnabled, getPollIntervalMs } from '../../utils/settings';
 import './live-list.css';
-import type { ColumnsType } from 'antd/es/table';
+import type { ColumnsType, TableProps } from 'antd/es/table';
 import { useNavigate, NavigateFunction } from "react-router-dom";
 import EditCookieDialog from "../edit-cookie/index";
 import { RoomConfigForm } from "../config-info";
 import { StreamAttributes } from '../../types/stream';
 import { comparePinnedForTable, TableSortOrder } from './pinning';
+import { compareRunStatus, FilterInfo, loadFilterInfo, loadSortInfo, savePreference, SortInfo, statusTags } from './table';
 import { formatForceRefreshError } from './refresh-error';
 
 const api = new API();
@@ -372,7 +373,8 @@ interface IState {
     refreshStatus: { [key: string]: RefreshStatus }, // 刷新状态
     listSSESubscription: string | null, // 列表级别的SSE订阅ID
     enableListSSE: boolean, // 是否启用列表级别SSE（从localStorage读取）
-    sortedInfo: { columnKey: string | null; order: 'ascend' | 'descend' | null }, // 表格排序状态
+    sortedInfo: SortInfo,
+    filteredInfo: FilterInfo,
     danmakuMessages: { [key: string]: DanmakuMessage[] }, // roomId -> 弹幕消息列表
     expandedActiveTabs: { [key: string]: string }, // roomId -> 当前激活的 tab key
     douyuNeedRescan: boolean, // 斗鱼 cookie 自动续期已失败，需重新扫码
@@ -401,6 +403,35 @@ interface Room {
     roomName: string;
     url: string;
     lastError?: string;
+}
+
+type LiveTableProps = TableProps<ItemData> & Pick<IState, 'sortedInfo' | 'filteredInfo'>;
+
+function LiveTable({ columns, dataSource, sortedInfo, filteredInfo, ...props }: LiveTableProps) {
+    // Ant Design 在列配置变化时会重置未确认的勾选。菜单打开期间固定平台选项，行数据照常刷新。
+    const [openAddresses, setOpenAddresses] = React.useState<string[] | null>(null);
+    const addresses = React.useMemo(() => openAddresses ?? Array.from(new Set(dataSource?.map(item => item.address))),
+        [openAddresses, dataSource]);
+    const tableColumns = React.useMemo(() => columns?.map(column => {
+        const sortOrder = column.key === sortedInfo.columnKey ? sortedInfo.order : null;
+        const filterDropdownProps = {
+            onOpenChange: (open: boolean) => setOpenAddresses(open ? addresses : null),
+        };
+        if (column.key === 'address') {
+            return {
+                ...column,
+                sortOrder,
+                filterDropdownProps,
+                filters: addresses.map(text => ({ text, value: text })),
+                filteredValue: filteredInfo.address?.filter(address => addresses.includes(address)) ?? null,
+            };
+        }
+        if (column.key === 'tags') {
+            return { ...column, sortOrder, filterDropdownProps, filteredValue: filteredInfo.tags };
+        }
+        return column.sorter ? { ...column, sortOrder } : column;
+    }), [columns, addresses, sortedInfo, filteredInfo]);
+    return <Table {...props} columns={tableColumns} dataSource={dataSource} />;
 }
 
 class LiveList extends React.Component<Props, IState> {
@@ -452,21 +483,9 @@ class LiveList extends React.Component<Props, IState> {
                 })}
             </span>
         ),
-        sorter: (a: ItemData, b: ItemData, sortOrder?: TableSortOrder) => {
-            // 录制中 > 录制准备中 > 其他
-            const getRecordingPriority = (tags: string[]) => {
-                if (tags.includes('录制中')) return 2;
-                if (tags.includes('录制准备中')) return 1;
-                return 0;
-            };
-            return comparePinnedForTable(
-                a,
-                b,
-                sortOrder,
-                () => getRecordingPriority(a.tags) - getRecordingPriority(b.tags)
-            );
-        },
-        defaultSortOrder: 'descend',
+        sorter: (a, b, sortOrder) => comparePinnedForTable(a, b, sortOrder, () => compareRunStatus(a.tags, b.tags)),
+        filters: statusTags.map(text => ({ text, value: text })),
+        onFilter: (value, record) => record.tags.includes(String(value)),
     };
 
     runAction: ColumnsType<ItemData>[number] = {
@@ -623,6 +642,7 @@ class LiveList extends React.Component<Props, IState> {
             title: '直播平台',
             dataIndex: 'address',
             key: 'address',
+            onFilter: (value, record) => record.address === value,
             sorter: (a: ItemData, b: ItemData, sortOrder?: TableSortOrder) => {
                 return comparePinnedForTable(a, b, sortOrder, () => a.address.localeCompare(b.address));
             },
@@ -700,16 +720,6 @@ class LiveList extends React.Component<Props, IState> {
 
     constructor(props: Props) {
         super(props);
-        // 从 localStorage 加载排序状态
-        let savedSortedInfo = { columnKey: null as string | null, order: null as 'ascend' | 'descend' | null };
-        try {
-            const saved = localStorage.getItem('liveListSortedInfo');
-            if (saved) {
-                savedSortedInfo = JSON.parse(saved);
-            }
-        } catch (e) {
-            console.error('加载排序状态失败:', e);
-        }
         this.state = {
             list: [],
             cookieList: [],
@@ -725,7 +735,8 @@ class LiveList extends React.Component<Props, IState> {
             refreshStatus: {},
             listSSESubscription: null,
             enableListSSE: isListSSEEnabled(),
-            sortedInfo: savedSortedInfo,
+            sortedInfo: loadSortInfo(),
+            filteredInfo: loadFilterInfo(),
             danmakuMessages: {},
             expandedActiveTabs: {},
             douyuNeedRescan: false,
@@ -1131,32 +1142,40 @@ class LiveList extends React.Component<Props, IState> {
             })
             .then((data: ItemData[]) => {
                 const oldListLength = this.state.list.length;
-                this.setState({
-                    list: data
-                }, () => {
+                const target = this.pendingRoomId ? data.find(item => item.roomId === this.pendingRoomId) : undefined;
+                this.pendingRoomId = null;
+                this.setState(prev => ({
+                    list: data,
+                    // 从配置页跳转时临时取消会隐藏目标房间的筛选，不改写保存的偏好。
+                    filteredInfo: target ? {
+                        tags: target.tags.some(tag => prev.filteredInfo.tags?.includes(tag)) ? prev.filteredInfo.tags : null,
+                        address: prev.window.screen.width <= 768 || prev.filteredInfo.address?.includes(target.address)
+                            ? prev.filteredInfo.address : null,
+                    } : prev.filteredInfo,
+                }), () => {
                     // 如果列表大小发生变化，重新评估SSE订阅策略
                     if (oldListLength !== data.length) {
                         this.updateListSSESubscription();
                     }
 
                     // 处理深度链接自动展开
-                    if (this.pendingRoomId) {
-                        const targetRoom = data.find(item => item.roomId === this.pendingRoomId);
-                        if (targetRoom) {
-                            if (!this.state.expandedRowKeys.includes(this.pendingRoomId)) {
-                                this.toggleExpandRow(this.pendingRoomId);
-                            }
-                            // 滚动到该行
-                            setTimeout(() => {
-                                const element = document.getElementById(`row-live-${this.pendingRoomId}`);
-                                if (element) {
-                                    element.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                                    element.classList.add('highlight-row'); // 可以添加 CSS 动画
-                                }
-                            }, 500);
+                    if (target) {
+                        // 房间定位只执行一次，刷新时恢复用户保存的筛选。
+                        const params = new URLSearchParams(window.location.hash.split('?')[1]);
+                        if (params.get('room') === target.roomId) {
+                            params.delete('room');
+                            this.props.navigate({ search: params.toString() }, { replace: true });
                         }
-                        // 清除 pending，避免后续刷新重复操作
-                        this.pendingRoomId = null;
+                        if (!this.state.expandedRowKeys.includes(target.roomId)) {
+                            this.toggleExpandRow(target.roomId);
+                        }
+                        setTimeout(() => {
+                            const element = document.getElementById(`row-live-${target.roomId}`);
+                            if (element) {
+                                element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                element.classList.add('highlight-row');
+                            }
+                        }, 500);
                     }
                 });
             })
@@ -1195,35 +1214,24 @@ class LiveList extends React.Component<Props, IState> {
         }
     }
 
-    // 处理表格排序变化
-    handleTableChange = (pagination: any, filters: any, sorter: any) => {
-        const sortedInfo = {
-            columnKey: sorter.columnKey || null,
-            order: sorter.order || null,
-        };
-        this.setState({ sortedInfo });
-        // 保存到 localStorage
-        try {
-            localStorage.setItem('liveListSortedInfo', JSON.stringify(sortedInfo));
-        } catch (e) {
-            console.error('保存排序状态失败:', e);
+    handleTableChange: TableProps<ItemData>['onChange'] = (_, filters, sorter, { action }) => {
+        if (action === 'sort') {
+            const active = Array.isArray(sorter) ? sorter[0] : sorter;
+            const sortedInfo = {
+                columnKey: active?.columnKey?.toString() ?? null,
+                order: active?.order ?? null,
+            };
+            this.setState({ sortedInfo });
+            savePreference('liveListSortedInfo', sortedInfo);
+        } else if (action === 'filter') {
+            const filteredInfo = {
+                tags: filters.tags?.map(String) ?? null,
+                // 窄屏没有平台列，修改状态筛选时保留桌面端的选择。
+                address: 'address' in filters ? filters.address?.map(String) ?? null : this.state.filteredInfo.address,
+            };
+            this.setState({ filteredInfo });
+            savePreference('liveListFilteredInfo', filteredInfo);
         }
-    };
-
-    // 获取带有动态排序状态的列配置
-    getColumnsWithSort = (columns: ColumnsType<ItemData>): ColumnsType<ItemData> => {
-        const { sortedInfo } = this.state;
-        return columns.map(col => {
-            // 如果列有 key 且匹配当前排序列，则设置 sortOrder
-            if (col.key && col.key === sortedInfo.columnKey) {
-                return { ...col, sortOrder: sortedInfo.order };
-            }
-            // 其他列清除排序状态（如果有 defaultSortOrder，也需要覆盖）
-            if ('sortOrder' in col || 'defaultSortOrder' in col) {
-                return { ...col, sortOrder: col.key === sortedInfo.columnKey ? sortedInfo.order : undefined };
-            }
-            return col;
-        });
     };
 
     toggleExpandRow = (roomId: string) => {
@@ -2243,19 +2251,6 @@ class LiveList extends React.Component<Props, IState> {
     }
 
     render() {
-        const { list } = this.state;
-        this.columns.forEach((column: ColumnsType<ItemData>[number]) => {
-            if (column.key === 'address') {
-                // 直播平台去重数组
-                const addressList = Array.from(new Set(list.map(item => item.address)));
-                column.filters = addressList.map(text => ({ text, value: text }));
-                column.onFilter = (value: string | number | boolean, record: ItemData) => record.address === value;
-            }
-            if (column.key === 'tags') {
-                column.filters = ['初始化', '监控中', '录制中', '录制准备中', '仅提醒', '已停止'].map(text => ({ text, value: text }));
-                column.onFilter = (value: string | number | boolean, record: ItemData) => record.tags.includes(value as string);
-            }
-        })
         return (
             <div>
                 <Tabs defaultActiveKey="livelist" type="card" onChange={this.requestData}>
@@ -2303,9 +2298,11 @@ class LiveList extends React.Component<Props, IState> {
                                 />
                             </div>
                         </div>
-                        <Table
+                        <LiveTable
                             className="item-pad"
-                            columns={this.getColumnsWithSort((this.state.window.screen.width > 768) ? this.columns : this.smallColumns)}
+                            columns={this.state.window.screen.width > 768 ? this.columns : this.smallColumns}
+                            sortedInfo={this.state.sortedInfo}
+                            filteredInfo={this.state.filteredInfo}
                             dataSource={this.state.list}
                             size={(this.state.window.screen.width > 768) ? "large" : "middle"}
                             pagination={false}
