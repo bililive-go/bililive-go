@@ -31,6 +31,7 @@ async function filterBy(page: Page, column: string, ...values: string[]) {
     await menu.getByText(value, { exact: true }).click();
   }
   await menu.getByRole('button', { name: /OK|确/ }).click();
+  await expect(menu).toHaveCount(0);
 }
 
 test.beforeEach(async ({ page }) => {
@@ -96,6 +97,27 @@ test('列表自动刷新不撤销筛选菜单中尚未确认的选择', async ({
   await expectRooms(page, 'monitor', 'recording', 'notify', 'init');
 });
 
+test('首批房间数据到达时保留用户新勾选的状态', async ({ page }) => {
+  await page.goto('/');
+  await filterBy(page, '运行状态', '监控中');
+  await expectRooms(page, 'monitor', 'notify', 'init');
+
+  let respond!: () => void;
+  const pending = new Promise<void>(resolve => { respond = resolve; });
+  await page.route('**/api/lives', async route => {
+    await pending;
+    await route.fulfill({ json: rooms });
+  });
+  await page.reload();
+  await page.getByRole('columnheader', { name: '运行状态' }).locator('.ant-table-filter-trigger').click();
+  const menu = page.locator('.ant-table-filter-dropdown:visible');
+  await menu.getByText('录制中', { exact: true }).click();
+  respond();
+  await expectRooms(page, 'monitor', 'notify', 'init');
+  await menu.getByRole('button', { name: /OK|确/ }).click();
+  await expectRooms(page, 'recording', 'monitor', 'notify', 'init');
+});
+
 test('从配置页跳转时可查看被筛掉的房间，返回列表仍保留筛选', async ({ page }) => {
   await page.route('**/api/lives/monitor', route => route.fulfill({ json: { ...rooms.find(room => room.id === 'monitor'), live_id: 'monitor' } }));
   await page.route('**/api/lives/monitor/logs*', route => route.fulfill({ json: { lines: [] } }));
@@ -119,6 +141,28 @@ test('已移除的平台和无效的存储值不会隐藏列表', async ({ page 
   });
   await page.goto('/');
   await expectRooms(page, ...descending);
+});
+
+test('修改状态筛选保留暂时缺席的平台，重置平台筛选后不再恢复', async ({ page }) => {
+  const extra = { ...rooms.find(room => room.id === 'monitor')!, id: 'extra', platform_cn_name: '快手' };
+  let available = true;
+  await page.route('**/api/lives', route => route.fulfill({ json: available ? [...rooms, extra] : rooms }));
+  await page.goto('/');
+  await filterBy(page, '直播平台', '抖音', '快手');
+  available = false;
+  await page.reload();
+  await filterBy(page, '运行状态', '监控中');
+  await expectRooms(page, 'notify');
+  available = true;
+  await page.reload();
+  await expectRooms(page, 'extra', 'notify');
+
+  available = false;
+  await page.reload();
+  await filterBy(page, '直播平台');
+  available = true;
+  await page.reload();
+  await expectRooms(page, 'monitor', 'extra', 'notify', 'init');
 });
 
 test.describe('窄屏列表', () => {

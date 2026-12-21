@@ -407,7 +407,7 @@ interface Room {
 
 type LiveTableProps = TableProps<ItemData> & Pick<IState, 'sortedInfo' | 'filteredInfo'>;
 
-function LiveTable({ columns, dataSource, sortedInfo, filteredInfo, ...props }: LiveTableProps) {
+function LiveTable({ columns, dataSource, sortedInfo, filteredInfo, onChange, ...props }: LiveTableProps) {
     // Ant Design 在列配置变化时会重置未确认的勾选。菜单打开期间固定平台选项，行数据照常刷新。
     const [openAddresses, setOpenAddresses] = React.useState<string[] | null>(null);
     const addresses = React.useMemo(() => openAddresses ?? Array.from(new Set(dataSource?.map(item => item.address))),
@@ -422,7 +422,7 @@ function LiveTable({ columns, dataSource, sortedInfo, filteredInfo, ...props }: 
                 ...column,
                 sortOrder,
                 filterDropdownProps,
-                filters: addresses.map(text => ({ text, value: text })),
+                filters: addresses.length ? addresses.map(text => ({ text, value: text })) : undefined,
                 filteredValue: filteredInfo.address?.filter(address => addresses.includes(address)) ?? null,
             };
         }
@@ -431,7 +431,17 @@ function LiveTable({ columns, dataSource, sortedInfo, filteredInfo, ...props }: 
         }
         return column.sorter ? { ...column, sortOrder } : column;
     }), [columns, addresses, sortedInfo, filteredInfo]);
-    return <Table {...props} columns={tableColumns} dataSource={dataSource} />;
+
+    const handleChange: TableProps<ItemData>['onChange'] = (pagination, filters, sorter, extra) => {
+        // 表格只回传菜单里存在的平台。保留暂时缺席的选择，显式重置时的 null 则原样传递。
+        if (extra.action === 'filter' && filters.address && filteredInfo.address) {
+            const missing = filteredInfo.address.filter(address => !addresses.includes(address));
+            filters = { ...filters, address: [...filters.address, ...missing] };
+        }
+        onChange?.(pagination, filters, sorter, extra);
+    };
+
+    return <Table {...props} columns={tableColumns} dataSource={dataSource} onChange={handleChange} />;
 }
 
 class LiveList extends React.Component<Props, IState> {
