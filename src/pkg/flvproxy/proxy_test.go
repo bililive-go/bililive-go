@@ -1,6 +1,7 @@
 package flvproxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
@@ -27,7 +28,12 @@ func startTestProxy(t *testing.T, handler http.HandlerFunc) *FLVProxy {
 	t.Helper()
 	upstream := httptest.NewServer(handler)
 	t.Cleanup(upstream.Close)
-	p, err := NewFLVProxy(upstream.URL, nil)
+	return startTestProxyAt(t, upstream.URL)
+}
+
+func startTestProxyAt(t *testing.T, upstreamURL string) *FLVProxy {
+	t.Helper()
+	p, err := NewFLVProxy(upstreamURL, nil)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -42,6 +48,63 @@ func startTestProxy(t *testing.T, handler http.HandlerFunc) *FLVProxy {
 		}
 	})
 	return p
+}
+
+func TestProxyDownloadRoute(t *testing.T) {
+	remote := testFLV([]byte{0x17, 1, 0, 0, 0, 1})
+	local := testFLV([]byte{0x17, 1, 0, 0, 0, 2})
+	const upstream = "http://live.example.invalid/channel.flv"
+	downloadProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.String() != upstream {
+			t.Errorf("下载代理收到不应转发的地址 %s", r.URL)
+			http.Error(w, "地址错误", http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write(remote)
+	}))
+	defer downloadProxy.Close()
+	t.Setenv("ALL_PROXY", downloadProxy.URL)
+
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(local)
+	}))
+	defer probe.Close()
+	for _, tc := range []struct {
+		name, url string
+		want      []byte
+	}{
+		{"探测失败后通过下载代理连接直播源", upstream, remote},
+		{"直接连接本机探测代理", probe.URL + "/stream", local},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := startTestProxyAt(t, tc.url)
+			resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(p.LocalURL())
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestProxyTrailingTagSize(t *testing.T) {
+	first := []byte{0x17, 1, 0, 0, 0, 1}
+	data := testFLV(first, []byte{0x27, 1, 0, 0, 0, 2, 3})
+	p := &FLVProxy{}
+	for missing := 1; missing <= previousTagSize; missing++ {
+		dst := httptest.NewRecorder()
+		err := p.parseAndForward(bytes.NewReader(data[:len(data)-missing]), dst)
+		require.NoError(t, err, "尾部缺少 %d 字节", missing)
+		require.Equal(t, data, dst.Body.Bytes())
+	}
+
+	// 标签体本身截断时不能补造数据，只保留前一个完整标签。
+	dst := httptest.NewRecorder()
+	err := p.parseAndForward(bytes.NewReader(data[:len(data)-previousTagSize-1]), dst)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Equal(t, testFLV(first), dst.Body.Bytes())
 }
 
 func TestProxyForwardAndSegment(t *testing.T) {

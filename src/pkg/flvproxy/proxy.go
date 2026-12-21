@@ -12,11 +12,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	blog "github.com/bililive-go/bililive-go/src/log"
+	"github.com/bililive-go/bililive-go/src/pkg/proxy"
 )
 
 // ErrSegmentRequired 表示已经到达分段位置，当前响应应正常结束。
@@ -140,7 +142,21 @@ func (p *FLVProxy) handleStream(w http.ResponseWriter, r *http.Request) {
 		req.Header.Set(k, v)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	// 通常上游是本机 StreamProbe，它已为外部请求应用下载代理。
+	// 仅在回退到远端直播源时应用同一设置，避免把回环地址交给外部代理。
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+	}
+	host := req.URL.Hostname()
+	if !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
+		proxy.ApplyDownloadProxyToTransport(transport)
+	}
+	client := &http.Client{Transport: transport}
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
 	if err != nil {
 		http.Error(w, "Failed to connect upstream", http.StatusBadGateway)
 		return
@@ -203,10 +219,11 @@ func (p *FLVProxy) parseAndForward(src io.Reader, dst http.ResponseWriter) error
 		if _, err := io.ReadFull(r, body); err != nil {
 			return err
 		}
-		// 探测阶段读到流尾时可能已消耗最后一个长度字段。
-		if _, err := io.ReadFull(r, tag[total-previousTagSize:]); err != nil {
-			if !errors.Is(err, io.EOF) {
-				return err
+		// 标签体完整时，可重建尾部缺失或只读到一部分的 PreviousTagSize。
+		_, tailErr := io.ReadFull(r, tag[total-previousTagSize:])
+		if tailErr != nil {
+			if !errors.Is(tailErr, io.EOF) && !errors.Is(tailErr, io.ErrUnexpectedEOF) {
+				return tailErr
 			}
 			binary.BigEndian.PutUint32(tag[total-previousTagSize:], uint32(len(header)+size))
 		}
@@ -231,6 +248,9 @@ func (p *FLVProxy) parseAndForward(src io.Reader, dst http.ResponseWriter) error
 		}
 		if split {
 			return ErrSegmentRequired
+		}
+		if tailErr != nil {
+			return nil
 		}
 	}
 }
