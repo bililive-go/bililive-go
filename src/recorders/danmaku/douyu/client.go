@@ -511,12 +511,10 @@ func escapeSTTValue(s string) string {
 	return s
 }
 
+var sttValueUnescaper = strings.NewReplacer("@@", "@", "@A", "@", "@S", "/")
+
 func unescapeSTTValue(s string) string {
-	s = strings.ReplaceAll(s, "@@", "\x00") // 先处理 @@，避免 @A 被错误匹配
-	s = strings.ReplaceAll(s, "@A", "@")
-	s = strings.ReplaceAll(s, "@S", "/")
-	s = strings.ReplaceAll(s, "\x00", "@")
-	return s
+	return sttValueUnescaper.Replace(s)
 }
 
 // parseDouyuColor maps Douyu color index to RGB color.
