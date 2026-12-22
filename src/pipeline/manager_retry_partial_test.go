@@ -237,3 +237,79 @@ func TestRetryTaskFromStage_PreservesNonDeletableSourceAndDeduplicatesMultiRound
 		t.Fatalf("unexpected Deletable flags: seg1=%v seg2=%v", updated.CurrentFiles[1].Deletable, updated.CurrentFiles[3].Deletable)
 	}
 }
+
+func TestRetryTaskFromStageDropsMissingReusedMP4WhenSourceExists(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "pipeline.db")
+	store, err := NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore failed: %v", err)
+	}
+
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+	mgr := NewManager(rootCtx, store, &ManagerConfig{
+		MaxConcurrent: 0,
+		PollInterval:  time.Hour,
+	}, nil)
+	defer mgr.Close(context.Background())
+
+	seg1FLV := filepath.Join(tmpDir, "seg1.flv")
+	seg2FLV := filepath.Join(tmpDir, "seg2.flv")
+	seg1MP4 := filepath.Join(tmpDir, "seg1.mp4") // 模拟用户已手动删除的复用 MP4
+
+	for _, f := range []string{seg1FLV, seg2FLV} {
+		if err := os.WriteFile(f, []byte("flv"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 模拟多轮部分失败重试后，用户删除了先前复用的 seg1.mp4，但源文件 seg1.flv 仍存在
+	task := NewPipelineTask(
+		RecordInfo{Platform: "测试", HostName: "主播", RoomName: "房间"},
+		&PipelineConfig{Stages: []StageConfig{{Name: StageNameConvertMp4}}},
+		[]FileInfo{
+			{Path: seg1FLV, Type: FileTypeVideo},
+			{Path: seg2FLV, Type: FileTypeVideo},
+		},
+	)
+	task.Status = PipelineStatusFailed
+	task.StageResults = []StageResult{
+		{
+			StageName: StageNameConvertMp4,
+			Status:    StageStatusFailed,
+			InputFiles: []FileInfo{
+				{Path: seg1MP4, Type: FileTypeVideo, SourcePath: seg1FLV},
+				{Path: seg1FLV, Type: FileTypeVideo, Deletable: true},
+				{Path: seg2FLV, Type: FileTypeVideo},
+			},
+			OutputFiles: []FileInfo{
+				{Path: seg1MP4, Type: FileTypeVideo, SourcePath: seg1FLV},
+				{Path: seg1FLV, Type: FileTypeVideo, Deletable: true},
+				{Path: seg2FLV, Type: FileTypeVideo},
+			},
+			ErrorMessage: "seg2 failed",
+		},
+	}
+	if err := store.CreateTask(context.Background(), task); err != nil {
+		t.Fatalf("CreateTask failed: %v", err)
+	}
+
+	if err := mgr.RetryTaskFromStage(task.ID, StageNameConvertMp4); err != nil {
+		t.Fatalf("RetryTaskFromStage failed: %v", err)
+	}
+
+	updated, err := store.GetTask(context.Background(), task.ID)
+	if err != nil {
+		t.Fatalf("GetTask failed: %v", err)
+	}
+	wantPaths := []string{seg1FLV, seg2FLV}
+	if len(updated.CurrentFiles) != len(wantPaths) {
+		t.Fatalf("expected missing reused MP4 to be dropped, got %+v", updated.CurrentFiles)
+	}
+	for i, want := range wantPaths {
+		if updated.CurrentFiles[i].Path != want {
+			t.Fatalf("index %d: want %s, got %s", i, want, updated.CurrentFiles[i].Path)
+		}
+	}
+}

@@ -632,6 +632,15 @@ func (m *Manager) RetryTaskFromStage(taskID int64, stageName string) error {
 					}
 					continue
 				}
+				// 如果输入是之前轮次复用的 MP4，但该文件已丢失/为空且对应源文件仍存在，
+				// 则剔除已失效的复用产物，让转换阶段重新从源文件生成。
+				if in.Type == FileTypeVideo && in.SourcePath != "" && strings.EqualFold(filepath.Ext(in.Path), ".mp4") {
+					if info, err := os.Stat(in.Path); err != nil || info.IsDir() || info.Size() == 0 {
+						if srcInfo, srcErr := os.Stat(in.SourcePath); srcErr == nil && !srcInfo.IsDir() {
+							continue
+						}
+					}
+				}
 				appendUnique(in)
 			}
 		} else {
