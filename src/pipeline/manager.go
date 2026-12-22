@@ -599,11 +599,14 @@ func (m *Manager) RetryTaskFromStage(taskID int64, stageName string) error {
 	var inputFiles []FileInfo
 	if targetStageIndex < len(task.StageResults) {
 		prevResult := task.StageResults[targetStageIndex]
-		if prevResult.Status == StageStatusFailed && len(prevResult.OutputFiles) > 0 {
-			// 阶段部分失败时，优先保留该阶段已产出的有效目标文件，避免重试覆盖已完成或用户修改过的产物
+		if prevResult.StageName == StageNameConvertMp4 && prevResult.Status == StageStatusFailed && len(prevResult.OutputFiles) > 0 {
+			// convert_mp4 部分失败时，保留已产出的有效 MP4，避免重试覆盖已完成或用户修改过的产物；
+			// 同时保留已标记 Deletable 的源文件，确保重试成功后 Executor 仍会按 delete_source 清理源文件。
 			producedBySource := make(map[string]FileInfo)
+			prevOutputByPath := make(map[string]FileInfo, len(prevResult.OutputFiles))
 			for _, out := range prevResult.OutputFiles {
-				if out.SourcePath == "" {
+				prevOutputByPath[out.Path] = out
+				if out.Type != FileTypeVideo || out.SourcePath == "" || !strings.EqualFold(filepath.Ext(out.Path), ".mp4") {
 					continue
 				}
 				if info, err := os.Stat(out.Path); err == nil && !info.IsDir() && info.Size() > 0 {
@@ -613,6 +616,9 @@ func (m *Manager) RetryTaskFromStage(taskID int64, stageName string) error {
 			for _, in := range prevResult.InputFiles {
 				if produced, ok := producedBySource[in.Path]; ok {
 					inputFiles = append(inputFiles, produced)
+					if srcOut, ok := prevOutputByPath[in.Path]; ok && srcOut.Deletable {
+						inputFiles = append(inputFiles, srcOut)
+					}
 					continue
 				}
 				inputFiles = append(inputFiles, in)

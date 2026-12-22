@@ -75,6 +75,16 @@ func (s *ConvertMp4Stage) Execute(ctx *pipeline.PipelineContext, input []pipelin
 	var failedErrs []error
 	convertedCount := 0
 
+	// 记录重试输入中已存在有效 MP4 产物的源文件，避免重复转码覆盖，同时透传源文件以便保留 Deletable 清理标记
+	convertedSources := make(map[string]bool)
+	for _, file := range input {
+		if file.Type == pipeline.FileTypeVideo && file.SourcePath != "" && strings.EqualFold(filepath.Ext(file.Path), ".mp4") {
+			if info, err := os.Stat(file.Path); err == nil && !info.IsDir() && info.Size() > 0 {
+				convertedSources[file.SourcePath] = true
+			}
+		}
+	}
+
 	for _, file := range input {
 		// 只处理视频文件
 		if file.Type != pipeline.FileTypeVideo {
@@ -92,6 +102,13 @@ func (s *ConvertMp4Stage) Execute(ctx *pipeline.PipelineContext, input []pipelin
 		ext := strings.ToLower(filepath.Ext(file.Path))
 		if ext == ".mp4" {
 			s.logs += fmt.Sprintf("文件 %s 已经是 MP4 格式，跳过转换。\n", filepath.Base(file.Path))
+			output = append(output, file)
+			continue
+		}
+
+		// 如果该源文件已有有效 MP4 产物（例如部分失败后的重试输入），跳过重复转码并透传（保留 Deletable 等标记）
+		if convertedSources[file.Path] {
+			s.logs += fmt.Sprintf("源文件 %s 已有 MP4 产物，跳过重复转换。\n", filepath.Base(file.Path))
 			output = append(output, file)
 			continue
 		}
