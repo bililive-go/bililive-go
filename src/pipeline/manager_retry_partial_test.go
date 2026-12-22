@@ -19,7 +19,7 @@ func TestRetryTaskFromStage_PreservesPartialOutputs(t *testing.T) {
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer rootCancel()
 	mgr := NewManager(rootCtx, store, &ManagerConfig{
-		MaxConcurrent: 0, // prevent background execution during assertion
+		MaxConcurrent: 0, // 断言期间禁止后台自动执行
 		PollInterval:  time.Hour,
 	}, nil)
 	defer mgr.Close(context.Background())
@@ -178,10 +178,10 @@ func TestRetryTaskFromStage_PreservesNonDeletableSourceAndDeduplicatesMultiRound
 		}
 	}
 
-	// Simulate round 2 partial failure:
-	// - seg1 was already converted in round 1 (both seg1MP4 and seg1FLV are in InputFiles, Deletable=true)
-	// - seg2 succeeded in round 2 with delete_source=false (Deletable=false)
-	// - seg3 failed in round 2
+	// 模拟第二轮部分失败场景：
+	// - seg1 已在第一轮转换完成（seg1MP4 与标记 Deletable=true 的 seg1FLV 均位于 InputFiles 中）
+	// - seg2 在第二轮转换成功，且 delete_source=false（Deletable=false）
+	// - seg3 在第二轮转换失败
 	task := NewPipelineTask(
 		RecordInfo{Platform: "测试", HostName: "主播", RoomName: "房间"},
 		&PipelineConfig{Stages: []StageConfig{{Name: StageNameConvertMp4}}},
