@@ -601,7 +601,8 @@ func (m *Manager) RetryTaskFromStage(taskID int64, stageName string) error {
 		prevResult := task.StageResults[targetStageIndex]
 		if prevResult.StageName == StageNameConvertMp4 && prevResult.Status == StageStatusFailed && len(prevResult.OutputFiles) > 0 {
 			// convert_mp4 部分失败时，保留已产出的有效 MP4，避免重试覆盖已完成或用户修改过的产物；
-			// 同时保留已标记 Deletable 的源文件，确保重试成功后 Executor 仍会按 delete_source 清理源文件。
+			// 同时保留对应源文件及其原有 Deletable 状态（兼容 delete_source=true/false 及音轨排除场景），
+			// 并按路径去重，避免多轮部分失败重试时产生重复输入。
 			producedBySource := make(map[string]FileInfo)
 			prevOutputByPath := make(map[string]FileInfo, len(prevResult.OutputFiles))
 			for _, out := range prevResult.OutputFiles {
@@ -613,15 +614,25 @@ func (m *Manager) RetryTaskFromStage(taskID int64, stageName string) error {
 					producedBySource[out.SourcePath] = out
 				}
 			}
+			seenPaths := make(map[string]bool, len(prevResult.InputFiles)+len(producedBySource))
+			appendUnique := func(f FileInfo) {
+				if seenPaths[f.Path] {
+					return
+				}
+				seenPaths[f.Path] = true
+				inputFiles = append(inputFiles, f)
+			}
 			for _, in := range prevResult.InputFiles {
 				if produced, ok := producedBySource[in.Path]; ok {
-					inputFiles = append(inputFiles, produced)
-					if srcOut, ok := prevOutputByPath[in.Path]; ok && srcOut.Deletable {
-						inputFiles = append(inputFiles, srcOut)
+					appendUnique(produced)
+					if srcOut, ok := prevOutputByPath[in.Path]; ok {
+						appendUnique(srcOut)
+					} else {
+						appendUnique(in)
 					}
 					continue
 				}
-				inputFiles = append(inputFiles, in)
+				appendUnique(in)
 			}
 		} else {
 			// 从已有的 StageResult 中取输入文件

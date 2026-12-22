@@ -150,3 +150,90 @@ func TestRetryTaskFromStage_DoesNotReplaceVideoWithExtractedCover(t *testing.T) 
 		t.Fatalf("expected retry inputs [%s, %s], got %+v", videoMP4, coverJPG, updated.CurrentFiles)
 	}
 }
+
+func TestRetryTaskFromStage_PreservesNonDeletableSourceAndDeduplicatesMultiRound(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "pipeline.db")
+	store, err := NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore failed: %v", err)
+	}
+
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+	mgr := NewManager(rootCtx, store, &ManagerConfig{
+		MaxConcurrent: 0,
+		PollInterval:  time.Hour,
+	}, nil)
+	defer mgr.Close(context.Background())
+
+	seg1FLV := filepath.Join(tmpDir, "seg1.flv")
+	seg1MP4 := filepath.Join(tmpDir, "seg1.mp4")
+	seg2FLV := filepath.Join(tmpDir, "seg2.flv")
+	seg2MP4 := filepath.Join(tmpDir, "seg2.mp4")
+	seg3FLV := filepath.Join(tmpDir, "seg3.flv")
+	for _, p := range []string{seg1FLV, seg1MP4, seg2FLV, seg2MP4, seg3FLV} {
+		if err := os.WriteFile(p, []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Simulate round 2 partial failure:
+	// - seg1 was already converted in round 1 (both seg1MP4 and seg1FLV are in InputFiles, Deletable=true)
+	// - seg2 succeeded in round 2 with delete_source=false (Deletable=false)
+	// - seg3 failed in round 2
+	task := NewPipelineTask(
+		RecordInfo{Platform: "测试", HostName: "主播", RoomName: "房间"},
+		&PipelineConfig{Stages: []StageConfig{{Name: StageNameConvertMp4}}},
+		[]FileInfo{
+			{Path: seg1FLV, Type: FileTypeVideo},
+			{Path: seg2FLV, Type: FileTypeVideo},
+			{Path: seg3FLV, Type: FileTypeVideo},
+		},
+	)
+	task.Status = PipelineStatusFailed
+	task.StageResults = []StageResult{
+		{
+			StageName: StageNameConvertMp4,
+			Status:    StageStatusFailed,
+			InputFiles: []FileInfo{
+				{Path: seg1MP4, Type: FileTypeVideo, SourcePath: seg1FLV},
+				{Path: seg1FLV, Type: FileTypeVideo, Deletable: true},
+				{Path: seg2FLV, Type: FileTypeVideo},
+				{Path: seg3FLV, Type: FileTypeVideo},
+			},
+			OutputFiles: []FileInfo{
+				{Path: seg1MP4, Type: FileTypeVideo, SourcePath: seg1FLV},
+				{Path: seg1FLV, Type: FileTypeVideo, Deletable: true},
+				{Path: seg2MP4, Type: FileTypeVideo, SourcePath: seg2FLV},
+				{Path: seg2FLV, Type: FileTypeVideo, Deletable: false},
+				{Path: seg3FLV, Type: FileTypeVideo, Deletable: false},
+			},
+			ErrorMessage: "seg3 failed",
+		},
+	}
+	if err := store.CreateTask(context.Background(), task); err != nil {
+		t.Fatalf("CreateTask failed: %v", err)
+	}
+
+	if err := mgr.RetryTaskFromStage(task.ID, StageNameConvertMp4); err != nil {
+		t.Fatalf("RetryTaskFromStage failed: %v", err)
+	}
+
+	updated, err := store.GetTask(context.Background(), task.ID)
+	if err != nil {
+		t.Fatalf("GetTask failed: %v", err)
+	}
+	wantPaths := []string{seg1MP4, seg1FLV, seg2MP4, seg2FLV, seg3FLV}
+	if len(updated.CurrentFiles) != len(wantPaths) {
+		t.Fatalf("expected %d unique retry inputs, got %+v", len(wantPaths), updated.CurrentFiles)
+	}
+	for i, want := range wantPaths {
+		if updated.CurrentFiles[i].Path != want {
+			t.Fatalf("index %d: want %s, got %s (all: %+v)", i, want, updated.CurrentFiles[i].Path, updated.CurrentFiles)
+		}
+	}
+	if !updated.CurrentFiles[1].Deletable || updated.CurrentFiles[3].Deletable {
+		t.Fatalf("unexpected Deletable flags: seg1=%v seg2=%v", updated.CurrentFiles[1].Deletable, updated.CurrentFiles[3].Deletable)
+	}
+}
