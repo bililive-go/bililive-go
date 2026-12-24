@@ -55,10 +55,15 @@ func TestInvalidRoomURLsDoNotPanic(t *testing.T) {
 		"https://www.hongdoufm.com/123456",
 		"https://www.hongdoufm.com/room/",
 		"https://www.hongdoufm.com//123456",
+		"https://www.hongdoufm.com/PcLive/index/detail?",
 		"https://www.hongdoufm.com/PcLive/index/detail?foo=bar",
 		"https://www.hongdoufm.com/PcLive/index/detail?id=",
 		"https://www.hongdoufm.com/PcLive/index/detail?_specific_parameter=12345678",
 		"https://www.hongdoufm.com/PcLive/index/detail?_specific_parameter=***notbase64***",
+		"https://www.hongdoufm.com/PcLive/index/detail?_specific_parameter=%ZZ",
+		"https://www.hongdoufm.com/PcLive/index/detail?_specific_parameter=%25ZZ",
+		"https://www.hongdoufm.com/PcLive/index/detail?id=12345&_specific_parameter=%ZZ",
+		"https://www.hongdoufm.com/PcLive/index/detail?_specific_parameter=" + url.QueryEscape(encryptForTest(t, "id=%ZZ")),
 	}
 
 	for _, rawURL := range cases {

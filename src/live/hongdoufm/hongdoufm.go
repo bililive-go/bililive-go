@@ -60,18 +60,19 @@ func (l *Live) parseRoomID() (string, error) {
 	var roomID string
 	if strings.Contains(l.Url.String(), "?") {
 		//实际直播间地址
-		result, _ := url.ParseQuery(l.Url.RawQuery)
-		if result.Get("_specific_parameter") != "" {
-			urlparam := result.Get("_specific_parameter")
-			unescapestr := urlparam
-			if unescaped, err := url.PathUnescape(urlparam); err == nil {
-				unescapestr = unescaped
-			}
-			decryptresult, err := decrypt(restoreBase64Standard(unescapestr))
+		result, err := url.ParseQuery(l.Url.RawQuery)
+		if err != nil {
+			return "", fmt.Errorf("%w: %v", live.ErrRoomUrlIncorrect, err)
+		}
+		if urlparam := result.Get("_specific_parameter"); urlparam != "" {
+			decryptresult, err := decrypt(restoreBase64Standard(urlparam))
 			if err != nil {
 				return "", fmt.Errorf("%w: %v", live.ErrRoomUrlIncorrect, err)
 			}
-			newresult, _ := url.ParseQuery(decryptresult)
+			newresult, err := url.ParseQuery(decryptresult)
+			if err != nil {
+				return "", fmt.Errorf("%w: %v", live.ErrRoomUrlIncorrect, err)
+			}
 			roomID = newresult.Get("id")
 		} else {
 			roomID = result.Get("id")
