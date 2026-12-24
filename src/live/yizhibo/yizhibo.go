@@ -36,8 +36,26 @@ type Live struct {
 	internal.BaseLive
 }
 
+func (l *Live) parseSCID() (string, error) {
+	if l == nil || l.Url == nil {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	paths := strings.Split(l.Url.Path, "/")
+	if len(paths) < 3 || strings.TrimSpace(paths[1]) == "" || strings.TrimSpace(paths[2]) == "" {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	scid := strings.Split(paths[2], ".")[0]
+	if strings.TrimSpace(scid) == "" {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	return scid, nil
+}
+
 func (l *Live) requestRoomInfo() ([]byte, error) {
-	scid := strings.Split(strings.Split(l.Url.Path, "/")[2], ".")[0]
+	scid, err := l.parseSCID()
+	if err != nil {
+		return nil, err
+	}
 	resp, err := l.RequestSession.Get(apiUrl, live.CommonUserAgent, requests.Query("scid", scid))
 	if err != nil {
 		return nil, err
@@ -71,10 +89,14 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 }
 
 func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
+	if _, err := l.parseSCID(); err != nil {
+		return nil, err
+	}
 	resp, err := l.RequestSession.Get(l.GetRawUrl(), live.CommonUserAgent)
 	if err != nil {
 		return nil, err
 	}
+	defer resp.Body.Close()
 	body, err := resp.Text()
 	if err != nil {
 		return nil, err

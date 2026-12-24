@@ -428,3 +428,88 @@ func TestGetInfo_MissingLiveStatusIsNotTreatedAsOffline(t *testing.T) {
 		}
 	}
 }
+
+func TestParseRealId_InvalidRoomURLs(t *testing.T) {
+	for _, rawURL := range []string{
+		"https://live.bilibili.com",
+		"https://live.bilibili.com/",
+		"https://live.bilibili.com/%20",
+	} {
+		t.Run(rawURL, func(t *testing.T) {
+			parsed, err := url.Parse(rawURL)
+			if err != nil {
+				t.Fatalf("解析 URL 失败: %v", err)
+			}
+			built, err := (&builder{}).Build(parsed)
+			if err != nil {
+				t.Fatalf("构造 Live 失败: %v", err)
+			}
+			l := built.(*Live)
+			l.RequestSession = requests.NewSession(&http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					t.Fatalf("非法 URL 不应发起网络请求: %s", req.URL.String())
+					return nil, nil
+				}),
+			})
+			if _, err := l.GetInfo(); !errors.Is(err, live.ErrRoomUrlIncorrect) {
+				t.Fatalf("期望返回 ErrRoomUrlIncorrect，实际得到: %v", err)
+			}
+		})
+	}
+}
+
+func TestNilOptionsDoesNotPanic(t *testing.T) {
+	api := newHealthyFakeAPI()
+	parsed, err := url.Parse("https://live.bilibili.com/123456")
+	if err != nil {
+		t.Fatalf("解析测试 URL 失败: %v", err)
+	}
+	built, err := (&builder{}).Build(parsed)
+	if err != nil {
+		t.Fatalf("构造 Live 失败: %v", err)
+	}
+	l := built.(*Live)
+	l.realID = "123456"
+	l.RequestSession = requests.NewSession(&http.Client{Transport: roundTripFunc(api.roundTrip)})
+
+	// 未设置 Options 时 GetOptions() 为 nil，GetInfo、getHeadersForDownloader 与 parseStreamInfos 均不应 panic。
+	info, err := l.GetInfo()
+	if err != nil {
+		t.Fatalf("nil Options 下 GetInfo 不应失败: %v", err)
+	}
+	if info.AudioOnly {
+		t.Fatalf("nil Options 下 AudioOnly 应为 false")
+	}
+
+	headers := l.getHeadersForDownloader(nil)
+	if headers["User-Agent"] != biliWebAgent {
+		t.Fatalf("nil Options 下应使用 Web User-Agent，实际为 %q", headers["User-Agent"])
+	}
+
+	fallbackBody := []byte(`{
+		"data": {
+			"playurl_info": {
+				"playurl": {
+					"stream": [{
+						"protocol_name": "http_stream",
+						"format": [{
+							"format_name": "flv",
+							"codec": [{
+								"codec_name": "avc",
+								"base_url": "/live-bvc/test.flv",
+								"url_info": [{"host": "https://cdn.example", "extra": "?k=1"}]
+							}]
+						}]
+					}]
+				}
+			}
+		}
+	}`)
+	infos, err := l.parseStreamInfos(fallbackBody, nil)
+	if err != nil {
+		t.Fatalf("nil Options 下 fallback 解析不应失败: %v", err)
+	}
+	if len(infos) != 1 || infos[0].Url.String() != "https://cdn.example/live-bvc/test.flv?k=1" {
+		t.Fatalf("fallback 解析结果不符: %+v", infos)
+	}
+}

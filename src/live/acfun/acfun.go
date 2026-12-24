@@ -39,12 +39,23 @@ type Live struct {
 	internal.BaseLive
 }
 
-func (l *Live) GetInfo() (info *live.Info, err error) {
-	paths := strings.Split(l.Url.Path, "/")
-	if len(paths) < 2 {
-		return nil, live.ErrRoomUrlIncorrect
+func (l *Live) parseAuthorID() (string, error) {
+	if l == nil || l.Url == nil {
+		return "", live.ErrRoomUrlIncorrect
 	}
-	resp, err := l.RequestSession.Get(roomInfoApi, live.CommonUserAgent, requests.Query("authorId", paths[2]))
+	paths := strings.Split(l.Url.Path, "/")
+	if len(paths) < 3 || strings.TrimSpace(paths[1]) == "" || strings.TrimSpace(paths[2]) == "" {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	return paths[2], nil
+}
+
+func (l *Live) GetInfo() (info *live.Info, err error) {
+	authorID, err := l.parseAuthorID()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := l.RequestSession.Get(roomInfoApi, live.CommonUserAgent, requests.Query("authorId", authorID))
 	if err != nil {
 		return nil, err
 	}
@@ -66,6 +77,10 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 }
 
 func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
+	authorID, err := l.parseAuthorID()
+	if err != nil {
+		return nil, err
+	}
 	did := "web_" + utils.GenRandomName(16)
 	resp, err := l.RequestSession.Post(
 		loginApi,
@@ -98,7 +113,7 @@ func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
 			"acfun.api.visitor_st": visitorSt,
 		}),
 		requests.Form(map[string]string{
-			"authorId":       strings.Split(l.Url.Path, "/")[2],
+			"authorId":       authorID,
 			"pullStreamType": "FLV",
 		}),
 		requests.Referer(l.GetRawUrl()),

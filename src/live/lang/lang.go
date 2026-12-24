@@ -37,8 +37,11 @@ type Live struct {
 }
 
 func (l *Live) getData() (*gjson.Result, error) {
+	if l == nil || l.Url == nil {
+		return nil, live.ErrRoomUrlIncorrect
+	}
 	paths := strings.Split(l.Url.Path, "/")
-	if len(paths) < 3 {
+	if len(paths) < 3 || strings.TrimSpace(paths[1]) == "" || strings.TrimSpace(paths[2]) == "" {
 		return nil, live.ErrRoomUrlIncorrect
 	}
 	roomID := paths[2]

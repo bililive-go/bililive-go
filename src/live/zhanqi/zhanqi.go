@@ -38,7 +38,14 @@ type Live struct {
 }
 
 func (l *Live) requestRoomInfo() ([]byte, error) {
-	resp, err := l.RequestSession.Get(fmt.Sprintf(apiUrl, strings.Split(l.Url.Path, "/")[1]), live.CommonUserAgent)
+	if l == nil || l.Url == nil {
+		return nil, live.ErrRoomUrlIncorrect
+	}
+	paths := strings.Split(l.Url.Path, "/")
+	if len(paths) < 2 || strings.TrimSpace(paths[1]) == "" {
+		return nil, live.ErrRoomUrlIncorrect
+	}
+	resp, err := l.RequestSession.Get(fmt.Sprintf(apiUrl, paths[1]), live.CommonUserAgent)
 	if err != nil {
 		return nil, err
 	}

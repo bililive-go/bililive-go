@@ -194,3 +194,34 @@ func TestLoadCryptoJSTimeoutFallsBackToNextCDN(t *testing.T) {
 		t.Fatalf("超时降级耗时过长: %v", elapsed)
 	}
 }
+
+func TestParseSignQuery(t *testing.T) {
+	t.Run("正常签名查询串", func(t *testing.T) {
+		got, err := parseSignQuery("v=22012026&did=abc123&tt=1700000000&sign=deadbeef")
+		if err != nil {
+			t.Fatalf("合法签名串不应报错: %v", err)
+		}
+		if got["v"] != "22012026" || got["did"] != "abc123" || got["sign"] != "deadbeef" {
+			t.Fatalf("签名结果解析不符: %#v", got)
+		}
+		if got["iar"] != "0" || got["ive"] != "0" || got["rate"] != "0" {
+			t.Fatalf("默认参数缺失: %#v", got)
+		}
+	})
+
+	for _, raw := range []string{
+		"",
+		"&",
+		"undefined",
+		"ReferenceError: CryptoJS is not defined",
+		"v=1&broken_segment",
+		"=onlyvalue",
+	} {
+		t.Run("异常结果不触发panic_"+raw, func(t *testing.T) {
+			got, err := parseSignQuery(raw)
+			if err == nil {
+				t.Fatalf("异常签名串 %q 应返回错误，实际得到: %#v", raw, got)
+			}
+		})
+	}
+}

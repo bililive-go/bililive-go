@@ -492,22 +492,38 @@ func (l *Live) getSignParams() (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	obj := res.Object()
+	if obj == nil {
+		return nil, errors.New("douyu sign result is not an object")
+	}
+	resoult, err := obj.Get(context.Resoult)
+	if err != nil {
+		return nil, err
+	}
+	return parseSignQuery(resoult.String())
+}
+
+func parseSignQuery(raw string) (map[string]string, error) {
 	values := map[string]string{
 		"cdn":  "",
 		"iar":  "0",
 		"ive":  "0",
 		"rate": "0",
 	}
-	resoult, err := res.Object().Get(context.Resoult)
-	if err != nil {
-		return nil, err
-	}
-	for _, entry := range strings.Split(resoult.String(), "&") {
+	parsed := 0
+	for _, entry := range strings.Split(raw, "&") {
 		if entry == "" {
 			continue
 		}
 		strs := strings.SplitN(entry, "=", 2)
+		if len(strs) != 2 || strings.TrimSpace(strs[0]) == "" {
+			return nil, fmt.Errorf("invalid douyu sign result: %q", raw)
+		}
 		values[strs[0]] = strs[1]
+		parsed++
+	}
+	if parsed == 0 {
+		return nil, errors.New("empty douyu sign result")
 	}
 	return values, nil
 }

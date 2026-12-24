@@ -79,6 +79,10 @@ type InfoCookie struct {
 }
 
 func (i *Info) MarshalJSON() ([]byte, error) {
+	var nickName string
+	if opts := i.Live.GetOptions(); opts != nil {
+		nickName = opts.NickName
+	}
 	t := struct {
 		Id                        types.LiveID           `json:"id"`
 		LiveUrl                   string                 `json:"live_url"`
@@ -114,7 +118,7 @@ func (i *Info) MarshalJSON() ([]byte, error) {
 		AudioOnly:                 i.AudioOnly,
 		NotifyOnly:                i.NotifyOnly,
 		Pinned:                    i.Pinned,
-		NickName:                  i.Live.GetOptions().NickName,
+		NickName:                  nickName,
 		LastError:                 i.LastError,
 		RecordingError:            i.RecordingError,
 		AvailableStreams:          i.AvailableStreams,

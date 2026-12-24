@@ -47,29 +47,41 @@ type Live struct {
 
 // 在hostName, roomName为空执行，在live有效时再从steam api解析
 func (l *Live) parseInfo() error {
+	if l == nil || l.Url == nil {
+		return live.ErrRoomUrlIncorrect
+	}
 	paths := strings.Split(l.Url.Path, "/")
-	if len(paths) < 2 {
+	if len(paths) < 2 || strings.TrimSpace(paths[1]) == "" {
 		return live.ErrRoomUrlIncorrect
 	}
 	chanId := paths[1]
-	resp, err := l.RequestSession.Get(fmt.Sprintf(userApiUrl, chanId), live.CommonUserAgent,
+	userResp, err := l.RequestSession.Get(fmt.Sprintf(userApiUrl, chanId), live.CommonUserAgent,
 		requests.Header("client-id", clientId), requests.Header("Accept", v5Header))
 	if err != nil {
 		return err
 	}
-	body, err := resp.Bytes()
+	defer userResp.Body.Close()
+	body, err := userResp.Bytes()
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode != http.StatusOK {
+	if userResp.StatusCode != http.StatusOK {
 		return live.ErrRoomNotExist
 	}
 	if gjson.GetBytes(body, "_total").Int() < 1 {
 		return live.ErrRoomNotExist
 	}
-	l.userId = gjson.GetBytes(body, "users").Array()[0].Get("_id").String()
+	users := gjson.GetBytes(body, "users").Array()
+	if len(users) == 0 {
+		return live.ErrRoomNotExist
+	}
+	userID := strings.TrimSpace(users[0].Get("_id").String())
+	if userID == "" {
+		return live.ErrRoomNotExist
+	}
+	l.userId = userID
 
-	resp, err = l.RequestSession.Get(fmt.Sprintf(channelApiUrl, l.userId), live.CommonUserAgent,
+	resp, err := l.RequestSession.Get(fmt.Sprintf(channelApiUrl, l.userId), live.CommonUserAgent,
 		requests.Header("client-id", clientId), requests.Header("Accept", v5Header))
 	if err != nil {
 		return err

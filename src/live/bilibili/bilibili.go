@@ -86,8 +86,11 @@ func (l *Live) cookieKVs(options *live.Options) map[string]string {
 }
 
 func (l *Live) parseRealId(options *live.Options) error {
+	if l == nil || l.Url == nil {
+		return live.ErrRoomUrlIncorrect
+	}
 	paths := strings.Split(l.Url.Path, "/")
-	if len(paths) < 2 {
+	if len(paths) < 2 || strings.TrimSpace(paths[1]) == "" {
 		return live.ErrRoomUrlIncorrect
 	}
 	resp, err := l.RequestSession.Get(roomInitUrl, biliWebUserAgent, requests.Query("id", paths[1]), requests.Cookies(l.cookieKVs(options)))
@@ -149,7 +152,7 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 		Live:      l,
 		RoomName:  gjson.GetBytes(body, "data.title").String(),
 		Status:    liveStatus.Int() == 1,
-		AudioOnly: options.AudioOnly,
+		AudioOnly: options != nil && options.AudioOnly,
 	}
 
 	hostName, err := l.resolveHostName(cookieKVs, info.Status)
@@ -268,7 +271,7 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 	agent := biliWebUserAgent
 
 	// for audio only use android api
-	if options.AudioOnly {
+	if options != nil && options.AudioOnly {
 		params := map[string]string{
 			"appkey":      "iVGUTjsxvpLeuDCf",
 			"build":       "6310200",
@@ -450,7 +453,7 @@ func (l *Live) parseStreamInfos(body []byte, options *live.Options) (infos []*li
 		if logger := l.GetLogger(); logger != nil {
 			logger.Warn("主解析逻辑未获取到任何流，使用 fallback 逻辑")
 		}
-		if options.Quality == 0 && gjson.GetBytes(body, "data.playurl_info.playurl.stream.1.format.1.codec.#").Int() > 1 {
+		if (options == nil || options.Quality == 0) && gjson.GetBytes(body, "data.playurl_info.playurl.stream.1.format.1.codec.#").Int() > 1 {
 			if logger := l.GetLogger(); logger != nil {
 				logger.Debug("fallback: 尝试 HEVC M3U8 流")
 			}
@@ -559,7 +562,7 @@ func (l *Live) GetRealID() string {
 func (l *Live) getHeadersForDownloader(options *live.Options) map[string]string {
 	agent := biliWebAgent
 	referer := l.GetRawUrl()
-	if options.AudioOnly {
+	if options != nil && options.AudioOnly {
 		agent = biliAppAgent
 		referer = ""
 	}

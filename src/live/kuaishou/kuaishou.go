@@ -37,10 +37,14 @@ type Live struct {
 }
 
 func (l *Live) getData() (*gjson.Result, error) {
-	cookies := l.GetOptions().Cookies.Cookies(l.Url)
+	if l == nil || l.Url == nil {
+		return nil, live.ErrRoomUrlIncorrect
+	}
 	cookieKVs := make(map[string]string)
-	for _, item := range cookies {
-		cookieKVs[item.Name] = item.Value
+	if opts := l.GetOptions(); opts != nil && opts.Cookies != nil {
+		for _, item := range opts.Cookies.Cookies(l.Url) {
+			cookieKVs[item.Name] = item.Value
+		}
 	}
 	resp, err := l.RequestSession.Get(l.Url.String(), live.CommonUserAgent, requests.Cookies(cookieKVs))
 	if err != nil {

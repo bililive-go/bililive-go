@@ -58,3 +58,20 @@ func TestInfoMarshalJSONIncludesPinnedState(t *testing.T) {
 	assert.NoError(t, json.Unmarshal(data, &result))
 	assert.Equal(t, true, result["pinned"])
 }
+
+func TestInfoMarshalJSONWithNilOptionsDoesNotPanic(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	liveObj := livemock.NewMockLive(ctrl)
+	liveObj.EXPECT().GetLiveId().Return(types.LiveID("nil-opts-room"))
+	liveObj.EXPECT().GetRawUrl().Return("https://example.com/room")
+	liveObj.EXPECT().GetPlatformCNName().Return("测试平台")
+	liveObj.EXPECT().GetOptions().Return(nil)
+	liveObj.EXPECT().GetLastStartTime().Return(time.Time{})
+
+	data, err := json.Marshal(&live.Info{Live: liveObj})
+	assert.NoError(t, err)
+
+	var result map[string]any
+	assert.NoError(t, json.Unmarshal(data, &result))
+	assert.Equal(t, "", result["nick_name"])
+}

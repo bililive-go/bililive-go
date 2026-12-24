@@ -1,6 +1,7 @@
 package weibolive
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -35,16 +36,24 @@ func (b *builder) Build(url *url.URL) (live.Live, error) {
 
 type Live struct {
 	internal.BaseLive
-	roomID string
 }
 
-func (l *Live) getRoomInfo() ([]byte, error) {
-	paths := strings.Split(l.Url.Path, "/")
-	if len(paths) < 5 {
-		return nil, live.ErrRoomUrlIncorrect
+func (l *Live) parseRoomID() (string, error) {
+	if l == nil || l.Url == nil {
+		return "", live.ErrRoomUrlIncorrect
 	}
-	roomid := paths[5]
-	l.roomID = roomid
+	paths := strings.Split(l.Url.Path, "/")
+	if len(paths) < 6 || strings.TrimSpace(paths[5]) == "" {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	return paths[5], nil
+}
+
+func (l *Live) getRoomInfo() ([]byte, string, error) {
+	roomid, err := l.parseRoomID()
+	if err != nil {
+		return nil, "", err
+	}
 
 	resp, err := l.RequestSession.Get(liveurl+roomid,
 		live.CommonUserAgent,
@@ -52,22 +61,25 @@ func (l *Live) getRoomInfo() ([]byte, error) {
 			"Referer": l.Url,
 		}))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, live.ErrRoomNotExist
+		return nil, "", live.ErrRoomNotExist
 	}
 	body, err := resp.Bytes()
 	if err != nil || gjson.GetBytes(body, "error_code").Int() != 0 {
-		return nil, live.ErrRoomNotExist
+		return nil, "", live.ErrRoomNotExist
 	}
-	return body, nil
+	return body, roomid, nil
 }
 
 func (l *Live) GetInfo() (info *live.Info, err error) {
-	body, err := l.getRoomInfo()
+	body, roomID, err := l.getRoomInfo()
 	if err != nil {
+		if errors.Is(err, live.ErrRoomUrlIncorrect) {
+			return nil, live.ErrRoomUrlIncorrect
+		}
 		return nil, live.ErrRoomNotExist
 	}
 	info = &live.Info{
@@ -75,14 +87,17 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 		HostName:     gjson.GetBytes(body, "data.user.screenName").String(),
 		RoomName:     gjson.GetBytes(body, "data.title").String(),
 		Status:       gjson.GetBytes(body, "data.status").String() == "1",
-		CustomLiveId: "weibolive/" + l.roomID,
+		CustomLiveId: "weibolive/" + roomID,
 	}
 	return info, nil
 }
 
 func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
-	body, err := l.getRoomInfo()
+	body, _, err := l.getRoomInfo()
 	if err != nil {
+		if errors.Is(err, live.ErrRoomUrlIncorrect) {
+			return nil, live.ErrRoomUrlIncorrect
+		}
 		return nil, live.ErrRoomNotExist
 	}
 

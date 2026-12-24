@@ -1,6 +1,7 @@
 package missevan
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -36,13 +37,14 @@ type Live struct {
 }
 
 func (l *Live) getRoomId() (string, error) {
-	paths := strings.Split(l.Url.Path, "/")
-	if len(paths) < 2 {
+	if l == nil || l.Url == nil {
 		return "", live.ErrRoomUrlIncorrect
 	}
-	roomid := paths[2]
-
-	return roomid, nil
+	paths := strings.Split(l.Url.Path, "/")
+	if len(paths) < 3 || strings.TrimSpace(paths[1]) == "" || strings.TrimSpace(paths[2]) == "" {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	return paths[2], nil
 }
 
 func (l *Live) getRoomInfo() ([]byte, error) {
@@ -68,6 +70,9 @@ func (l *Live) getRoomInfo() ([]byte, error) {
 func (l *Live) GetInfo() (info *live.Info, err error) {
 	body, err := l.getRoomInfo()
 	if err != nil {
+		if errors.Is(err, live.ErrRoomUrlIncorrect) {
+			return nil, live.ErrRoomUrlIncorrect
+		}
 		return nil, live.ErrRoomNotExist
 	}
 	info = &live.Info{
@@ -84,6 +89,9 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
 	body, err := l.getRoomInfo()
 	if err != nil {
+		if errors.Is(err, live.ErrRoomUrlIncorrect) {
+			return nil, live.ErrRoomUrlIncorrect
+		}
 		return nil, live.ErrRoomNotExist
 	}
 	return utils.GenUrls(gjson.GetBytes(body, "info.room.channel.flv_pull_url").String())
