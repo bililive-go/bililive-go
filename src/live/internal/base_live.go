@@ -139,7 +139,7 @@ func (a *BaseLive) SetLastStartTime(time time.Time) {
 }
 
 func (a *BaseLive) GetOptions() *live.Options {
-	if a.options == nil {
+	if a == nil || a.options == nil {
 		return nil
 	}
 	return a.options.Load()

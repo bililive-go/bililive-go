@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/hr3lxphr6j/requests"
 	"github.com/tidwall/gjson"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/live/internal"
@@ -40,72 +42,131 @@ func (b *builder) Build(url *url.URL) (live.Live, error) {
 	}, nil
 }
 
+type twitchIdentity struct {
+	userID   string
+	hostName string
+	roomName string
+}
+
 type Live struct {
 	internal.BaseLive
+	// mu 保护 userId、hostName 与 roomName 并发读写；infoGroup 合并并发初始化请求且不持锁跨网络 I/O。
+	mu                         sync.RWMutex
+	infoGroup                  singleflight.Group
 	userId, hostName, roomName string
 }
 
-// 在hostName, roomName为空执行，在live有效时再从steam api解析
-func (l *Live) parseInfo() error {
+func (l *Live) getCachedIdentity() twitchIdentity {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return twitchIdentity{
+		userID:   l.userId,
+		hostName: l.hostName,
+		roomName: l.roomName,
+	}
+}
+
+func (l *Live) fetchInfo() (twitchIdentity, error) {
 	if l == nil || l.Url == nil {
-		return live.ErrRoomUrlIncorrect
+		return twitchIdentity{}, live.ErrRoomUrlIncorrect
 	}
 	paths := strings.Split(l.Url.Path, "/")
 	if len(paths) < 2 || strings.TrimSpace(paths[1]) == "" {
-		return live.ErrRoomUrlIncorrect
+		return twitchIdentity{}, live.ErrRoomUrlIncorrect
 	}
 	chanId := paths[1]
 	userResp, err := l.RequestSession.Get(fmt.Sprintf(userApiUrl, chanId), live.CommonUserAgent,
 		requests.Header("client-id", clientId), requests.Header("Accept", v5Header))
 	if err != nil {
-		return err
+		return twitchIdentity{}, err
 	}
 	defer userResp.Body.Close()
 	body, err := userResp.Bytes()
 	if err != nil {
-		return err
+		return twitchIdentity{}, err
 	}
 	if userResp.StatusCode != http.StatusOK {
-		return live.ErrRoomNotExist
+		return twitchIdentity{}, live.ErrRoomNotExist
 	}
 	if gjson.GetBytes(body, "_total").Int() < 1 {
-		return live.ErrRoomNotExist
+		return twitchIdentity{}, live.ErrRoomNotExist
 	}
 	users := gjson.GetBytes(body, "users").Array()
 	if len(users) == 0 {
-		return live.ErrRoomNotExist
+		return twitchIdentity{}, live.ErrRoomNotExist
 	}
 	userID := strings.TrimSpace(users[0].Get("_id").String())
 	if userID == "" {
-		return live.ErrRoomNotExist
+		return twitchIdentity{}, live.ErrRoomNotExist
 	}
-	l.userId = userID
 
-	resp, err := l.RequestSession.Get(fmt.Sprintf(channelApiUrl, l.userId), live.CommonUserAgent,
+	resp, err := l.RequestSession.Get(fmt.Sprintf(channelApiUrl, userID), live.CommonUserAgent,
 		requests.Header("client-id", clientId), requests.Header("Accept", v5Header))
 	if err != nil {
-		return err
+		return twitchIdentity{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return live.ErrRoomNotExist
+		return twitchIdentity{}, live.ErrRoomNotExist
 	}
 	body, err = resp.Bytes()
 	if err != nil {
-		return err
+		return twitchIdentity{}, err
 	}
-	l.hostName = gjson.GetBytes(body, "name").String()
-	l.roomName = gjson.GetBytes(body, "status").String()
-	return nil
+	hostName := strings.TrimSpace(gjson.GetBytes(body, "name").String())
+	if hostName == "" {
+		return twitchIdentity{}, live.ErrRoomNotExist
+	}
+	return twitchIdentity{
+		userID:   userID,
+		hostName: hostName,
+		roomName: gjson.GetBytes(body, "status").String(),
+	}, nil
+}
+
+// 在稳定身份字段（userId 或 hostName）为空时执行，在 live 有效时再从 stream api 解析实时标题。
+func (l *Live) ensureInfo() (twitchIdentity, error) {
+	if l == nil || l.Url == nil {
+		return twitchIdentity{}, live.ErrRoomUrlIncorrect
+	}
+	cached := l.getCachedIdentity()
+	if cached.userID != "" && cached.hostName != "" {
+		return cached, nil
+	}
+
+	v, err, _ := l.infoGroup.Do("info", func() (any, error) {
+		cached := l.getCachedIdentity()
+		if cached.userID != "" && cached.hostName != "" {
+			return cached, nil
+		}
+		resolved, err := l.fetchInfo()
+		if err != nil {
+			return twitchIdentity{}, err
+		}
+		l.mu.Lock()
+		l.userId = resolved.userID
+		l.hostName = resolved.hostName
+		// 仅在尚未记录标题时填入初始标题，避免覆盖 GetInfo 并发写入的最新直播标题。
+		if l.roomName == "" {
+			l.roomName = resolved.roomName
+		} else {
+			resolved.roomName = l.roomName
+		}
+		l.mu.Unlock()
+		return resolved, nil
+	})
+	if err != nil {
+		return twitchIdentity{}, err
+	}
+	return v.(twitchIdentity), nil
 }
 
 func (l *Live) GetInfo() (info *live.Info, err error) {
-	if l.hostName == "" || l.roomName == "" || l.userId == "" {
-		if err := l.parseInfo(); err != nil {
-			return nil, err
-		}
+	id, err := l.ensureInfo()
+	if err != nil {
+		return nil, err
 	}
-	resp, err := l.RequestSession.Get(fmt.Sprintf(streamApiUrl, l.userId), live.CommonUserAgent,
+	resp, err := l.RequestSession.Get(fmt.Sprintf(streamApiUrl, id.userID), live.CommonUserAgent,
 		requests.Header("client-id", clientId), requests.Header("Accept", v5Header))
 	if err != nil {
 		return nil, err
@@ -118,26 +179,29 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 	if err != nil {
 		return nil, err
 	}
+	roomName := id.roomName
 	status := gjson.GetBytes(body, "stream").String() != ""
 	if status {
-		l.roomName = gjson.GetBytes(body, "stream.channel.status").String()
+		roomName = gjson.GetBytes(body, "stream.channel.status").String()
+		l.mu.Lock()
+		l.roomName = roomName
+		l.mu.Unlock()
 	}
 	info = &live.Info{
 		Live:     l,
-		HostName: l.hostName,
-		RoomName: l.roomName,
+		HostName: id.hostName,
+		RoomName: roomName,
 		Status:   status,
 	}
 	return info, nil
 }
 
 func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
-	if l.hostName == "" || l.roomName == "" {
-		if err := l.parseInfo(); err != nil {
-			return nil, err
-		}
+	id, err := l.ensureInfo()
+	if err != nil {
+		return nil, err
 	}
-	resp, err := l.RequestSession.Get(fmt.Sprintf(tokenApiUrl, l.hostName), live.CommonUserAgent, requests.Header("client-id", clientId))
+	resp, err := l.RequestSession.Get(fmt.Sprintf(tokenApiUrl, id.hostName), live.CommonUserAgent, requests.Header("client-id", clientId))
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +218,7 @@ func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
 		sig   = gjson.GetBytes(body, "sig").String()
 		p     = fmt.Sprintf("%d", rand.Intn(9000000)+1000000)
 	)
-	u, err := url.Parse(fmt.Sprintf(liveBaseUrl, l.hostName))
+	u, err := url.Parse(fmt.Sprintf(liveBaseUrl, id.hostName))
 	if err != nil {
 		return nil, err
 	}

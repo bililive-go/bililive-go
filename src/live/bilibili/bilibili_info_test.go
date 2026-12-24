@@ -8,11 +8,14 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hr3lxphr6j/requests"
+	"github.com/stretchr/testify/assert"
 
+	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/live"
 )
 
@@ -511,5 +514,161 @@ func TestNilOptionsDoesNotPanic(t *testing.T) {
 	}
 	if len(infos) != 1 || infos[0].Url.String() != "https://cdn.example/live-bvc/test.flv?k=1" {
 		t.Fatalf("fallback 解析结果不符: %+v", infos)
+	}
+}
+
+func TestConcurrentRealIDResolutionNoDataRace(t *testing.T) {
+	previousCfg := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previousCfg) })
+	configs.SetCurrentConfig(configs.NewConfig())
+
+	parsed, err := url.Parse("https://live.bilibili.com/777")
+	if err != nil {
+		t.Fatalf("解析 URL 失败: %v", err)
+	}
+	built, err := (&builder{}).Build(parsed)
+	if err != nil {
+		t.Fatalf("构造 Live 失败: %v", err)
+	}
+	l := built.(*Live)
+	l.SetOptions(live.MustNewOptions())
+
+	var initCalls atomic.Int32
+	initStarted := make(chan struct{}, 1)
+	releaseInit := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseInit) })
+	}
+
+	l.RequestSession = requests.NewSession(&http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/room/v1/Room/room_init":
+				if initCalls.Add(1) == 1 {
+					initStarted <- struct{}{}
+				}
+				<-releaseInit
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"room_id":998877}}`)),
+				}, nil
+			case "/room/v1/Room/get_info":
+				assert.Equal(t, "998877", req.URL.Query().Get("room_id"))
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"title":"并发标题","live_status":1}}`)),
+				}, nil
+			case "/live_user/v1/UserInfo/get_anchor_in_room":
+				assert.Equal(t, "998877", req.URL.Query().Get("roomid"))
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{"info":{"uname":"并发主播"}}}`)),
+				}, nil
+			case "/xlive/web-room/v2/index/getRoomPlayInfo":
+				assert.Equal(t, "998877", req.URL.Query().Get("room_id"))
+				body := `{"code":0,"data":{"playurl_info":{"playurl":{"stream":[{"protocol_name":"http_stream","format":[{"format_name":"flv","codec":[{"codec_name":"avc","current_qn":10000,"accept_qn":[10000],"base_url":"/live-bvc/concurrent.flv","url_info":[{"host":"https://cdn.example","extra":"?k=1"}]}]}]}]}}}}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			default:
+				return nil, fmt.Errorf("unexpected path: %s", req.URL.Path)
+			}
+		}),
+	})
+
+	var ready sync.WaitGroup
+	var wg sync.WaitGroup
+	// defer 早于 t.Cleanup 执行，确保即使中途 t.Fatal 也会先放行并等全部 goroutine 退出再恢复全局配置。
+	defer func() {
+		release()
+		wg.Wait()
+	}()
+
+	start := make(chan struct{})
+	for i := 0; i < 3; i++ {
+		ready.Add(3)
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			ready.Done()
+			<-start
+			info, err := l.GetInfo()
+			if !assert.NoError(t, err) || !assert.NotNil(t, info) {
+				return
+			}
+			assert.Equal(t, "并发主播", info.HostName)
+			assert.Equal(t, "并发标题", info.RoomName)
+			assert.True(t, info.Status)
+		}()
+		go func() {
+			defer wg.Done()
+			ready.Done()
+			<-start
+			streams, err := l.GetStreamInfos()
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.NotEmpty(t, streams)
+		}()
+		go func() {
+			defer wg.Done()
+			ready.Done()
+			<-start
+			assert.Equal(t, "998877", l.GetRealID())
+		}()
+	}
+
+	ready.Wait()
+	close(start)
+
+	select {
+	case <-initStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 room_init 请求超时")
+	}
+
+	// 网络请求期间不应持有 hostMu 或 realIDMu（使用带超时的阻塞 Lock/Unlock，避免与瞬时 RLock 竞态误报）。
+	lockDone := make(chan struct{})
+	var cachedHostName, cachedRealID string
+	go func() {
+		l.hostMu.Lock()
+		cachedHostName = l.hostName
+		l.hostMu.Unlock()
+		l.realIDMu.Lock()
+		cachedRealID = l.realID
+		l.realIDMu.Unlock()
+		close(lockDone)
+	}()
+	select {
+	case <-lockDone:
+		assert.Empty(t, cachedHostName)
+		assert.Empty(t, cachedRealID)
+	case <-time.After(time.Second):
+		t.Fatal("room_init 网络请求期间不应持有 hostMu 或 realIDMu")
+	}
+
+	release()
+	wg.Wait()
+
+	assert.Equal(t, int32(1), initCalls.Load(), "并发首次解析 realID 应由 singleflight 合并为 1 次请求")
+}
+
+func TestNilReceiverDoesNotPanic(t *testing.T) {
+	var l *Live
+	l.RequestFreshInfo()
+	if _, err := l.GetInfo(); !errors.Is(err, live.ErrRoomUrlIncorrect) {
+		t.Fatalf("nil Live 调用 GetInfo 应返回 ErrRoomUrlIncorrect，实际得到: %v", err)
+	}
+	if _, err := l.GetStreamInfos(); !errors.Is(err, live.ErrRoomUrlIncorrect) {
+		t.Fatalf("nil Live 调用 GetStreamInfos 应返回 ErrRoomUrlIncorrect，实际得到: %v", err)
+	}
+	if got := l.GetRealID(); got != "" {
+		t.Fatalf("nil Live 调用 GetRealID 应返回空串，实际得到: %q", got)
 	}
 }
