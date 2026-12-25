@@ -168,8 +168,11 @@ func parseAntiCode(anticode, streamName string) (string, error) {
 	}
 
 	decoded, err := base64.StdEncoding.DecodeString(q.Get("fm"))
+	if err != nil {
+		return "", fmt.Errorf("虎牙播放参数模板解码失败: %w", err)
+	}
 	fm := string(decoded)
-	if err != nil || q.Get("ctype") == "" || !strings.Contains(fm, "$0") || !strings.Contains(fm, "$1") ||
+	if q.Get("ctype") == "" || !strings.Contains(fm, "$0") || !strings.Contains(fm, "$1") ||
 		!strings.Contains(fm, "$2") || !strings.Contains(fm, "$3") {
 		return "", fmt.Errorf("虎牙播放参数模板无效")
 	}

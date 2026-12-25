@@ -49,7 +49,8 @@ func (l *Live) streamInfos(urls []*url.URL, headers map[string]string) []*live.S
 	}
 
 	// 同名流的各条 CDN 线路共用一次请求。不同流名的候选保留自己的参数。
-	wupHeaders := maps.Clone(headers)
+	wupHeaders := make(map[string]string, len(headers)+1)
+	maps.Copy(wupHeaders, headers)
 	wupHeaders["User-Agent"] = wupUA
 	for _, info := range infos {
 		if path.Base(info.Url.Path) == file {

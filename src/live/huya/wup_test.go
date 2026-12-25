@@ -145,6 +145,23 @@ func TestHuyaWUPStreamInfos(t *testing.T) {
 	}
 }
 
+func TestWUPWithoutDownloaderHeaders(t *testing.T) {
+	room, err := url.Parse("https://www.huya.com/123")
+	require.NoError(t, err)
+	l := &Live{BaseLive: internal.NewBaseLive(room)}
+	l.RequestSession.Transport = huyaTransport(func(r *http.Request) (*http.Response, error) {
+		require.Equal(t, "wup.huya.com", r.URL.Host)
+		body := wupResponse(t, "wsSecret=new&wsTime=abc")
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+	})
+	stream, err := url.Parse("https://tx.example/live/room.flv")
+	require.NoError(t, err)
+	infos := l.streamInfos([]*url.URL{stream}, nil)
+	require.Len(t, infos, 1)
+	require.Equal(t, wupUA, infos[0].HeadersForDownloader["User-Agent"])
+	require.Equal(t, "new", infos[0].Url.Query().Get("wsSecret"))
+}
+
 func requireWUPRequest(t *testing.T, r *http.Request, name string) {
 	t.Helper()
 	data, err := io.ReadAll(r.Body)
@@ -197,11 +214,15 @@ func TestDecodeFlvToken(t *testing.T) {
 
 func TestParseAntiCode(t *testing.T) {
 	for _, invalid := range []string{"", "wsSecret=&wsTime=abc", "wsSecret=key", "wsSecret=key&wsTime=%",
-		"wsTime=abc&wsSecret=old&ctype=huya_pc_exe&fm=YQ==",
-		"wsTime=abc&wsSecret=old&ctype=huya_pc_exe&fm=!!"} {
+		"wsTime=abc&wsSecret=old&ctype=huya_pc_exe&fm=YQ=="} {
 		_, err := parseAntiCode(invalid, "room")
 		require.Error(t, err)
 	}
+	// 解码器可以同时返回部分数据和错误，不能继续解析损坏的模板。
+	_, err := parseAntiCode("wsTime=abc&wsSecret=old&ctype=huya_pc_exe&fm=YWJj!!", "room")
+	var decodeErr base64.CorruptInputError
+	require.ErrorAs(t, err, &decodeErr)
+
 	token := "wsSecret=key&wsTime=abc&codec=265&extra=a%2Bb"
 	query, err := parseAntiCode(token, "room")
 	require.NoError(t, err)
