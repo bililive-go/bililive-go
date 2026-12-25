@@ -110,6 +110,7 @@ func TestProxyTrailingTagSize(t *testing.T) {
 func TestProxyForwardAndSegment(t *testing.T) {
 	header := []byte{0x17, 0, 0, 0, 0, 1, 100}
 	changed := []byte{0x17, 0, 0, 0, 0, 1, 77}
+	hevc := []byte{0x1c, 0, 0, 0, 0, 1, 100}
 	key := []byte{0x17, 1, 0, 0, 0, 1}
 	inter := []byte{0x27, 1, 0, 0, 0, 2}
 	for _, tc := range []struct {
@@ -118,6 +119,7 @@ func TestProxyForwardAndSegment(t *testing.T) {
 	}{
 		{"重复配置继续转发", testFLV(header, key, inter, header, key), testFLV(header, key, inter, header, key)},
 		{"新配置不能混入旧段", testFLV(header, key, inter, changed, key), testFLV(header, key, inter)},
+		{"编码切换即使配置字节相同也要分段", testFLV(header, key, hevc), testFLV(header, key)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := startTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
@@ -129,6 +131,41 @@ func TestProxyForwardAndSegment(t *testing.T) {
 			got, err := io.ReadAll(resp.Body)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestSequenceHeaderIgnoresNonConfig(t *testing.T) {
+	for _, body := range [][]byte{
+		nil,
+		{0x1c, 0, 0, 0, 0},
+		{0x1c, 2, 0, 0, 0, 1},
+		{0x5c, 0, 0, 0, 0, 1},
+		{0x90, 'a', 'v', '0', '1', 1},
+		{0x91, 'h', 'v', 'c', '1', 0, 0, 0, 1},
+		{0x92, 'h', 'v', 'c', '1', 1},
+	} {
+		require.Zero(t, sequenceHeaderCodec(body), "%x", body)
+	}
+}
+
+func TestProxyHEVCConfigChange(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		header, key []byte
+	}{
+		{"传统 HEVC", []byte{0x1c, 0, 0, 0, 0, 1, 2}, []byte{0x1c, 1, 0, 0, 0, 1}},
+		{"增强型 HEVC", []byte{0x90, 'h', 'v', 'c', '1', 1, 2}, []byte{0x93, 'h', 'v', 'c', '1', 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := bytes.Clone(tc.header)
+			changed[len(changed)-1]++
+			// 重连重发相同配置时继续录制，到配置真正改变时才结束。
+			input := testFLV(tc.header, tc.key, tc.header, tc.key, changed, tc.key)
+			dst := httptest.NewRecorder()
+			err := (&FLVProxy{}).parseAndForward(bytes.NewReader(input), dst)
+			require.ErrorIs(t, err, ErrSegmentRequired)
+			require.Equal(t, testFLV(tc.header, tc.key, tc.header, tc.key), dst.Body.Bytes())
 		})
 	}
 }

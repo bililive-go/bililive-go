@@ -31,6 +31,7 @@ const (
 	videoTag        = 9
 	codecAVC        = 7
 	codecHEVC       = 12
+	frameCommand    = 5
 )
 
 // 默认最小分段间隔
@@ -61,7 +62,7 @@ func NewFLVProxy(upstreamURL string, headers map[string]string) (*FLVProxy, erro
 	}
 
 	addr := listener.Addr().(*net.TCPAddr)
-	proxy := &FLVProxy{
+	p := &FLVProxy{
 		listener:           listener,
 		port:               addr.Port,
 		localURL:           fmt.Sprintf("http://127.0.0.1:%d/stream.flv", addr.Port),
@@ -71,9 +72,9 @@ func NewFLVProxy(upstreamURL string, headers map[string]string) (*FLVProxy, erro
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/stream.flv", proxy.handleStream)
-	proxy.server = &http.Server{Handler: mux, ReadTimeout: 30 * time.Second}
-	return proxy, nil
+	mux.HandleFunc("/stream.flv", p.handleStream)
+	p.server = &http.Server{Handler: mux, ReadTimeout: 30 * time.Second}
+	return p, nil
 }
 
 // RequestSegment 请求在下一个关键帧处分段
@@ -151,7 +152,9 @@ func (p *FLVProxy) handleStream(w http.ResponseWriter, r *http.Request) {
 		}).DialContext,
 	}
 	host := req.URL.Hostname()
-	if !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
+	ip := net.ParseIP(host)
+	isLocal := strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback())
+	if !isLocal {
 		proxy.ApplyDownloadProxyToTransport(transport)
 	}
 	client := &http.Client{Transport: transport}
@@ -199,6 +202,7 @@ func (p *FLVProxy) parseAndForward(src io.Reader, dst http.ResponseWriter) error
 		return err
 	}
 	flusher := http.NewResponseController(dst)
+	var configCodec byte
 	var config, tag []byte
 	var header [tagHeaderSize]byte
 	for {
@@ -229,12 +233,13 @@ func (p *FLVProxy) parseAndForward(src io.Reader, dst http.ResponseWriter) error
 		}
 
 		var split bool
-		if header[0]&0x1f == videoTag && len(body) > 5 {
-			// 重连可能重发相同的 AVC 序列头，只有解码配置变化才需要分段。
-			if body[0]&0x80 == 0 && body[0]&0x0f == codecAVC && body[1] == 0 {
+		if header[0]&0x1f == videoTag {
+			// 重连可能重发相同的序列头，只有编码格式或解码配置变化才需要分段。
+			if codec := sequenceHeaderCodec(body); codec != 0 {
 				if config == nil {
+					configCodec = codec
 					config = bytes.Clone(body[5:])
-				} else if !bytes.Equal(config, body[5:]) {
+				} else if codec != configCodec || !bytes.Equal(config, body[5:]) {
 					return ErrSegmentRequired
 				}
 			}
@@ -253,6 +258,25 @@ func (p *FLVProxy) parseAndForward(src io.Reader, dst http.ResponseWriter) error
 			return nil
 		}
 	}
+}
+
+// sequenceHeaderCodec 识别带有解码配置的序列头。两种封装的配置都从第 6 字节开始。
+func sequenceHeaderCodec(body []byte) byte {
+	if len(body) <= 5 || (body[0]>>4)&7 == frameCommand {
+		return 0
+	}
+	if body[0]&0x80 != 0 {
+		// Enhanced FLV 通过 SequenceStart 和 FourCC 标识 HEVC 配置。
+		if body[0]&0x0f == 0 && string(body[1:5]) == "hvc1" {
+			return codecHEVC
+		}
+		return 0
+	}
+	codec := body[0] & 0x0f
+	if (codec == codecAVC || codec == codecHEVC) && body[1] == 0 {
+		return codec
+	}
+	return 0
 }
 
 // isKeyframe 排除标为关键帧的解码配置和序列结束标签。
