@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/pkg/streamprobe"
 )
 
@@ -42,6 +43,35 @@ func TestStreamFormatDetectionPrefersExplicitFormatAndHandlesMixedPaths(t *testi
 	assert.Equal(t, "hls", detectStreamFormat("HLS", plainFlv))
 	assert.Equal(t, "fmp4", detectStreamFormat("fmp4", opaqueURL))
 	assert.Equal(t, "", detectStreamFormat("", opaqueURL))
+}
+
+func TestShouldSegmentFLV(t *testing.T) {
+	feature := configs.Feature{EnableFlvProxySegment: true}
+	for _, tc := range []struct {
+		rawURL, format string
+		want           bool
+	}{
+		{"https://cdn.example.com/live", " FLV ", true},
+		{"http://cdn.example.com/live.FLV?token=123", "", true},
+		{"https://cdn.example.com/live?FORMAT=FLV", "", true},
+		{"https://cdn.example.com/live.flv", "hls", false},
+		{"https://cdn.example.com/live.flv/index.m3u8?format=flv", "", false},
+		{"https://cdn.example.com/live?format=flv", "fmp4", false},
+		{"https://cdn.example.com/live?other_format=flv", "", false},
+		{"https://cdn.example.com/live", "", false},
+		{"rtmp://cdn.example.com/live.flv", "flv", false},
+	} {
+		u, err := url.Parse(tc.rawURL)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, shouldSegmentFLV(feature, tc.format, u), "%s %q", tc.rawURL, tc.format)
+	}
+	u, err := url.Parse("http://cdn.example.com/live.flv")
+	require.NoError(t, err)
+	assert.False(t, shouldSegmentFLV(configs.Feature{}, "flv", u))
+	feature.DownloaderType = configs.DownloaderNative
+	assert.False(t, shouldSegmentFLV(feature, "flv", u))
+	feature.DownloaderType = configs.DownloaderBililiveRecorder
+	assert.False(t, shouldSegmentFLV(feature, "flv", u))
 }
 
 func TestReplaceFileExt(t *testing.T) {

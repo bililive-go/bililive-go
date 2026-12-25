@@ -447,7 +447,7 @@ func IsStreamFLV(u *url.URL) bool {
 
 // LooksLikeFLV 综合所有已知线索判断是否为 FLV 流，比 IsStreamFLV 更宽：
 //   - URL 路径中含 .flv；
-//   - 查询参数含 format=flv（与 FFmpeg parser 的既有规则一致）；
+//   - 查询参数含 format=flv；
 //   - 流信息明确标明格式为 flv。
 //
 // 任何一条成立都不能把重连交给 FFmpeg 自身的 -reconnect（见 ReconnectConfig），
@@ -456,7 +456,24 @@ func LooksLikeFLV(u *url.URL, format string) bool {
 	if strings.EqualFold(strings.TrimSpace(format), "flv") {
 		return true
 	}
-	return IsStreamFLV(u) || strings.Contains(strings.ToLower(u.RawQuery), "format=flv")
+	if u == nil {
+		return false
+	}
+	if IsStreamFLV(u) {
+		return true
+	}
+	// 只认独立的格式参数，避免签名或其他参数中的相似片段误启用分段代理。
+	for key, values := range u.Query() {
+		if !strings.EqualFold(key, "format") {
+			continue
+		}
+		for _, value := range values {
+			if strings.EqualFold(value, "flv") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // IsStreamHLS 判断给定的 URL 是否看起来像 HLS 流

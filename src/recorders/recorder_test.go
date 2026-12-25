@@ -203,6 +203,24 @@ func TestRecorderCloseAndWaitDoesNotWaitForCustomCommandline(t *testing.T) {
 	}
 }
 
+func TestFLVSegmentPreservesPreviousOutputs(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "fixed.flv")
+	require.Equal(t, target, resolveAvailableOutputFileName(target, true))
+	for _, name := range []string{"fixed.flv", "fixed_1.mp4", "fixed_2.mkv", "fixed_3.ass"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("上一段"), 0600))
+	}
+	release := acquireCustomCmdPath(filepath.Join(dir, "fixed_4.flv"))
+	defer release()
+	require.Equal(t, filepath.Join(dir, "fixed_5.flv"), resolveAvailableOutputFileName(target, true))
+	require.Equal(t, target, resolveAvailableOutputFileName(target, false))
+
+	// 纯数字后缀属于文件名，不能拼成 FFmpeg 无法识别的扩展名 .01_1。
+	numbered := filepath.Join(dir, "stream.01")
+	require.NoError(t, os.WriteFile(numbered, []byte("上一段"), 0600))
+	require.Equal(t, filepath.Join(dir, "stream_1.01"), resolveAvailableOutputFileName(numbered, true))
+}
+
 func TestRecorderAsyncCustomCommandlineAllocatesUniqueFileNameForNextRecording(t *testing.T) {
 	previousConfig := configs.GetCurrentConfig()
 	outDir := t.TempDir()
