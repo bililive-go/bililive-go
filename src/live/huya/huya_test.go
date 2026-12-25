@@ -438,6 +438,13 @@ func TestGetStreamInfosForLolHTTP(t *testing.T) {
 		roomURL, err := url.Parse(srv.URL)
 		require.NoError(t, err)
 		l := &Live{BaseLive: internal.NewBaseLive(roomURL)}
+		// 让 WUP 不可用，验证网页流的回退路径，测试期间不访问外网。
+		l.RequestSession.Transport = huyaTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Host == "wup.huya.com" {
+				return nil, fmt.Errorf("WUP 不可用")
+			}
+			return srv.Client().Transport.RoundTrip(req)
+		})
 
 		infos, err := GetStreamInfos_ForLol(l)
 		require.NoError(t, err)

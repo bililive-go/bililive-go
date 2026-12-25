@@ -66,8 +66,7 @@ func GetStreamInfos_ForXingXiu(l *Live) (infos []*live.StreamUrlInfo, err error)
 		return nil, err
 	}
 	l.setPresenterUID(data.Get("data.liveData"), streamInfoList)
-	infos = utils.GenUrlInfos(res, downloaderHeadersForXingXiu)
-	return infos, nil
+	return l.streamInfos(res, downloaderHeadersForXingXiu), nil
 }
 
 // getStreamUrlsFromXingXiuStreamInfoList 遍历星秀接口返回的候选流列表，
