@@ -170,10 +170,10 @@ func extractStreamAttributeCombinations(streams []*live.AvailableStreamInfo) []m
 func getAllLives(writer http.ResponseWriter, r *http.Request) {
 	inst := instance.GetInstance(r.Context())
 	lives := liveSlice(make([]*live.Info, 0, 4))
-	inst.Lives.Range(func(_ types.LiveID, v live.Live) bool {
+	// parseInfo 会获取监听器、录制器锁，必须在释放 LiveMap 锁后调用，避免与初始化交接死锁。
+	for _, v := range inst.Lives.Snapshot() {
 		lives = append(lives, parseInfo(r.Context(), v))
-		return true
-	})
+	}
 	sort.Sort(lives)
 	writeJSON(writer, lives)
 }
