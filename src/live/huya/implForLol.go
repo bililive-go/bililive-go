@@ -154,8 +154,11 @@ func getStreamUrlsFromGameStreamInfoJson(gameStreamInfoJson gjson.Result) (us []
 // 直接取用可能只收到开头几秒缓存。没有模板时保留上游已生成的完整参数。
 func parseAntiCode(anticode, streamName string) (string, error) {
 	q, err := url.ParseQuery(anticode)
-	if err != nil || q.Get("wsTime") == "" {
-		return "", fmt.Errorf("虎牙播放参数无效")
+	if err != nil {
+		return "", fmt.Errorf("解析虎牙播放参数失败: %w", err)
+	}
+	if q.Get("wsTime") == "" {
+		return "", fmt.Errorf("虎牙播放参数缺少 wsTime")
 	}
 	if !q.Has("codec") {
 		q.Set("codec", "264")

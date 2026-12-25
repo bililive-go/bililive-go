@@ -212,8 +212,20 @@ func TestDecodeFlvToken(t *testing.T) {
 	}
 }
 
+func TestParseAntiCodeQueryErrors(t *testing.T) {
+	_, err := parseAntiCode("wsSecret=key&wsTime=%", "room")
+	var escapeErr url.EscapeError
+	require.ErrorAs(t, err, &escapeErr)
+	require.NotContains(t, err.Error(), "wsSecret=key")
+
+	for _, query := range []string{"", "wsSecret=key", "wsSecret=key&wsTime="} {
+		_, err := parseAntiCode(query, "room")
+		require.EqualError(t, err, "虎牙播放参数缺少 wsTime")
+	}
+}
+
 func TestParseAntiCode(t *testing.T) {
-	for _, invalid := range []string{"", "wsSecret=&wsTime=abc", "wsSecret=key", "wsSecret=key&wsTime=%",
+	for _, invalid := range []string{"wsSecret=&wsTime=abc",
 		"wsTime=abc&wsSecret=old&ctype=huya_pc_exe&fm=YQ=="} {
 		_, err := parseAntiCode(invalid, "room")
 		require.Error(t, err)
