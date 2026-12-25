@@ -69,7 +69,8 @@ func (lm *LiveMap) Len() int {
 //
 // 警告：在回调函数执行期间持有读锁。回调中不得调用 Set、Delete、
 // ReplaceKey 等写操作，否则会导致死锁（sync.RWMutex 不可重入）。
-// 如果需要在遍历过程中修改 map，请使用 Snapshot() 获取快照后再操作。
+// 也不得调用会获取监听器、录制器等管理器锁的操作，避免与持有管理器锁后访问 LiveMap 的路径互锁。
+// 如果需要在遍历过程中修改 map 或查询管理器状态，请使用 Snapshot() 获取快照后再操作。
 func (lm *LiveMap) Range(fn func(id types.LiveID, l live.Live) bool) {
 	lm.mu.RLock()
 	defer lm.mu.RUnlock()

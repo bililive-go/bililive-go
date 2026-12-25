@@ -210,11 +210,12 @@ func osrpGetTasks(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	inst := instance.GetInstance(ctx)
 
-	tasks := make([]OSRPTaskInfo, 0, inst.Lives.Len())
-	inst.Lives.Range(func(_ types.LiveID, l live.Live) bool {
+	// 状态转换会查询监听器、录制器，不能在 LiveMap 的读锁内执行。
+	lives := inst.Lives.Snapshot()
+	tasks := make([]OSRPTaskInfo, 0, len(lives))
+	for _, l := range lives {
 		tasks = append(tasks, convertLiveToOSRPTask(ctx, l))
-		return true
-	})
+	}
 
 	osrpWriteSuccess(w, OSRPTaskListResponse{
 		Tasks: tasks,
