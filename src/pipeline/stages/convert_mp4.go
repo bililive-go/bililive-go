@@ -73,7 +73,6 @@ func (s *ConvertMp4Stage) Execute(ctx *pipeline.PipelineContext, input []pipelin
 
 	var output []pipeline.FileInfo
 	var failedErrs []error
-	convertedCount := 0
 
 	// 记录重试输入中已存在有效 MP4 产物的源文件，避免重复转码覆盖，同时透传源文件以便保留 Deletable 清理标记
 	convertedSources := make(map[string]bool)
@@ -260,16 +259,12 @@ func (s *ConvertMp4Stage) Execute(ctx *pipeline.PipelineContext, input []pipelin
 			s.logger.Infof("已标记原始文件待删除: %s", file.Path)
 		}
 		output = append(output, file)
-		convertedCount++
 
 		s.logs += fmt.Sprintf("转换完成: %s -> %s\n", filepath.Base(file.Path), filepath.Base(outputPath))
 		s.logger.Infof("MP4 转换完成: %s", outputPath)
 	}
 
 	if len(failedErrs) > 0 {
-		if convertedCount == 0 {
-			return nil, errors.Join(failedErrs...)
-		}
 		return output, errors.Join(failedErrs...)
 	}
 
