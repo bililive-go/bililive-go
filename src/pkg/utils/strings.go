@@ -2,7 +2,6 @@ package utils
 
 import (
 	"bytes"
-	"fmt"
 	"html"
 	"regexp"
 	"strconv"
@@ -43,14 +42,15 @@ var ParseUnicode = StringFilterFunc(func(str string) string {
 	buf := new(bytes.Buffer)
 	chars := []byte(str)
 	for i := 0; i < len(str); {
-		if chars[i] == 92 && chars[i+1] == 117 {
-			t, _ := strconv.ParseInt(string(chars[i+2:i+6]), 16, 32)
-			fmt.Fprintf(buf, "%c", t)
-			i += 6
-		} else {
-			buf.WriteByte(chars[i])
-			i++
+		if i+6 <= len(chars) && chars[i] == 92 && chars[i+1] == 117 {
+			if t, err := strconv.ParseUint(string(chars[i+2:i+6]), 16, 16); err == nil {
+				buf.WriteRune(rune(t))
+				i += 6
+				continue
+			}
 		}
+		buf.WriteByte(chars[i])
+		i++
 	}
 	return buf.String()
 })
