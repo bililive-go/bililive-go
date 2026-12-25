@@ -108,6 +108,7 @@ func TestHuyaWUPStreamInfos(t *testing.T) {
 				require.Len(t, infos, 3)
 				require.Equal(t, host, infos[0].Url.Host)
 				require.Equal(t, "456", l.GetRoomID())
+				headers := []map[string]string{downloaderHeadersForXingXiu, downloaderHeadersForLol}[i]
 				ua := []string{uaForXingXiu, uaForLol}[i]
 				require.Equal(t, i+1, calls)
 				for _, info := range infos[:2] {
@@ -140,6 +141,14 @@ func TestHuyaWUPStreamInfos(t *testing.T) {
 				}
 				require.Equal(t, "other", infos[2].Url.Query().Get("wsSecret"))
 				require.Equal(t, ua, infos[2].HeadersForDownloader["User-Agent"])
+
+				// 允许下载器单独修改某条线路的请求头，不能影响其他线路或公共默认值。
+				infos[0].HeadersForDownloader["X-Test"] = "first"
+				require.NotContains(t, infos[1].HeadersForDownloader, "X-Test")
+				require.NotContains(t, infos[2].HeadersForDownloader, "X-Test")
+				infos[2].HeadersForDownloader["X-Test"] = "other"
+				require.NotContains(t, headers, "X-Test")
+				require.Equal(t, ua, headers["User-Agent"])
 			}
 		})
 	}

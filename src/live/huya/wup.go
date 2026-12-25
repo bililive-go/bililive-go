@@ -22,7 +22,6 @@ import (
 
 	"github.com/bililive-go/bililive-go/src/live"
 	"github.com/bililive-go/bililive-go/src/pkg/tarsutil"
-	"github.com/bililive-go/bililive-go/src/pkg/utils"
 )
 
 const (
@@ -33,7 +32,13 @@ const (
 // 多个分区的网页流会在约两分钟后被 CDN 关闭，小程序的 TX 流也可能返回 403。
 // 两种取流路径都向虎牙申请当前流的播放参数，失败时保留各自原有的地址和请求头。
 func (l *Live) streamInfos(urls []*url.URL, headers map[string]string) []*live.StreamUrlInfo {
-	infos := utils.GenUrlInfos(urls, headers)
+	// 每条线路独立持有请求头，WUP 失败时也不与其他线路或平台默认值共享。
+	infos := make([]*live.StreamUrlInfo, len(urls))
+	for i, u := range urls {
+		streamHeaders := make(map[string]string, len(headers)+1)
+		maps.Copy(streamHeaders, headers)
+		infos[i] = &live.StreamUrlInfo{Url: u, HeadersForDownloader: streamHeaders}
+	}
 	if len(urls) == 0 {
 		return infos
 	}
@@ -49,13 +54,10 @@ func (l *Live) streamInfos(urls []*url.URL, headers map[string]string) []*live.S
 	}
 
 	// 同名流的各条 CDN 线路共用一次请求。不同流名的候选保留自己的参数。
-	wupHeaders := make(map[string]string, len(headers)+1)
-	maps.Copy(wupHeaders, headers)
-	wupHeaders["User-Agent"] = wupUA
 	for _, info := range infos {
 		if path.Base(info.Url.Path) == file {
 			info.Url.RawQuery = token
-			info.HeadersForDownloader = wupHeaders
+			info.HeadersForDownloader["User-Agent"] = wupUA
 		}
 	}
 	return infos
