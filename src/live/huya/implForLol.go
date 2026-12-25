@@ -1,7 +1,6 @@
 package huya
 
 import (
-	"bytes"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
@@ -11,7 +10,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"text/template"
 	"time"
 
 	"github.com/bililive-go/bililive-go/src/live"
@@ -91,7 +89,7 @@ func GetStreamInfos_ForLol(l *Live) (infos []*live.StreamUrlInfo, err error) {
 	}
 	l.setPresenterUID(streamJson.Get("data.0.gameLiveInfo"), streamInfoJsons)
 	l.LastCdnIndex = nextCdnIndex
-	return utils.GenUrlInfos(urls, downloaderHeadersForLol), nil
+	return l.streamInfos(urls, downloaderHeadersForLol), nil
 }
 
 // selectStreamUrlsFromGameStreamInfoList 从 startIndex 开始轮询全部候选流条目，
@@ -141,10 +139,7 @@ func getStreamUrlsFromGameStreamInfoJson(gameStreamInfoJson gjson.Result) (us []
 		return nil, fmt.Errorf("无效的虎牙流信息: sFlvUrl=%q, sStreamName=%q", sFlvUrl, sStreamName)
 	}
 
-	// get random uid
-	uid := rand.Int63n(99999999999) + 1200000000000
-
-	query, err := parseAntiCode(sFlvAntiCode, uid, cleanStreamName)
+	query, err := parseAntiCode(sFlvAntiCode, cleanStreamName)
 	if err != nil {
 		return nil, err
 	}
@@ -155,67 +150,44 @@ func getStreamUrlsFromGameStreamInfoJson(gameStreamInfoJson gjson.Result) (us []
 	return []*url.URL{u}, nil
 }
 
-type urlQueryParams struct {
-	WsSecret string
-	WsTime   string
-	Seqid    string
-	Ctype    string
-	Ver      string
-	Fs       string
-	U        string
-	T        string
-	Sv       string
-	Sdk_sid  string
-	Codec    string
-}
-
-func parseAntiCode(anticode string, uid int64, streamName string) (string, error) {
-	qr, err := url.ParseQuery(anticode)
-	if err != nil {
-		return "", err
+// 网页和 WUP 都可能返回带 fm 的模板。此时 wsSecret 还不是本次播放的最终参数，
+// 直接取用可能只收到开头几秒缓存。没有模板时保留上游已生成的完整参数。
+func parseAntiCode(anticode, streamName string) (string, error) {
+	q, err := url.ParseQuery(anticode)
+	if err != nil || q.Get("wsTime") == "" {
+		return "", fmt.Errorf("虎牙播放参数无效")
 	}
-	resultTemplate := template.Must(template.New("urlQuery").Parse(
-		"wsSecret={{.WsSecret}}" +
-			"&wsTime={{.WsTime}}" +
-			"&seqid={{.Seqid}}" +
-			"&ctype={{.Ctype}}" +
-			"&ver={{.Ver}}" +
-			"&fs={{.Fs}}" +
-			"&u={{.U}}" +
-			"&t={{.T}}" +
-			"&sv={{.Sv}}" +
-			"&sdk_sid={{.Sdk_sid}}" +
-			"&codec={{.Codec}}",
-	))
-	timeNow := time.Now().Unix() * 1000
-	resultParams := urlQueryParams{
-		WsSecret: "",
-		WsTime:   qr.Get("wsTime"),
-		Seqid:    strconv.FormatInt(timeNow+uid, 10),
-		Ctype:    qr.Get("ctype"),
-		Ver:      "1",
-		Fs:       qr.Get("fs"),
-		U:        strconv.FormatInt(uid, 10),
-		T:        "100",
-		Sv:       "2405220949",
-		Sdk_sid:  strconv.FormatInt(uid, 10),
-		Codec:    "264",
+	if !q.Has("codec") {
+		q.Set("codec", "264")
 	}
-	ss := getMD5Hash(fmt.Sprintf("%s|%s|%s", resultParams.Seqid, resultParams.Ctype, resultParams.T))
-
-	decodeString, _ := base64.StdEncoding.DecodeString(qr.Get("fm"))
-	fm := string(decodeString)
-	fm = strings.ReplaceAll(fm, "$0", resultParams.U)
-	fm = strings.ReplaceAll(fm, "$1", streamName)
-	fm = strings.ReplaceAll(fm, "$2", ss)
-	fm = strings.ReplaceAll(fm, "$3", resultParams.WsTime)
-
-	resultParams.WsSecret = getMD5Hash(fm)
-	var buf bytes.Buffer
-	if err := resultTemplate.Execute(&buf, resultParams); err != nil {
-		return "", err
+	if !q.Has("fm") {
+		if q.Get("wsSecret") == "" {
+			return "", fmt.Errorf("虎牙播放参数缺少 wsSecret")
+		}
+		return q.Encode(), nil
 	}
-	return buf.String(), nil
+
+	decoded, err := base64.StdEncoding.DecodeString(q.Get("fm"))
+	fm := string(decoded)
+	if err != nil || q.Get("ctype") == "" || !strings.Contains(fm, "$0") || !strings.Contains(fm, "$1") ||
+		!strings.Contains(fm, "$2") || !strings.Contains(fm, "$3") {
+		return "", fmt.Errorf("虎牙播放参数模板无效")
+	}
+	uid := rand.Int63n(99999999999) + 1200000000000
+	u := strconv.FormatInt(uid, 10)
+	seqid := strconv.FormatInt(time.Now().UnixMilli()+uid, 10)
+	const platform = "100"
+	ss := getMD5Hash(seqid + "|" + q.Get("ctype") + "|" + platform)
+	plain := strings.NewReplacer("$0", u, "$1", streamName, "$2", ss, "$3", q.Get("wsTime")).Replace(fm)
+	q.Del("fm")
+	q.Set("wsSecret", getMD5Hash(plain))
+	q.Set("seqid", seqid)
+	q.Set("ver", "1")
+	q.Set("u", u)
+	q.Set("t", platform)
+	q.Set("sv", "2405220949")
+	q.Set("sdk_sid", u)
+	return q.Encode(), nil
 }
 
 func getMD5Hash(text string) string {
