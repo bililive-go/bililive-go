@@ -1139,7 +1139,8 @@ func (r *recorder) recordSelectedStream(ctx, postProcessCtx context.Context, cfg
 		"audio_only":    strconv.FormatBool(info.AudioOnly),
 	}
 
-	if segmentFLV {
+	// 纯音频录制不等待视频关键帧，也不因被丢弃的视频轨改变配置而切段。
+	if segmentFLV && !info.AudioOnly {
 		parserCfg["use_flv_proxy"] = "true"
 	}
 

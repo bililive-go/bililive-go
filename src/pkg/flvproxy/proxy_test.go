@@ -145,7 +145,28 @@ func TestSequenceHeaderIgnoresNonConfig(t *testing.T) {
 		{0x91, 'h', 'v', 'c', '1', 0, 0, 0, 1},
 		{0x92, 'h', 'v', 'c', '1', 1},
 	} {
-		require.Zero(t, sequenceHeaderCodec(body), "%x", body)
+		require.Zero(t, sequenceHeaderFormat(body), "%x", body)
+	}
+}
+
+func TestProxyHEVCFormatChange(t *testing.T) {
+	classic := []byte{0x1c, 0, 0, 0, 0, 1, 2}
+	enhanced := []byte{0x90, 'h', 'v', 'c', '1', 1, 2}
+	for _, tc := range []struct {
+		name             string
+		first, key, next []byte
+	}{
+		{"传统切换到增强型", classic, []byte{0x1c, 1, 0, 0, 0, 1}, enhanced},
+		{"增强型切换到传统", enhanced, []byte{0x93, 'h', 'v', 'c', '1', 1}, classic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// 即使两种封装的解码配置完全相同，也不能把新封装写进旧段。
+			input := testFLV(tc.first, tc.key, tc.next)
+			dst := httptest.NewRecorder()
+			err := (&FLVProxy{}).parseAndForward(bytes.NewReader(input), dst)
+			require.ErrorIs(t, err, ErrSegmentRequired)
+			require.Equal(t, testFLV(tc.first, tc.key), dst.Body.Bytes())
+		})
 	}
 }
 

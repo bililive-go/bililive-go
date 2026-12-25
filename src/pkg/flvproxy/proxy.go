@@ -31,6 +31,7 @@ const (
 	videoTag        = 9
 	codecAVC        = 7
 	codecHEVC       = 12
+	enhancedFlag    = 0x80
 	frameCommand    = 5
 )
 
@@ -202,7 +203,7 @@ func (p *FLVProxy) parseAndForward(src io.Reader, dst http.ResponseWriter) error
 		return err
 	}
 	flusher := http.NewResponseController(dst)
-	var configCodec byte
+	var configFormat byte
 	var config, tag []byte
 	var header [tagHeaderSize]byte
 	for {
@@ -234,12 +235,12 @@ func (p *FLVProxy) parseAndForward(src io.Reader, dst http.ResponseWriter) error
 
 		var split bool
 		if header[0]&0x1f == videoTag {
-			// 重连可能重发相同的序列头，只有编码格式或解码配置变化才需要分段。
-			if codec := sequenceHeaderCodec(body); codec != 0 {
+			// 重连重发相同序列头时继续录制，编码、封装或解码配置变化时分段。
+			if format := sequenceHeaderFormat(body); format != 0 {
 				if config == nil {
-					configCodec = codec
+					configFormat = format
 					config = bytes.Clone(body[5:])
-				} else if codec != configCodec || !bytes.Equal(config, body[5:]) {
+				} else if format != configFormat || !bytes.Equal(config, body[5:]) {
 					return ErrSegmentRequired
 				}
 			}
@@ -260,15 +261,16 @@ func (p *FLVProxy) parseAndForward(src io.Reader, dst http.ResponseWriter) error
 	}
 }
 
-// sequenceHeaderCodec 识别带有解码配置的序列头。两种封装的配置都从第 6 字节开始。
-func sequenceHeaderCodec(body []byte) byte {
+// sequenceHeaderFormat 返回编码 ID 和增强型封装标志，用于区分解码配置相同的不同封装。
+// 两种封装的配置都从第 6 字节开始，非序列头或无配置时返回 0。
+func sequenceHeaderFormat(body []byte) byte {
 	if len(body) <= 5 || (body[0]>>4)&7 == frameCommand {
 		return 0
 	}
-	if body[0]&0x80 != 0 {
+	if body[0]&enhancedFlag != 0 {
 		// Enhanced FLV 通过 SequenceStart 和 FourCC 标识 HEVC 配置。
 		if body[0]&0x0f == 0 && string(body[1:5]) == "hvc1" {
-			return codecHEVC
+			return enhancedFlag | codecHEVC
 		}
 		return 0
 	}
@@ -284,7 +286,7 @@ func isKeyframe(body []byte) bool {
 	if len(body) <= 5 || (body[0]>>4)&7 != 1 {
 		return false
 	}
-	if body[0]&0x80 != 0 {
+	if body[0]&enhancedFlag != 0 {
 		// Enhanced FLV 的 CodedFrames 和 CodedFramesX。
 		packet := body[0] & 0x0f
 		return (packet == 1 && len(body) > 8) || packet == 3

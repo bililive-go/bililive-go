@@ -177,15 +177,18 @@ func TestTryRecordNativeHTTPOutput(t *testing.T) {
 func TestTryRecordFFmpegMediaOutput(t *testing.T) {
 	for _, name := range []string{"recording.flv", "recording", "recording.01"} {
 		t.Run(name, func(t *testing.T) {
-			testFFmpegMediaOutput(t, name, false)
+			testFFmpegMediaOutput(t, name, false, false)
 		})
 	}
 	t.Run("探测后在分辨率变化处分段", func(t *testing.T) {
-		testFFmpegMediaOutput(t, "recording.flv", true)
+		testFFmpegMediaOutput(t, "recording.flv", true, false)
+	})
+	t.Run("纯音频录制不等待视频关键帧", func(t *testing.T) {
+		testFFmpegMediaOutput(t, "recording.flv", true, true)
 	})
 }
 
-func testFFmpegMediaOutput(t *testing.T, fileName string, segment bool) {
+func testFFmpegMediaOutput(t *testing.T, fileName string, segment, audioOnly bool) {
 	isolateRecordingTestProxyEnv(t)
 	ffmpegPath, ffprobePath := requireMediaTools(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -200,12 +203,18 @@ func testFFmpegMediaOutput(t *testing.T, fileName string, segment bool) {
 	}
 	sourceDir := t.TempDir()
 	source := filepath.Join(sourceDir, "source.flv")
-	runTool(ffmpegPath, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-		"testsrc2=size=160x120:rate=10", "-t", "2", "-c:v", "libx264",
-		"-pix_fmt", "yuv420p", "-f", "flv", source)
+	if audioOnly {
+		runTool(ffmpegPath, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+			"anullsrc=r=44100:cl=stereo", "-t", "2", "-c:a", "aac", "-f", "flv", source)
+	} else {
+		runTool(ffmpegPath, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+			"testsrc2=size=160x120:rate=10", "-t", "2", "-c:v", "libx264",
+			"-pix_fmt", "yuv420p", "-f", "flv", source)
+	}
 
 	path := "/stream.flv"
-	if segment {
+	wantProxy := segment && !audioOnly
+	if wantProxy {
 		// 无后缀的源仅通过 Format 标明 FLV。把新分辨率的标签接在两秒的原始视频后，
 		// 若只启用探测代理却未启用分段代理，FFmpeg 就会读到第二种编码配置。
 		path = "/live"
@@ -275,7 +284,7 @@ func testFFmpegMediaOutput(t *testing.T, fileName string, segment bool) {
 	inst := &instance.Instance{Cache: simplecache.New[live.Live, *live.Info]()}
 	ctx = context.WithValue(ctx, instance.Key, inst)
 	events.NewDispatcher(ctx)
-	inst.Cache.Set(room, &live.Info{Live: room, RoomName: "本地媒体"})
+	inst.Cache.Set(room, &live.Info{Live: room, RoomName: "本地媒体", AudioOnly: audioOnly})
 	rec, err := NewRecorder(ctx, room)
 	if err != nil {
 		t.Fatal(err)
@@ -307,13 +316,18 @@ func testFFmpegMediaOutput(t *testing.T, fileName string, segment bool) {
 	if requests.Load() == 0 {
 		t.Fatal("真实录制没有请求本地媒体")
 	}
-	if got := strings.Contains(logger.GetLogs(), "FLV 代理已启动"); got != segment {
-		t.Fatalf("FLV 分段代理启动状态应为 %t，实际为 %t: %s", segment, got, logger.GetLogs())
+	if got := strings.Contains(logger.GetLogs(), "FLV 代理已启动"); got != wantProxy {
+		t.Fatalf("FLV 分段代理启动状态应为 %t，实际为 %t: %s", wantProxy, got, logger.GetLogs())
 	}
 	if strings.Contains(logger.GetLogs(), "failed to parse live stream") {
 		t.Fatalf("真实 FFmpeg 录制失败: %s", logger.GetLogs())
 	}
 	output := filepath.Join(cfg.OutPutPath, fileName)
+	track := "0:v:0"
+	if audioOnly {
+		output = strings.TrimSuffix(output, filepath.Ext(output)) + ".aac"
+		track = "0:a:0"
+	}
 	stat, err := os.Stat(output)
 	if err != nil || stat.Size() == 0 {
 		t.Fatalf("未产生非空录制文件: %v", err)
@@ -324,7 +338,7 @@ func testFFmpegMediaOutput(t *testing.T, fileName string, segment bool) {
 	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 1.8 || seconds > 3 {
 		t.Fatalf("录制时长不符合两秒源: %q, %v", probe, err)
 	}
-	if segment {
+	if wantProxy {
 		// 第二段素材的时间戳从零开始，只看时长可能漏掉混入旧段的视频帧。
 		frames := runTool(ffprobePath, "-v", "error", "-select_streams", "v:0", "-count_frames",
 			"-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", output)
@@ -333,7 +347,7 @@ func testFFmpegMediaOutput(t *testing.T, fileName string, segment bool) {
 		}
 	}
 	runTool(ffmpegPath, "-nostdin", "-v", "error", "-xerror", "-i", output,
-		"-map", "0:v:0", "-abort_on", "empty_output", "-f", "null", "-")
+		"-map", track, "-abort_on", "empty_output", "-f", "null", "-")
 }
 
 // requireMediaTools 返回真实媒体测试所需的 ffmpeg / ffprobe 路径。
