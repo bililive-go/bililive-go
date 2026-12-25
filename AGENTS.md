@@ -17,7 +17,8 @@
    - **前后端都改了**：运行 `make build-web dev`
 2. **不要使用** `go build ./...`，必须使用 Make 命令（`make dev` 或 `make build-web dev`）
 3. **提交前检查**：确保 `make format-check`、`make build-web dev`、`make lint`、`make test` 全部通过
-4. **禁止擅自提交**：不要主动执行 `git commit`、`git push` 等 git 操作，除非用户明确要求
+4. **提交前本地子代理 Code Review**：在提交代码或创建 PR 之前，必须先在本地启动独立的子代理对当前改动进行 code review；针对发现的有效问题逐一修复并重新通过检查，再继续本地子代理复审，循环迭代直到子代理找不出需要修复的问题后，方可提交或创建 PR
+5. **禁止擅自提交**：不要主动执行 `git commit`、`git push` 等 git 操作，除非用户明确要求
 
 ## 详细指南（Skills）
 

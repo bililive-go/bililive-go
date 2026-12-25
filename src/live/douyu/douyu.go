@@ -201,16 +201,24 @@ func (l *Live) getEngineWithCryptoJS() (*otto.Otto, error) {
 
 type Live struct {
 	internal.BaseLive
-	roomID string
+	// roomIDMu 保护 roomID 并发读写；roomIDGroup 合并并发首次解析请求且不持锁跨网络 I/O。
+	roomIDMu    sync.RWMutex
+	roomIDGroup singleflight.Group
+	roomID      string
 	// did 在 Live 生命周期内固定，避免每次签名都换新设备号触发风控；
 	// 读取自签名路径、重置自配置热更新，故需加锁。
 	didMu sync.Mutex
 	did   string
 }
 
-// GetRoomID 返回已解析的数字房间号（由 fetchRoomID 解析）。
-// 如果 URL 本身就是数字房间号，也会在 fetchRoomID 中缓存。
+// GetRoomID 返回已解析的数字房间号（由 ensureRoomID 解析）。
+// 如果 URL 本身就是数字房间号，也会在 ensureRoomID 中缓存。
 func (l *Live) GetRoomID() string {
+	if l == nil {
+		return ""
+	}
+	l.roomIDMu.RLock()
+	defer l.roomIDMu.RUnlock()
 	return l.roomID
 }
 
@@ -347,36 +355,35 @@ func (l *Live) requestOpts(opts ...requests.RequestOption) []requests.RequestOpt
 	return opts
 }
 
-func (l *Live) fetchRoomID() error {
-	if l.roomID != "" {
-		return nil
+func (l *Live) fetchRoomIDFromPage() (string, error) {
+	if l == nil || l.Url == nil {
+		return "", live.ErrRoomUrlIncorrect
 	}
 	var body []byte
 	resp, err := l.RequestSession.Get(l.Url.String(), l.requestOpts(live.CommonUserAgent)...)
 	if err != nil {
-		return errors.New("request failed. error: " + err.Error())
+		return "", errors.New("request failed. error: " + err.Error())
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return errors.New("response code is " + strconv.Itoa(resp.StatusCode))
+		return "", errors.New("response code is " + strconv.Itoa(resp.StatusCode))
 	}
 	body, err = resp.Bytes()
 	if err != nil {
-		return errors.New("failed to read response body. error: " + err.Error())
+		return "", errors.New("failed to read response body. error: " + err.Error())
 	}
 	for _, reg := range douyuRoomIDRegs {
 		if str := utils.Match1(reg, string(body)); str != "" {
-			l.roomID = str
-			return nil
+			return str, nil
 		}
 	}
 	if strings.Contains(string(body), "该房间目前没有开放") {
 		errorMessage := "房间未开放"
-		return errors.New(errorMessage)
+		return "", errors.New(errorMessage)
 	}
 	if strings.Contains(string(body), "您观看的房间已被关闭，请选择其他直播进行观看哦！") {
 		errorMessage := "房间被关闭"
-		return errors.New(errorMessage)
+		return "", errors.New(errorMessage)
 	}
 	showedBodyMaxLength := 20
 	bodyLen := len(body)
@@ -387,11 +394,47 @@ func (l *Live) fetchRoomID() error {
 	if bodyLen > showedBodyMaxLength {
 		errorMessage += "... "
 	}
-	return errors.New(errorMessage)
+	return "", errors.New(errorMessage)
+}
+
+func (l *Live) ensureRoomID() (string, error) {
+	if l == nil || l.Url == nil {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	l.roomIDMu.RLock()
+	id := l.roomID
+	l.roomIDMu.RUnlock()
+	if id != "" {
+		return id, nil
+	}
+
+	v, err, _ := l.roomIDGroup.Do("roomID", func() (any, error) {
+		l.roomIDMu.RLock()
+		if l.roomID != "" {
+			cached := l.roomID
+			l.roomIDMu.RUnlock()
+			return cached, nil
+		}
+		l.roomIDMu.RUnlock()
+
+		resolvedID, err := l.fetchRoomIDFromPage()
+		if err != nil {
+			return "", err
+		}
+		l.roomIDMu.Lock()
+		l.roomID = resolvedID
+		l.roomIDMu.Unlock()
+		return resolvedID, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return v.(string), nil
 }
 
 func (l *Live) GetInfo() (info *live.Info, err error) {
-	if err := l.fetchRoomID(); err != nil {
+	roomID, err := l.ensureRoomID()
+	if err != nil {
 		if err.Error() == "房间未开放" {
 			return nil, errors.New("room not exists, fetchRoomID failed")
 		} else if err.Error() == "房间被关闭" {
@@ -406,7 +449,7 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 		}
 
 	}
-	resp, err := l.RequestSession.Get(fmt.Sprintf("%s/%s", liveInfoUrl, l.roomID), l.requestOpts(live.CommonUserAgent)...)
+	resp, err := l.RequestSession.Get(fmt.Sprintf("%s/%s", liveInfoUrl, roomID), l.requestOpts(live.CommonUserAgent)...)
 	if err != nil {
 		return nil, err
 	}
@@ -423,13 +466,13 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 		HostName:     gjson.GetBytes(body, "room.owner_name").String(),
 		RoomName:     gjson.GetBytes(body, "room.room_name").String(),
 		Status:       gjson.GetBytes(body, "room.show_status").Int() == 1 && gjson.GetBytes(body, "room.videoLoop").Int() == 0,
-		CustomLiveId: "douyu/" + l.roomID,
+		CustomLiveId: "douyu/" + roomID,
 	}
 	return info, nil
 }
 
-func (l *Live) getSignParams() (map[string]string, error) {
-	resp, err := l.RequestSession.Get(liveEncUrl, l.requestOpts(live.CommonUserAgent, requests.Query("rids", l.roomID))...)
+func (l *Live) getSignParams(roomID string) (map[string]string, error) {
+	resp, err := l.RequestSession.Get(liveEncUrl, l.requestOpts(live.CommonUserAgent, requests.Query("rids", roomID))...)
 	if err != nil {
 		return nil, err
 	}
@@ -442,7 +485,7 @@ func (l *Live) getSignParams() (map[string]string, error) {
 		return nil, err
 	}
 
-	jsEnc := gjson.GetBytes(body, "data.room"+l.roomID).String()
+	jsEnc := gjson.GetBytes(body, "data.room"+roomID).String()
 
 	workflow := utils.Match1(workflowReg, jsEnc)
 
@@ -488,40 +531,57 @@ func (l *Live) getSignParams() (map[string]string, error) {
 	}
 	did := l.getDID()
 	ts := time.Now()
-	res, err := engine.Call("ub98484234", nil, l.roomID, did, ts.Unix())
+	res, err := engine.Call("ub98484234", nil, roomID, did, ts.Unix())
 	if err != nil {
 		return nil, err
 	}
+	obj := res.Object()
+	if obj == nil {
+		return nil, errors.New("douyu sign result is not an object")
+	}
+	resoult, err := obj.Get(context.Resoult)
+	if err != nil {
+		return nil, err
+	}
+	return parseSignQuery(resoult.String())
+}
+
+func parseSignQuery(raw string) (map[string]string, error) {
 	values := map[string]string{
 		"cdn":  "",
 		"iar":  "0",
 		"ive":  "0",
 		"rate": "0",
 	}
-	resoult, err := res.Object().Get(context.Resoult)
-	if err != nil {
-		return nil, err
-	}
-	for _, entry := range strings.Split(resoult.String(), "&") {
+	parsed := 0
+	for _, entry := range strings.Split(raw, "&") {
 		if entry == "" {
 			continue
 		}
 		strs := strings.SplitN(entry, "=", 2)
+		if len(strs) != 2 || strings.TrimSpace(strs[0]) == "" {
+			return nil, fmt.Errorf("invalid douyu sign result: %q", raw)
+		}
 		values[strs[0]] = strs[1]
+		parsed++
+	}
+	if parsed == 0 {
+		return nil, errors.New("empty douyu sign result")
 	}
 	return values, nil
 }
 
 func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
-	if err := l.fetchRoomID(); err != nil {
+	roomID, err := l.ensureRoomID()
+	if err != nil {
 		return nil, err
 	}
-	params, err := l.getSignParams()
+	params, err := l.getSignParams(roomID)
 	if err != nil {
 		return nil, err
 	}
 	resp, err := l.RequestSession.Post(
-		fmt.Sprintf("%s/%s", liveAPIUrl, l.roomID),
+		fmt.Sprintf("%s/%s", liveAPIUrl, roomID),
 		l.requestOpts(
 			requests.Form(params),
 			requests.Header("origin", "https://www.douyu.com"),

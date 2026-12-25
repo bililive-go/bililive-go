@@ -1213,3 +1213,32 @@ func TestTryAutoLoginRejectsUnverifiedLoginResult(t *testing.T) {
 	assert.Contains(t, err.Error(), "登录态校验未通过")
 	assert.Empty(t, l.runtimeCookie)
 }
+
+func TestNilOptionsAndNilCookiesDoNotPanic(t *testing.T) {
+	previousConfig := configs.GetCurrentConfig()
+	t.Cleanup(func() { configs.SetCurrentConfig(previousConfig) })
+	configs.SetCurrentConfig(configs.NewConfig())
+
+	u, err := url.Parse("https://play.sooplive.com/mbntv")
+	assert.NoError(t, err)
+
+	// 1. Options 为 nil 时，cookie 读取与会话写回均不应 panic。
+	l := &Live{BaseLive: internal.NewBaseLive(u)}
+	assert.Empty(t, l.getPrimaryCookieString())
+	assert.NotNil(t, l.getCookieMap())
+	l.applySessionCookie("SESS=abc; AUTH=1")
+	assert.Equal(t, "SESS=abc; AUTH=1", l.getPrimaryCookieString())
+
+	// 2. Options 非 nil 但 Cookies 为 nil 时，同样不应 panic。
+	l2 := &Live{BaseLive: internal.NewBaseLive(u)}
+	l2.SetOptions(&livepkg.Options{})
+	assert.Empty(t, l2.getPrimaryCookieString())
+	assert.NotNil(t, l2.getCookieMap())
+	l2.applySessionCookie("SESS=xyz")
+	assert.Equal(t, "SESS=xyz", l2.getPrimaryCookieString())
+
+	// 3. Url 为 nil 时，getCookieMap 与 getPrimaryCookieString 同样不应 panic。
+	l3 := &Live{}
+	assert.Empty(t, l3.getPrimaryCookieString())
+	assert.NotNil(t, l3.getCookieMap())
+}

@@ -4,6 +4,8 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -40,7 +42,6 @@ func (b *builder) Build(url *url.URL) (live.Live, error) {
 
 type Live struct {
 	internal.BaseLive
-	roomID string
 }
 
 // 克拉克拉平台直播间连接有两种格式
@@ -52,58 +53,83 @@ type Live struct {
 //
 // 4、https://www.hongdoufm.com/PcLive/index/detail?_specific_parameter=W3-Fy88x1VpVp8SIOS_9_Jwt52fAj7OCm07pIritnjzILTCoJjkQLLp7zsPU60cJtrzVgdwx66LiAu0-7IggJQ%3D%3D
 // 由3的链接302跳转得到 经3的方式解密得到 id=2081356094101258743&sign=b217a4dcfe2d2b188b0f72196e7636de
-func (l *Live) getRoomInfo() ([]byte, error) {
+func (l *Live) parseRoomID() (string, error) {
+	if l == nil || l.Url == nil {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	var roomID string
 	if strings.Contains(l.Url.String(), "?") {
 		//实际直播间地址
-		result, _ := url.ParseQuery(l.Url.RawQuery)
-		if result.Get("_specific_parameter") != "" {
-			urlparam := result.Get("_specific_parameter")
-			unescapestr, _ := url.QueryUnescape(urlparam)
-			decryptresult, err := decrypt(restoreBase64Standard(unescapestr))
+		result, err := url.ParseQuery(l.Url.RawQuery)
+		if err != nil {
+			return "", fmt.Errorf("%w: %v", live.ErrRoomUrlIncorrect, err)
+		}
+		if urlparam := result.Get("_specific_parameter"); urlparam != "" {
+			decryptresult, err := decrypt(restoreBase64Standard(urlparam))
 			if err != nil {
-				return nil, err
+				return "", fmt.Errorf("%w: %v", live.ErrRoomUrlIncorrect, err)
 			}
-			newresult, _ := url.ParseQuery(decryptresult)
-			l.roomID = newresult.Get("id")
+			newresult, err := url.ParseQuery(decryptresult)
+			if err != nil {
+				return "", fmt.Errorf("%w: %v", live.ErrRoomUrlIncorrect, err)
+			}
+			roomID = newresult.Get("id")
 		} else {
-			roomid := result.Get("id")
-			l.roomID = roomid
+			roomID = result.Get("id")
 		}
-	} else {
-		//列表直播间地址
-		paths := strings.Split(l.Url.Path, "/")
-		if len(paths) < 2 {
-			return nil, live.ErrRoomUrlIncorrect
+		if strings.TrimSpace(roomID) == "" {
+			return "", live.ErrRoomUrlIncorrect
 		}
-		urlparam := paths[2]
-		//直接对roomid进行aes解密，解密成功则得到roomid，失败表示无需解密
-		result, err := decrypt(restoreBase64Standard(urlparam))
-		if err == nil {
-			//需要截取 2081356094101258743?sign=64840db0d2bfc7f8d23c224a898cefa4
-			l.roomID = strings.Split(result, "?")[0]
-		} else {
-			l.roomID = urlparam
-		}
+		return roomID, nil
 	}
 
-	resp, err := l.RequestSession.Get(roomInitUrl + l.roomID)
+	//列表直播间地址
+	paths := strings.Split(l.Url.Path, "/")
+	if len(paths) < 3 || strings.TrimSpace(paths[1]) == "" || strings.TrimSpace(paths[2]) == "" {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	urlparam := paths[2]
+	//直接对roomid进行aes解密，解密成功则得到roomid，失败表示无需解密
+	result, err := decrypt(restoreBase64Standard(urlparam))
+	if err == nil {
+		//需要截取 2081356094101258743?sign=64840db0d2bfc7f8d23c224a898cefa4
+		roomID = strings.Split(result, "?")[0]
+	} else {
+		roomID = urlparam
+	}
+	if strings.TrimSpace(roomID) == "" {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	return roomID, nil
+}
+
+func (l *Live) getRoomInfo() ([]byte, string, error) {
+	roomID, err := l.parseRoomID()
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+
+	resp, err := l.RequestSession.Get(roomInitUrl + roomID)
+	if err != nil {
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, live.ErrRoomNotExist
+		return nil, "", live.ErrRoomNotExist
 	}
 	body, err := resp.Bytes()
 	if err != nil || gjson.GetBytes(body, "h.code").Int() != 200 {
-		return nil, live.ErrRoomNotExist
+		return nil, "", live.ErrRoomNotExist
 	}
-	return body, nil
+	return body, roomID, nil
 }
 
 func (l *Live) GetInfo() (info *live.Info, err error) {
-	body, err := l.getRoomInfo()
+	body, roomID, err := l.getRoomInfo()
 	if err != nil {
+		if errors.Is(err, live.ErrRoomUrlIncorrect) {
+			return nil, live.ErrRoomUrlIncorrect
+		}
 		return nil, live.ErrRoomNotExist
 	}
 	info = &live.Info{
@@ -111,14 +137,17 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 		HostName:     gjson.GetBytes(body, "b.userInfo.nickname").String(),
 		RoomName:     gjson.GetBytes(body, "b.title").String(),
 		Status:       gjson.GetBytes(body, "b.status").Int() == 4,
-		CustomLiveId: "hongdoufm/" + l.roomID,
+		CustomLiveId: "hongdoufm/" + roomID,
 	}
 	return info, nil
 }
 
 func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
-	body, err := l.getRoomInfo()
+	body, _, err := l.getRoomInfo()
 	if err != nil {
+		if errors.Is(err, live.ErrRoomUrlIncorrect) {
+			return nil, live.ErrRoomUrlIncorrect
+		}
 		return nil, live.ErrRoomNotExist
 	}
 	return utils.GenUrls(gjson.GetBytes(body, "b.flvPlayUrl").String())
@@ -142,10 +171,17 @@ func decrypt(ciphertext string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if len(decodedCiphertext) == 0 || len(decodedCiphertext)%aes.BlockSize != 0 {
+		return "", errors.New("invalid ciphertext block length")
+	}
 	decryptedData := make([]byte, len(decodedCiphertext))
 	mode := cipher.NewCBCDecrypter(block, []byte(iv))
 	mode.CryptBlocks(decryptedData, decodedCiphertext)
-	return string(pkcs7Unpadding(decryptedData)), nil
+	unpadded, err := pkcs7Unpadding(decryptedData)
+	if err != nil {
+		return "", err
+	}
+	return string(unpadded), nil
 }
 
 func restoreBase64Standard(encryptstr string) string {
@@ -155,8 +191,19 @@ func restoreBase64Standard(encryptstr string) string {
 }
 
 // 对使用PKCS7填充方式的数据进行去填充
-func pkcs7Unpadding(data []byte) []byte {
+func pkcs7Unpadding(data []byte) ([]byte, error) {
 	length := len(data)
+	if length == 0 || length%aes.BlockSize != 0 {
+		return nil, errors.New("invalid padded data length")
+	}
 	unpadding := int(data[length-1])
-	return data[:(length - unpadding)]
+	if unpadding == 0 || unpadding > aes.BlockSize || unpadding > length {
+		return nil, errors.New("invalid pkcs7 padding")
+	}
+	for i := length - unpadding; i < length; i++ {
+		if int(data[i]) != unpadding {
+			return nil, errors.New("invalid pkcs7 padding bytes")
+		}
+	}
+	return data[:(length - unpadding)], nil
 }

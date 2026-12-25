@@ -12,6 +12,7 @@ import (
 
 	"github.com/hr3lxphr6j/requests"
 	"github.com/tidwall/gjson"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/bililive-go/bililive-go/src/configs"
 	"github.com/bililive-go/bililive-go/src/live"
@@ -56,7 +57,10 @@ func (b *builder) Build(url *url.URL) (live.Live, error) {
 
 type Live struct {
 	internal.BaseLive
-	realID string
+	// realIDMu 保护 realID 读写，realIDGroup 合并并发首次解析请求且不持锁跨网络 I/O。
+	realIDMu    sync.RWMutex
+	realIDGroup singleflight.Group
+	realID      string
 
 	// hostMu 保护下面的主播名缓存字段。
 	hostMu sync.Mutex
@@ -76,7 +80,7 @@ type Live struct {
 // cookieKVs 把配置中当前直播间域名下的 Cookie 转成键值对，供 requests 使用。
 func (l *Live) cookieKVs(options *live.Options) map[string]string {
 	cookieKVs := make(map[string]string)
-	if options == nil || options.Cookies == nil {
+	if l == nil || l.Url == nil || options == nil || options.Cookies == nil {
 		return cookieKVs
 	}
 	for _, item := range options.Cookies.Cookies(l.Url) {
@@ -85,41 +89,84 @@ func (l *Live) cookieKVs(options *live.Options) map[string]string {
 	return cookieKVs
 }
 
-func (l *Live) parseRealId(options *live.Options) error {
+func (l *Live) fetchRealID(options *live.Options) (string, error) {
+	if l == nil || l.Url == nil {
+		return "", live.ErrRoomUrlIncorrect
+	}
 	paths := strings.Split(l.Url.Path, "/")
-	if len(paths) < 2 {
-		return live.ErrRoomUrlIncorrect
+	if len(paths) < 2 || strings.TrimSpace(paths[1]) == "" {
+		return "", live.ErrRoomUrlIncorrect
 	}
 	resp, err := l.RequestSession.Get(roomInitUrl, biliWebUserAgent, requests.Query("id", paths[1]), requests.Cookies(l.cookieKVs(options)))
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		// 412 等非 200 响应通常是风控拦截，如实报告状态码，避免误报为「房间不存在」。
-		return fmt.Errorf("response code %d from room init api", resp.StatusCode)
+		return "", fmt.Errorf("response code %d from room init api", resp.StatusCode)
 	}
 	body, err := resp.Bytes()
 	if err != nil || gjson.GetBytes(body, "code").Int() != 0 {
-		return live.ErrRoomNotExist
+		return "", live.ErrRoomNotExist
 	}
-	l.realID = gjson.GetBytes(body, "data.room_id").String()
-	return nil
+	resolvedID := strings.TrimSpace(gjson.GetBytes(body, "data.room_id").String())
+	if resolvedID == "" {
+		return "", live.ErrRoomNotExist
+	}
+	return resolvedID, nil
+}
+
+func (l *Live) ensureRealID(options *live.Options) (string, error) {
+	if l == nil || l.Url == nil {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	l.realIDMu.RLock()
+	id := l.realID
+	l.realIDMu.RUnlock()
+	if id != "" {
+		return id, nil
+	}
+
+	v, err, _ := l.realIDGroup.Do("realID", func() (any, error) {
+		l.realIDMu.RLock()
+		if l.realID != "" {
+			cached := l.realID
+			l.realIDMu.RUnlock()
+			return cached, nil
+		}
+		l.realIDMu.RUnlock()
+
+		resolvedID, err := l.fetchRealID(options)
+		if err != nil {
+			return "", err
+		}
+		l.realIDMu.Lock()
+		l.realID = resolvedID
+		l.realIDMu.Unlock()
+		return resolvedID, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return v.(string), nil
 }
 
 func (l *Live) GetInfo() (info *live.Info, err error) {
+	if l == nil {
+		return nil, live.ErrRoomUrlIncorrect
+	}
 	options := l.GetOptions()
 	// Parse the short id from URL to full id
-	if l.realID == "" {
-		if err := l.parseRealId(options); err != nil {
-			return nil, err
-		}
+	realID, err := l.ensureRealID(options)
+	if err != nil {
+		return nil, err
 	}
 	cookieKVs := l.cookieKVs(options)
 	resp, err := l.RequestSession.Get(
 		roomApiUrl,
 		biliWebUserAgent,
-		requests.Query("room_id", l.realID),
+		requests.Query("room_id", realID),
 		requests.Query("from", "room"),
 		requests.Cookies(cookieKVs),
 	)
@@ -149,10 +196,10 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 		Live:      l,
 		RoomName:  gjson.GetBytes(body, "data.title").String(),
 		Status:    liveStatus.Int() == 1,
-		AudioOnly: options.AudioOnly,
+		AudioOnly: options != nil && options.AudioOnly,
 	}
 
-	hostName, err := l.resolveHostName(cookieKVs, info.Status)
+	hostName, err := l.resolveHostName(realID, cookieKVs, info.Status)
 	if err != nil {
 		return nil, err
 	}
@@ -163,6 +210,9 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 // RequestFreshInfo 让下一次 GetInfo 重新请求主播信息接口，供用户手动强制刷新使用；
 // 请求失败时仍沿用缓存的主播名。
 func (l *Live) RequestFreshInfo() {
+	if l == nil {
+		return
+	}
 	l.hostMu.Lock()
 	l.forceHostNameRefresh = true
 	l.hostMu.Unlock()
@@ -175,7 +225,7 @@ func (l *Live) RequestFreshInfo() {
 //   - 已有主播名但刷新失败（如偶发 412）时，沿用旧主播名，不丢弃本次的开播状态；
 //   - 从未拿到主播名时仍返回错误：录制文件名模板依赖主播名，宁可这次不更新状态，
 //     也不能用空主播名生成录制路径。
-func (l *Live) resolveHostName(cookieKVs map[string]string, living bool) (string, error) {
+func (l *Live) resolveHostName(realID string, cookieKVs map[string]string, living bool) (string, error) {
 	now := time.Now()
 
 	l.hostMu.Lock()
@@ -195,7 +245,7 @@ func (l *Live) resolveHostName(cookieKVs map[string]string, living bool) (string
 		return cached, nil
 	}
 
-	hostName, err := l.fetchHostName(cookieKVs)
+	hostName, err := l.fetchHostName(realID, cookieKVs)
 	if err != nil {
 		if cached == "" {
 			return "", err
@@ -211,11 +261,11 @@ func (l *Live) resolveHostName(cookieKVs map[string]string, living bool) (string
 }
 
 // fetchHostName 请求主播信息接口获取主播名。
-func (l *Live) fetchHostName(cookieKVs map[string]string) (string, error) {
+func (l *Live) fetchHostName(realID string, cookieKVs map[string]string) (string, error) {
 	resp, err := l.RequestSession.Get(
 		userApiUrl,
 		biliWebUserAgent,
-		requests.Query("roomid", l.realID),
+		requests.Query("roomid", realID),
 		requests.Cookies(cookieKVs),
 	)
 	if err != nil {
@@ -242,11 +292,13 @@ func (l *Live) fetchHostName(cookieKVs map[string]string) (string, error) {
 }
 
 func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
+	if l == nil {
+		return nil, live.ErrRoomUrlIncorrect
+	}
 	options := l.GetOptions()
-	if l.realID == "" {
-		if err := l.parseRealId(options); err != nil {
-			return nil, err
-		}
+	realID, err := l.ensureRealID(options)
+	if err != nil {
+		return nil, err
 	}
 	cookieKVs := l.cookieKVs(options)
 
@@ -264,11 +316,11 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 		}
 	}
 	apiUrl := liveApiUrlv2
-	query := fmt.Sprintf("?room_id=%s&protocol=0,1&format=0,1,2&codec=0,1&qn=%d&platform=web&ptype=8&dolby=5&panorama=1", l.realID, qn)
+	query := fmt.Sprintf("?room_id=%s&protocol=0,1&format=0,1,2&codec=0,1&qn=%d&platform=web&ptype=8&dolby=5&panorama=1", realID, qn)
 	agent := biliWebUserAgent
 
 	// for audio only use android api
-	if options.AudioOnly {
+	if options != nil && options.AudioOnly {
 		params := map[string]string{
 			"appkey":      "iVGUTjsxvpLeuDCf",
 			"build":       "6310200",
@@ -280,7 +332,7 @@ func (l *Live) GetStreamInfos() (infos []*live.StreamUrlInfo, err error) {
 			"only_audio":  "1",
 			"platform":    "android",
 			"protocol":    "0,1",
-			"room_id":     l.realID,
+			"room_id":     realID,
 			"qn":          strconv.Itoa(options.Quality),
 		}
 		values := url.Values{}
@@ -450,7 +502,7 @@ func (l *Live) parseStreamInfos(body []byte, options *live.Options) (infos []*li
 		if logger := l.GetLogger(); logger != nil {
 			logger.Warn("主解析逻辑未获取到任何流，使用 fallback 逻辑")
 		}
-		if options.Quality == 0 && gjson.GetBytes(body, "data.playurl_info.playurl.stream.1.format.1.codec.#").Int() > 1 {
+		if (options == nil || options.Quality == 0) && gjson.GetBytes(body, "data.playurl_info.playurl.stream.1.format.1.codec.#").Int() > 1 {
 			if logger := l.GetLogger(); logger != nil {
 				logger.Debug("fallback: 尝试 HEVC M3U8 流")
 			}
@@ -550,16 +602,20 @@ func (l *Live) GetPlatformCNName() string {
 
 // GetRealID returns the resolved real room ID, resolving short IDs if necessary.
 func (l *Live) GetRealID() string {
-	if l.realID == "" {
-		l.parseRealId(l.GetOptions())
+	if l == nil {
+		return ""
 	}
-	return l.realID
+	realID, err := l.ensureRealID(l.GetOptions())
+	if err != nil {
+		return ""
+	}
+	return realID
 }
 
 func (l *Live) getHeadersForDownloader(options *live.Options) map[string]string {
 	agent := biliWebAgent
 	referer := l.GetRawUrl()
-	if options.AudioOnly {
+	if options != nil && options.AudioOnly {
 		agent = biliAppAgent
 		referer = ""
 	}

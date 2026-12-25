@@ -35,12 +35,22 @@ type Live struct {
 	internal.BaseLive
 }
 
-func (l *Live) GetInfo() (info *live.Info, err error) {
-	paths := strings.Split(l.Url.Path, "/")
-	if len(paths) < 2 {
-		return nil, live.ErrRoomUrlIncorrect
+func (l *Live) parseAnchorID() (string, error) {
+	if l == nil || l.Url == nil {
+		return "", live.ErrRoomUrlIncorrect
 	}
-	anchorID := paths[1]
+	paths := strings.Split(l.Url.Path, "/")
+	if len(paths) < 2 || strings.TrimSpace(paths[1]) == "" {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	return paths[1], nil
+}
+
+func (l *Live) GetInfo() (info *live.Info, err error) {
+	anchorID, err := l.parseAnchorID()
+	if err != nil {
+		return nil, err
+	}
 	resp, err := l.RequestSession.Get(mobileUrl, live.CommonUserAgent, requests.Query("anchorid", anchorID))
 	if err != nil {
 		return nil, err
@@ -69,6 +79,9 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 }
 
 func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
+	if _, err := l.parseAnchorID(); err != nil {
+		return nil, err
+	}
 	resp, err := l.RequestSession.Get(l.Url.String(), live.CommonUserAgent)
 	if err != nil {
 		return nil, err

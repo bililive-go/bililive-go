@@ -39,15 +39,31 @@ type Live struct {
 	internal.BaseLive
 }
 
+func (l *Live) parseRoomID() (string, error) {
+	if l == nil || l.Url == nil {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	trimmed := strings.TrimRight(l.Url.Path, "/")
+	pathParts := strings.Split(trimmed, "/")
+	roomID := strings.TrimSpace(pathParts[len(pathParts)-1])
+	if roomID == "" {
+		return "", live.ErrRoomUrlIncorrect
+	}
+	return roomID, nil
+}
+
 func (l *Live) GetInfo() (info *live.Info, err error) {
-	cookies := l.GetOptions().Cookies.Cookies(l.Url)
-	cookieKVs := make(map[string]string)
-	for _, item := range cookies {
-		cookieKVs[item.Name] = item.Value
+	roomId, err := l.parseRoomID()
+	if err != nil {
+		return nil, err
 	}
 
-	pathParts := strings.Split(l.Url.Path, "/")
-	roomId := pathParts[len(pathParts)-1]
+	cookieKVs := make(map[string]string)
+	if opts := l.GetOptions(); opts != nil && opts.Cookies != nil {
+		for _, item := range opts.Cookies.Cookies(l.Url) {
+			cookieKVs[item.Name] = item.Value
+		}
+	}
 
 	headers := map[string]any{
 		"User-Agent":      userAgent,
@@ -107,10 +123,10 @@ func (l *Live) GetInfo() (info *live.Info, err error) {
 }
 
 func (l *Live) GetStreamUrls() (us []*url.URL, err error) {
-	roomUrl := l.Url.String()
-	urlParts := strings.Split(roomUrl, "?")
-	pathParts := strings.Split(urlParts[0], "/")
-	roomId := pathParts[len(pathParts)-1]
+	roomId, err := l.parseRoomID()
+	if err != nil {
+		return nil, err
+	}
 
 	// 不用appuid也能播
 	//appUIDRegex := regexp.MustCompile(`appuid=(.*?)&`)

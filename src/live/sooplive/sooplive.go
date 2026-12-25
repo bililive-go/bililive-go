@@ -154,7 +154,7 @@ func (l *Live) GetInfo() (*live.Info, error) {
 		HostName:  meta.HostName,
 		RoomName:  meta.RoomName,
 		Status:    false,
-		AudioOnly: options.AudioOnly,
+		AudioOnly: options != nil && options.AudioOnly,
 	}
 
 	// 页面明确离线（nBroadNo=null 或 /null）或既没有页面 broadNo 也没有路径 broadNo 时，
@@ -818,22 +818,36 @@ var soopVisitorCookieJar visitorCookieStore
 // 1. 本次运行中通过登录接口注入的 Cookie；
 // 2. 历史配置文件里持久化的 Cookie。
 // 3. 本次运行中从平台响应里收到的访客标识（_au），仅在用户没有显式给出同名 cookie 时补上。
+func (l *Live) getOptionsCookies() []*http.Cookie {
+	if l == nil || l.Url == nil {
+		return nil
+	}
+	options := l.GetOptions()
+	if options == nil || options.Cookies == nil {
+		return nil
+	}
+	return options.Cookies.Cookies(l.Url)
+}
+
 func (l *Live) getCookieMap() map[string]string {
 	runtimeCookie, ignoreStoredCookie := l.getRuntimeState()
 	if ignoreStoredCookie && strings.TrimSpace(runtimeCookie) == "" {
 		return map[string]string{}
 	}
 
-	options := l.GetOptions()
-	cookies := options.Cookies.Cookies(l.Url)
+	cookies := l.getOptionsCookies()
 	cookieMap := make(map[string]string, len(cookies))
 	for _, item := range cookies {
 		cookieMap[item.Name] = item.Value
 	}
 
+	host := ""
+	if l.Url != nil {
+		host = l.Url.Host
+	}
 	if cfg := configs.GetCurrentConfig(); cfg != nil && cfg.Cookies != nil {
 		for _, rawCookie := range []string{
-			cfg.Cookies[l.Url.Host],
+			cfg.Cookies[host],
 			cfg.Cookies[domainPlaySoop],
 		} {
 			if rawCookie == "" {
@@ -850,9 +864,11 @@ func (l *Live) getCookieMap() map[string]string {
 		}
 	}
 	// 访客标识优先级最低：用户或登录流程给出的同名 cookie 永远赢过进程内缓存。
-	for name, value := range soopVisitorCookieJar.get(l.Url.Host) {
-		if existing, exists := cookieMap[name]; !exists || existing == "" {
-			cookieMap[name] = value
+	if host != "" {
+		for name, value := range soopVisitorCookieJar.get(host) {
+			if existing, exists := cookieMap[name]; !exists || existing == "" {
+				cookieMap[name] = value
+			}
 		}
 	}
 	return cookieMap
@@ -987,6 +1003,9 @@ func (l *Live) applySessionCookie(cookie string) {
 	l.clearReuseCache()
 
 	options := l.GetOptions()
+	if options == nil || options.Cookies == nil {
+		return
+	}
 	for _, targetURL := range []*url.URL{playSoopURL, l.Url} {
 		if targetURL == nil {
 			continue
@@ -1003,7 +1022,10 @@ func (l *Live) adoptPersistedCookie() bool {
 	if cfg == nil || cfg.Cookies == nil {
 		return false
 	}
-	candidate := strings.TrimSpace(cfg.Cookies[l.Url.Host])
+	var candidate string
+	if l.Url != nil {
+		candidate = strings.TrimSpace(cfg.Cookies[l.Url.Host])
+	}
 	if candidate == "" {
 		candidate = strings.TrimSpace(cfg.Cookies[domainPlaySoop])
 	}
@@ -1045,17 +1067,18 @@ func (l *Live) getPrimaryCookieString() string {
 	}
 
 	cfg := configs.GetCurrentConfig()
-	options := l.GetOptions()
 	if cfg == nil || cfg.Cookies == nil {
-		return buildCookieStringFromCookies(options.Cookies.Cookies(l.Url))
+		return buildCookieStringFromCookies(l.getOptionsCookies())
 	}
-	if cookie := strings.TrimSpace(cfg.Cookies[l.Url.Host]); cookie != "" {
-		return cookie
+	if l.Url != nil {
+		if cookie := strings.TrimSpace(cfg.Cookies[l.Url.Host]); cookie != "" {
+			return cookie
+		}
 	}
 	if cookie := strings.TrimSpace(cfg.Cookies[domainPlaySoop]); cookie != "" {
 		return cookie
 	}
-	return buildCookieStringFromCookies(options.Cookies.Cookies(l.Url))
+	return buildCookieStringFromCookies(l.getOptionsCookies())
 }
 
 func (l *Live) getRuntimeState() (string, bool) {

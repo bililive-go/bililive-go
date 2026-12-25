@@ -1,9 +1,9 @@
 package acfun
 
 import (
-	"container/heap"
 	"encoding/json"
 	"net/url"
+	"sort"
 
 	"github.com/bililive-go/bililive-go/src/pkg/utils"
 )
@@ -25,18 +25,6 @@ func (r representations) Swap(i, j int) {
 	r[i], r[j] = r[j], r[i]
 }
 
-func (r *representations) Push(x any) {
-	*r = append(*r, x.(representation))
-}
-
-func (r *representations) Pop() any {
-	old := *r
-	n := len(old)
-	item := old[n-1]
-	*r = old[0 : n-1]
-	return item
-}
-
 func (r representations) GenUrls() ([]*url.URL, error) {
 	urls := make([]string, r.Len())
 	for idx, item := range r {
@@ -50,6 +38,6 @@ func newRepresentationsFromJSON(s string) (representations, error) {
 	if err := json.Unmarshal([]byte(s), &rs); err != nil {
 		return nil, err
 	}
-	heap.Fix(&rs, rs.Len()-1)
+	sort.Stable(rs)
 	return rs, nil
 }

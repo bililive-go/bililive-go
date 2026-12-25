@@ -215,6 +215,9 @@ type Option func(*Options)
 
 func WithKVStringCookies(u *url.URL, cookies string) Option {
 	return func(opts *Options) {
+		if opts == nil || opts.Cookies == nil || u == nil {
+			return
+		}
 		cookiesList := make([]*http.Cookie, 0)
 		for _, pairStr := range strings.Split(cookies, ";") {
 			pairs := strings.SplitN(pairStr, "=", 2)
