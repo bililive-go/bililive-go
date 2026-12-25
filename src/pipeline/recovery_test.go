@@ -199,3 +199,93 @@ func TestRecoverSavedRepairBeforeSourceCleanup(t *testing.T) {
 		require.FileExists(t, part.Path)
 	}
 }
+
+func TestResumeLegacyUploadCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                  string
+		parallel, disabled, immediate, missingCommand, remove bool
+	}{
+		{name: "串行", remove: true},
+		{name: "并行", parallel: true, remove: true},
+		{name: "禁用子阶段", parallel: true, disabled: true},
+		{name: "先上传再处理", immediate: true},
+		{name: "只有其他存储的上传记录", parallel: true, missingCommand: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := NewSQLiteStore(filepath.Join(dir, "任务.db"))
+			require.NoError(t, err)
+			m := NewManager(t.Context(), store, nil, nil)
+			defer m.Close(t.Context())
+			video := createTempFile(t, dir, "录制 to 1.mp4")
+			cover := createTempFile(t, dir, "封面.jpg")
+			files := []FileInfo{NewVideoFileInfo(video), NewCoverFileInfo(cover, video)}
+			for i := range files {
+				files[i].Metadata = map[string]any{"uploaded": true}
+			}
+			upload := StageConfig{Name: StageNameCloudUpload, Enabled: EnabledPtr(!tc.disabled), Options: map[string]any{
+				OptionStorage: "存储", OptionFileTypes: []string{"video"}, OptionDeleteAfter: true,
+			}}
+			if tc.immediate {
+				upload.Options[OptionUploadTiming] = "immediate"
+			}
+			if tc.parallel {
+				upload = StageConfig{Parallel: []StageConfig{upload, {Name: StageNameCloudUpload, Options: map[string]any{OptionStorage: "备份"}}}}
+			}
+			cfg := &PipelineConfig{Stages: []StageConfig{{Name: "跳过", Enabled: EnabledPtr(false)}, upload, {Name: "finish"}}}
+			task := NewPipelineTask(RecordInfo{}, cfg, files)
+			task.MarkStarted()
+			task.CurrentStage = 1
+			cmds := []string{"upload " + video + " to 备份//录制.mp4", "upload " + cover + " to 备份//封面.jpg"}
+			if !tc.missingCommand {
+				cmds = append(cmds, "upload "+video+" to 存储//录制.mp4")
+			}
+			task.AddStageResult(StageResult{StageName: upload.Name, Status: StageStatusCompleted, OutputFiles: files, Commands: cmds})
+			require.NoError(t, store.CreateTask(t.Context(), task))
+			require.NoError(t, store.ResetRunningTasks(t.Context()))
+			task, err = store.GetTask(t.Context(), task.ID)
+			require.NoError(t, err)
+			m.RegisterStage("finish", func(StageConfig) (Stage, error) {
+				return &mockStage{name: "finish", executeFn: func(_ *PipelineContext, files []FileInfo) ([]FileInfo, error) { return files, nil }}, nil
+			})
+			m.executeTask(t.Context(), task)
+			require.Equal(t, PipelineStatusCompleted, task.Status)
+			require.Equal(t, true, task.LastStageFiles[0].Metadata["uploaded"])
+			require.FileExists(t, cover)
+			if tc.remove {
+				require.NoFileExists(t, video)
+			} else {
+				require.FileExists(t, video)
+			}
+		})
+	}
+}
+
+func TestRetryMissingUploadedFileRequiresCleanup(t *testing.T) {
+	store := NewMemoryStore()
+	m := NewManager(t.Context(), store, nil, nil)
+	defer m.Close(t.Context())
+	missing := NewVideoFileInfo(filepath.Join(t.TempDir(), "已上传.mp4"))
+	missing.Metadata = map[string]any{"uploaded": true}
+	files := []FileInfo{missing, NewVideoFileInfo(createTempFile(t, t.TempDir(), "另一个.mp4"))}
+	task := NewPipelineTask(RecordInfo{}, &PipelineConfig{Stages: []StageConfig{{Name: StageNameCloudUpload}, {Name: StageNameCustomCmd}}}, files)
+	task.AddStageResult(StageResult{StageName: StageNameCloudUpload, Status: StageStatusCompleted, OutputFiles: files})
+	task.MarkFailed(os.ErrInvalid)
+	require.NoError(t, store.CreateTask(t.Context(), task))
+	require.ErrorContains(t, m.RetryTaskFromStage(task.ID, StageNameCustomCmd), "input file not found")
+}
+
+func TestResumeAfterCleanupKeepsCopy(t *testing.T) {
+	// 重试会先过滤已被清理的原片。剩下的同名副本不是该阶段新产生的替换文件。
+	src := NewVideoFileInfo(filepath.Join(t.TempDir(), "原片.mp4"))
+	src.Metadata = map[string]any{"uploaded": true, MetadataDeleteAfterUpload: true}
+	other := NewVideoFileInfo(createTempFile(t, t.TempDir(), "原片.mp4"))
+	other.SourcePath = src.Path
+	task := PipelineTask{
+		PipelineConfig: &PipelineConfig{Stages: []StageConfig{{Name: "copy"}, {Name: "finish"}}},
+		StageResults:   []StageResult{{StageName: "copy", Status: StageStatusCompleted, OutputFiles: []FileInfo{src, other}}},
+	}
+	files := task.resumeFiles([]FileInfo{other}, 1)
+	require.False(t, files[0].shouldDelete())
+	require.Nil(t, files[0].Metadata["uploaded"])
+}

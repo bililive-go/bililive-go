@@ -1,6 +1,9 @@
 package pipeline
 
 import (
+	"path/filepath"
+	"strings"
+
 	"github.com/bililive-go/bililive-go/src/configs"
 )
 
@@ -45,6 +48,24 @@ const (
 	// OptionBurnDeleteSource 烧录后是否删除源视频文件
 	OptionBurnDeleteSource = "burn_delete_source"
 )
+
+// IncludesUploadFile 上传与恢复旧任务时共用文件筛选规则。
+// 通常跳过中间产物，但启用字幕上传时仍上传烧录阶段标记为待删除的 .ass。
+func (sc StageConfig) IncludesUploadFile(file FileInfo) bool {
+	if sc.GetBoolOption(OptionUploadSubtitles, false) && strings.EqualFold(filepath.Ext(file.Path), ".ass") {
+		return true
+	}
+	if file.Deletable {
+		return false
+	}
+	fileTypes := sc.GetStringSliceOption(OptionFileTypes)
+	for _, ft := range fileTypes {
+		if strings.EqualFold(ft, string(file.Type)) {
+			return true
+		}
+	}
+	return len(fileTypes) == 0
+}
 
 // OnRecordFinishedPipeline 扩展版的录制完成后配置
 // 支持新的 Pipeline 配置格式

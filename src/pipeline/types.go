@@ -42,6 +42,14 @@ type FileInfo struct {
 	Deletable  bool           `json:"deletable,omitempty"`   // 标记此文件在管道全部成功后可删除
 }
 
+// MetadataDeleteAfterUpload 仅在允许清理本次上传的文件时为 true。
+// 与 uploaded 分开保存，避免影响上传摘要或让后续阶段将成品当作中间文件跳过。
+const MetadataDeleteAfterUpload = "delete_after_upload"
+
+func (f FileInfo) shouldDelete() bool {
+	return f.Deletable || f.Metadata[MetadataDeleteAfterUpload] == true
+}
+
 // NewVideoFileInfo 创建视频文件信息，自动记录文件大小
 func NewVideoFileInfo(path string) FileInfo {
 	fi := FileInfo{
@@ -101,11 +109,6 @@ type PipelineContext struct {
 	// LastStageFiles 最后阶段输出的文件快照（清理前保存）
 	// 用于回调提取上传文件详情，因为 deleteMarkedFiles 会删除文件
 	LastStageFiles []FileInfo
-
-	// UploadedPaths 记录 cloud_upload 阶段成功上传的文件路径
-	// 用于在所有阶段执行完毕后，为被后续阶段替换的文件重新标记 Metadata["uploaded"]
-	// （如 fix_flv 替换 .flv 后，新 FileInfo 丢失上传标记）
-	UploadedPaths map[string]bool
 }
 
 // Stage 管道阶段接口
