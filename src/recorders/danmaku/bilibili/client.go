@@ -23,6 +23,13 @@ var reCMD = regexp.MustCompile(`"cmd"\s*:\s*"([^"]+)"`)
 // refreshThreshold 连续失败多少次后刷新 danmuInfo（token + host_list）
 const refreshThreshold = 5
 
+const (
+	// heartbeatInterval 心跳发送间隔
+	heartbeatInterval = 30 * time.Second
+	// readTimeout WebSocket 读超时，设为心跳间隔的 2 倍以上以避免稀疏弹幕房间因心跳应答抖动触发误断连
+	readTimeout = 70 * time.Second
+)
+
 // Client B站弹幕 WebSocket 客户端
 type Client struct {
 	roomID  int
@@ -178,7 +185,7 @@ func (c *Client) Stop() {
 
 // heartbeatLoop 心跳循环（每 30 秒）
 func (c *Client) heartbeatLoop() {
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 
 	for {
@@ -190,7 +197,7 @@ func (c *Client) heartbeatLoop() {
 			c.mu.Lock()
 			if c.running && c.conn != nil {
 				if err := c.sendHeartbeat(c.conn); err != nil {
-					c.logger.WithError(err).Debug("心跳发送失败")
+					c.logger.WithError(err).Warn("心跳发送失败")
 				}
 			}
 			c.mu.Unlock()
@@ -203,7 +210,7 @@ func (c *Client) heartbeatLoop() {
 			err := c.sendHeartbeat(c.conn)
 			c.mu.Unlock()
 			if err != nil {
-				c.logger.WithError(err).Debug("心跳发送失败")
+				c.logger.WithError(err).Warn("心跳发送失败")
 			}
 		}
 	}
@@ -329,7 +336,7 @@ func (c *Client) readLoop(stableCh chan struct{}) error {
 		}
 		c.mu.Unlock()
 
-		conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		conn.SetReadDeadline(time.Now().Add(readTimeout))
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
