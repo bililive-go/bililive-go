@@ -325,6 +325,11 @@ func (m *Manager) executeTask(ctx context.Context, task *PipelineTask) {
 			logrus.WithField("task_id", task.ID).Info("pipeline task cancelled")
 		} else {
 			task.MarkFailed(err)
+			if len(results) > 0 {
+				if lastOutput := results[len(results)-1].OutputFiles; len(lastOutput) > 0 {
+					task.CurrentFiles = lastOutput
+				}
+			}
 			logrus.WithError(err).WithField("task_id", task.ID).Error("pipeline task failed")
 		}
 	} else {
@@ -593,8 +598,55 @@ func (m *Manager) RetryTaskFromStage(taskID int64, stageName string) error {
 	// 获取目标阶段的输入文件
 	var inputFiles []FileInfo
 	if targetStageIndex < len(task.StageResults) {
-		// 从已有的 StageResult 中取输入文件
-		inputFiles = task.StageResults[targetStageIndex].InputFiles
+		prevResult := task.StageResults[targetStageIndex]
+		if prevResult.StageName == StageNameConvertMp4 && prevResult.Status == StageStatusFailed && len(prevResult.OutputFiles) > 0 {
+			// convert_mp4 部分失败时，保留已产出的有效 MP4，避免重试覆盖已完成或用户修改过的产物；
+			// 同时保留对应源文件及其原有 Deletable 状态（兼容 delete_source=true/false 及音轨排除场景），
+			// 并按路径去重，避免多轮部分失败重试时产生重复输入。
+			producedBySource := make(map[string]FileInfo)
+			prevOutputByPath := make(map[string]FileInfo, len(prevResult.OutputFiles))
+			for _, out := range prevResult.OutputFiles {
+				prevOutputByPath[out.Path] = out
+				if out.Type != FileTypeVideo || out.SourcePath == "" || !strings.EqualFold(filepath.Ext(out.Path), ".mp4") {
+					continue
+				}
+				if info, err := os.Stat(out.Path); err == nil && !info.IsDir() && info.Size() > 0 {
+					producedBySource[out.SourcePath] = out
+				}
+			}
+			seenPaths := make(map[string]bool, len(prevResult.InputFiles)+len(producedBySource))
+			appendUnique := func(f FileInfo) {
+				if seenPaths[f.Path] {
+					return
+				}
+				seenPaths[f.Path] = true
+				inputFiles = append(inputFiles, f)
+			}
+			for _, in := range prevResult.InputFiles {
+				if produced, ok := producedBySource[in.Path]; ok {
+					appendUnique(produced)
+					if srcOut, ok := prevOutputByPath[in.Path]; ok {
+						appendUnique(srcOut)
+					} else {
+						appendUnique(in)
+					}
+					continue
+				}
+				// 如果输入是之前轮次复用的 MP4，但该文件已丢失/为空且对应源文件仍存在，
+				// 则剔除已失效的复用产物，让转换阶段重新从源文件生成。
+				if in.Type == FileTypeVideo && in.SourcePath != "" && strings.EqualFold(filepath.Ext(in.Path), ".mp4") {
+					if info, err := os.Stat(in.Path); err != nil || info.IsDir() || info.Size() == 0 {
+						if srcInfo, srcErr := os.Stat(in.SourcePath); srcErr == nil && !srcInfo.IsDir() {
+							continue
+						}
+					}
+				}
+				appendUnique(in)
+			}
+		} else {
+			// 从已有的 StageResult 中取输入文件
+			inputFiles = prevResult.InputFiles
+		}
 	} else if targetStageIndex > 0 && targetStageIndex-1 < len(task.StageResults) {
 		// 使用上一阶段的输出文件
 		inputFiles = task.StageResults[targetStageIndex-1].OutputFiles

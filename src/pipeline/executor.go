@@ -132,6 +132,9 @@ func (e *Executor) Execute(
 
 		if err != nil {
 			result.Status = StageStatusFailed
+			if len(output) > 0 {
+				result.OutputFiles = output
+			}
 			result.ErrorMessage = err.Error()
 			now := getTimeNow()
 			result.CompletedAt = &now
